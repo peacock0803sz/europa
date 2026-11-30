@@ -43,39 +43,45 @@ a terminal that cannot be used, 129 for SIGHUP and 143 for SIGTERM.
 | `G` | Last cell |
 | `q`, `Ctrl-C` | Quit |
 
-### Python discovery
-
-The viewer does not run cells yet. The library that starts kernels already
-chooses their Python: it takes the first of these that can import
-`ipykernel`.
-
-1. The `kernel.python` setting, an absolute path. When it is set, nothing else
-   is tried. Europa does not read a configuration file yet.
-2. `.venv`
-3. `venv`
-4. The environment in `$VIRTUAL_ENV`
-5. The environment in `$CONDA_PREFIX`
-6. `python3` on `PATH`
-7. `python` on `PATH`
-
-`.venv` and `venv` are looked for in the notebook's directory and then in each
-parent up to the root of its Git repository, nearest first. Outside a
-repository only the notebook's directory counts. Such a directory is skipped
-without being run when another user owns it or can write to it; write access
-for your own private group is accepted. The other candidates are yours to
-choose and are not checked this way.
-
-Each candidate is started once and has 10 seconds to import `ipykernel`, with
-the current directory left off its import path. Empty and relative `PATH`
-entries are ignored. When no candidate works, the error lists every one with
-the reason and what to do next. Europa never installs packages or creates
-virtual environments.
-
 At startup the terminal is asked for its background color in the same
 single query as the graphics protocol. When it answers, light or dark
 colors are chosen for stderr, errors and code blocks. Without an answer
 the background is dark. Terminals that answer in two digits read as dark,
 because the query scales 16-bit values down without knowing their digits.
+
+## Python discovery
+
+The viewer does not run cells yet, so nothing uses this search yet.
+`europa-kernel` provides `discover_python`, which picks the first of these
+that can import `ipykernel`; `LocalKernel` runs whichever interpreter it is
+given.
+
+1. The `kernel.python` setting, an absolute path. When it is set, nothing else
+   is tried. Europa does not read a configuration file yet.
+2. `.venv` and then `venv` in the notebook's directory, then in each parent up
+   to the root of its Git repository. Both names are tried in one directory
+   before its parent, so `nb/venv` comes before `.venv` beside `nb`. Outside a
+   repository only the notebook's directory counts.
+3. The environment in `$VIRTUAL_ENV`
+4. The environment in `$CONDA_PREFIX`
+5. `python3` on `PATH`
+6. `python` on `PATH`
+
+A `.venv` or `venv` is skipped without being run when another user owns it,
+or when its permission bits let anyone else write to it. Only that directory
+itself is judged, after following a link; ACLs and the files inside are not
+checked. Write access for your own private group is accepted: your primary
+group, when it is named after you and lists no other member. The other
+candidates are yours to choose and are not checked this way.
+
+Candidates are tried in that order until one works, and a path that already
+ran is not run again. Each start has 10 seconds, start-up included, to import
+`ipykernel`, with the current directory left off its import path. It runs in
+the root directory, so a version manager's shim on `PATH`, such as pyenv's,
+picks the version set for `/` rather than the one for the notebook's
+directory. Empty and relative `PATH` entries are ignored. When no candidate
+works, the error lists every one with the reason and what to do next. Europa
+never installs packages or creates virtual environments.
 
 ## Images
 
@@ -142,9 +148,13 @@ the kernel to exit and kills its process group only after the grace period,
 dropping the kernel value kills the group at once, or right after the
 spawn returns when a restart is still spawning it, and whenever a kernel
 ends, whatever is left of its group is killed too. `kill_all_kernels` is the
-best-effort cleanup meant for panic hooks and signal handling; from a raw
-signal handler, set a flag that a normal thread acts on. If Europa
-itself is killed with `SIGKILL`, the kernel still ends through the Linux
-parent-death signal and, on both Linux and macOS, the `JPY_PARENT_PID` watch
-in `ipykernel`, which checks about once a second. Processes the kernel
-started and its connection file are left behind in that case.
+best-effort cleanup meant for panic hooks and signal handling; it also kills
+the interpreter that Python discovery is trying, and no further one is left
+running in that process. From a raw signal handler, set a flag that a normal
+thread acts on. If Europa itself is killed with `SIGKILL`, the kernel still
+ends through the Linux parent-death signal and, on both Linux and macOS, the
+`JPY_PARENT_PID` watch in `ipykernel`, which checks about once a second.
+Processes the kernel started and its connection file are left behind in that
+case. An interpreter that discovery is trying ends through the same Linux
+signal; on macOS it runs until it exits by itself, since its 10-second limit
+ends with Europa.
