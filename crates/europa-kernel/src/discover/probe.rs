@@ -13,8 +13,8 @@ use crate::registry::Registry;
 ///
 /// With `-c`, an empty string heads `sys.path` and stands for the current
 /// directory; removing it keeps a file there from passing for the module. The
-/// line is valid Python 2 as well, so an old interpreter fails on the import
-/// rather than on the syntax.
+/// line is valid Python 2 as well, so a Python 2 without `ipykernel` reports
+/// the missing module rather than a syntax error.
 const PROBE_CODE: &str =
     "import sys; sys.path[:] = [p for p in sys.path if p != '']; import ipykernel";
 
@@ -42,9 +42,10 @@ pub(crate) async fn probe_with(
     if registry.is_stopped() {
         return refusal();
     }
-    // The clock includes the start, so one candidate never takes longer than
-    // `timeout`.
+    // The clock includes the start, so a slow start counts against `timeout`.
     let started = Instant::now();
+    // `-B` keeps the probe from writing `__pycache__` into an environment that
+    // may not be chosen.
     let args = [OsStr::new("-B"), OsStr::new("-c"), OsStr::new(PROBE_CODE)];
     // From the root directory, relative `PYTHONPATH` entries do not depend on
     // where Europa was started.
@@ -300,8 +301,12 @@ mod tests {
         static REGISTRY: Registry = Registry::new();
         let dir = tempfile::tempdir().expect("temp dir");
         let python = write(&dir, "python", b"\x7fXYZ");
-        // Linux and macOS both hand a file without a `#!` line to `/bin/sh`,
-        // whose complaint then explains the failure.
+        // Both platforms run a file without a `#!` line through `/bin/sh`,
+        // whose complaint then explains the failure. On Linux the kernel
+        // refuses the file and glibc's `execvp` retries it; the Linux-only
+        // `pre_exec` hook makes Rust use that call rather than
+        // `posix_spawnp`. macOS starts the child with `posix_spawnp`, which
+        // retries the file itself.
         let outcome = run(&python, LONG, &REGISTRY).await;
         let ProbeOutcome::CannotImport { stderr_tail, .. } = outcome else {
             panic!("{outcome:?}");

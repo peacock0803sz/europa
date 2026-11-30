@@ -20,7 +20,7 @@ use super::{
 /// | The next step is `Probe` | `advance` | Returns `Probe` and waits for `record` |
 /// | The probe was `Usable` | next `advance` | `Done(Ok)`; the collected reports become `skipped` |
 /// | The probe ended in `CannotImport` or `TimedOut` | `record` | Remembers the path and collects the report |
-/// | The probe was `NotExecutable` | `record` | Collects the report but not the path, as nothing ran |
+/// | The probe was `NotExecutable` | `record` | Collects the report but not the path, as no import was tried |
 /// | No steps remain | `advance` | `Done(Err)`: `NoneUsable` for a search, `ConfigUnusable` for the setting |
 /// | The plan is `ConfigNotAbsolute` | first `advance` | `Done(Err(ConfigNotAbsolute))` |
 ///
@@ -40,7 +40,7 @@ pub struct DiscoveryFold {
     steps: VecDeque<DiscoveryStep>,
     /// Reports of the candidates passed over so far.
     reports: Vec<CandidateReport>,
-    /// Paths whose probe process actually ran.
+    /// Paths whose probe actually tried the import.
     probed: BTreeSet<PathBuf>,
     /// Which call comes next.
     phase: Phase,
@@ -186,8 +186,8 @@ impl DiscoveryFold {
             ),
             ProbeOutcome::TimedOut { after } => (Rejection::TimedOut { after }, None, true),
         };
-        // Without a process, a later candidate of the same path still deserves
-        // its probe.
+        // Without a tried import, a later candidate of the same path still
+        // deserves its probe.
         if ran {
             self.probed.insert(candidate.python.clone());
         }

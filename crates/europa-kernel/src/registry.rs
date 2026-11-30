@@ -84,16 +84,17 @@ pub(crate) static GLOBAL: Registry = Registry::new();
 /// Best-effort `SIGKILL` of every live kernel and discovery probe process
 /// group, then removal of each connection file.
 ///
-/// Meant for panic hooks and signal handling. After it, discovery starts no
-/// new probe for the rest of the process. It never blocks: when the registry
-/// lock is held, even by the interrupted thread itself, it returns without
-/// killing anything, though probes still stop starting. Besides setting an
-/// atomic flag, it only calls `try_lock`, `kill`, and `unlink`, and it does
-/// not wait for the children to exit. A child that has just ended may stay
-/// listed until its owner forgets it, so in that short window a signal can
-/// reach its freed group id. A long connection file path makes the removal
-/// allocate, so a raw signal handler should prefer a flag that a normal
-/// thread acts on.
+/// Meant for panic hooks and signal handling. After it, discovery leaves no
+/// new probe running for the rest of the process: one that was already
+/// starting is killed as soon as it is listed. It never blocks: when the
+/// registry lock is held, even by the interrupted thread itself, it returns
+/// without killing anything, though new probes are still refused. Besides
+/// setting an atomic flag, it only calls `try_lock`, `kill`, and `unlink`, and
+/// it does not wait for the children to exit. A child that has just ended may
+/// stay listed until its owner forgets it, so in that short window a signal
+/// can reach its freed group id. A long connection file path makes the
+/// removal allocate, so a raw signal handler should prefer a flag that a
+/// normal thread acts on.
 pub fn kill_all_kernels() {
     GLOBAL.kill_all();
 }

@@ -37,8 +37,10 @@ mod probe;
 /// # Stopping
 ///
 /// Call it inside a tokio runtime. Dropping the future stops the probe that is
-/// running. After [`kill_all_kernels`](crate::kill_all_kernels) no further
-/// probe starts.
+/// running. After [`kill_all_kernels`](crate::kill_all_kernels) no new probe is
+/// left running, and the search still ends. Candidates that would still be
+/// probed report `cannot be executed: Europa is stopping`, and the probe that
+/// was running usually reports that it was killed by signal 9.
 ///
 /// # Errors
 ///

@@ -56,8 +56,8 @@ pub(crate) fn gather(request: &DiscoveryRequest) -> Facts {
 
 /// Split a `PATH` value, leaving out empty and relative entries.
 ///
-/// Both kinds name the current directory, so searching them would run whatever
-/// `python3` lies where Europa was started.
+/// Both kinds are resolved against the current directory, so searching them
+/// would run whatever `python3` the current directory leads to.
 pub(crate) fn path_dirs(path: &OsStr) -> Vec<PathBuf> {
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
@@ -161,7 +161,8 @@ fn activated(value: Option<&Path>) -> EnvPython {
     }
 }
 
-/// The first executable called `name` in `dirs`, as a shell would find it.
+/// The first [`FileState::Present`] file called `name` in `dirs`, in the order
+/// a shell searches them.
 fn first_executable(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     dirs.iter()
         .map(|dir| dir.join(name))
@@ -246,10 +247,12 @@ struct UserInfo {
     primary_gid: u32,
 }
 
-/// Whether only `user` belongs to the group `dir_gid`.
+/// Whether the group `dir_gid` looks like the user private group of `user`.
 ///
-/// That holds for a user private group: the primary group, named after the
-/// user, with no other member. A group that cannot be looked up does not count.
+/// That is the user's primary group, named after the user, with no other
+/// listed member. The group database lists only supplementary members, so
+/// another account whose primary group is `dir_gid` goes unnoticed. A group
+/// that cannot be looked up does not count.
 fn group_is_private(dir_gid: u32, group: Option<&GroupInfo>, user: &UserInfo) -> bool {
     group.is_some_and(|group| {
         dir_gid == user.primary_gid

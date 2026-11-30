@@ -1,9 +1,9 @@
-//! Child process supervision for one kernel.
+//! Child process supervision for one child: a kernel or a discovery probe.
 //!
-//! Each kernel is started on its own watcher thread with
+//! Each child is started on its own watcher thread with
 //! `std::process::Command`, so Linux `PR_SET_PDEATHSIG` only fires when
 //! Europa itself dies. Standard error is kept in a capped buffer for failure
-//! reports, and stopping signals the whole process group. When the kernel
+//! reports, and stopping signals the whole process group. When the child
 //! ends, the watcher also kills what is left of its group.
 
 use std::ffi::OsStr;
@@ -122,9 +122,10 @@ impl Drop for Watched {
     ///
     /// This covers a spawn future dropped during the handshake, a restart
     /// task that is aborted or panics, the owner's kill path after the
-    /// kernel handle is dropped, and an owner task dropped with its runtime.
-    /// Paths that wait for the published exit only forget the registry entry
-    /// here.
+    /// kernel handle is dropped, an owner task dropped with its runtime, and
+    /// a discovery probe that timed out, was refused by an emergency stop, or
+    /// whose future was dropped. Paths that wait for the published exit only
+    /// forget the registry entry here.
     fn drop(&mut self) {
         self.kill_group();
         crate::registry::GLOBAL.unregister(self.pid);

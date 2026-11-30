@@ -6,7 +6,9 @@
 //! `std::sync::mpsc` channel, so the UI can swap the real kernel for a scripted one
 //! without changing its code.
 //!
-//! Which Python a kernel runs on is found by [`discover_python`].
+//! [`discover_python`] finds the interpreter to pass as
+//! [`europa_core::KernelLaunch::python`]; [`LocalKernel`] does not search by
+//! itself.
 #![deny(missing_docs)]
 
 mod client;

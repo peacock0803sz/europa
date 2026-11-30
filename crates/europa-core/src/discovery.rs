@@ -152,8 +152,8 @@ pub struct CandidateReport {
 /// Why a candidate cannot be used.
 ///
 /// Only `CannotImport`, `TimedOut`, and a `NotExecutable` that reports why
-/// starting failed follow an attempted probe. The others are decided without
-/// one.
+/// starting failed or that an emergency stop refused the probe follow an
+/// attempted probe. The others are decided without one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum Rejection {
@@ -503,9 +503,10 @@ pub enum DiscoveryPlan {
 pub enum ProbeOutcome {
     /// `ipykernel` imports.
     Usable,
-    /// No probe process ran.
+    /// The probe did not start, or an emergency stop ended it before it was
+    /// waited for.
     NotExecutable {
-        /// Why it did not run.
+        /// Why it did not start, or `Europa is stopping`.
         detail: String,
     },
     /// The probe ended without importing `ipykernel`.
