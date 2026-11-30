@@ -57,18 +57,39 @@ pub(crate) async fn probe_with(
         }
     };
     before_register();
-    let pid = watched.pid;
-    registry.register(pid, None);
+    let _listed = Listed::new(registry, watched.pid);
     // A stop that ran before the registration did not see this child, which
     // dropping the handle ends.
-    let outcome = if registry.is_stopped() {
+    if registry.is_stopped() {
         drop(watched);
-        refusal()
-    } else {
-        outcome(watched, timeout, timeout.saturating_sub(started.elapsed())).await
-    };
-    registry.unregister(pid);
-    outcome
+        return refusal();
+    }
+    outcome(watched, timeout, timeout.saturating_sub(started.elapsed())).await
+}
+
+/// A child listed in a registry until this is dropped, also when the probe
+/// future is.
+///
+/// `Watched` forgets its pid only in the global registry, so a registry that
+/// a test passes in needs this.
+struct Listed<'a> {
+    /// Where the child is listed.
+    registry: &'a Registry,
+    /// The child.
+    pid: u32,
+}
+
+impl<'a> Listed<'a> {
+    fn new(registry: &'a Registry, pid: u32) -> Self {
+        registry.register(pid, None);
+        Self { registry, pid }
+    }
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.registry.unregister(self.pid);
+    }
 }
 
 /// Wait up to `remaining` for the probe and judge how it ended.
@@ -216,6 +237,7 @@ mod tests {
         static REGISTRY: Registry = Registry::new();
         let (_dir, python) = fake("exit 0");
         assert_eq!(run(&python, LONG, &REGISTRY).await, ProbeOutcome::Usable);
+        assert!(REGISTRY.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -300,6 +322,7 @@ mod tests {
         assert!(pid_file.exists(), "stopped before it wrote its pid");
         let pid = recorded_pid(&pid_file).await;
         assert!(vanishes(pid).await, "process {pid} survives");
+        assert!(REGISTRY.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -311,7 +334,9 @@ mod tests {
         let task = tokio::spawn(async move { run(&python, LONG, &REGISTRY).await });
         let pid = recorded_pid(&pid_file).await;
         task.abort();
+        assert!(task.await.expect_err("aborted").is_cancelled());
         assert!(vanishes(pid).await, "process {pid} survives");
+        assert!(REGISTRY.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

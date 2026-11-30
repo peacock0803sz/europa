@@ -41,6 +41,15 @@ impl Registry {
             .retain(|(known, _)| *known != pid);
     }
 
+    /// Whether no child is listed.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_empty()
+    }
+
     /// Whether an emergency stop happened.
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
