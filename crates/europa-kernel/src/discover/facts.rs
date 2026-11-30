@@ -168,11 +168,21 @@ fn first_executable(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
         .find(|command| file_state(command) == FileState::Present)
 }
 
-/// Whether the file at `python` can be run, following symbolic links.
+/// Whether the file at `python` is a regular file with an execute bit,
+/// following symbolic links.
+///
+/// Whether this user may run it is left to the probe.
 fn file_state(python: &Path) -> FileState {
     match std::fs::metadata(python) {
         Ok(file) if file.is_file() && file.mode() & 0o111 != 0 => FileState::Present,
         Ok(_) => FileState::NotExecutable,
+        // A denied permission or a loop of links is not a missing file, and
+        // saying "not found" would send the user looking in the wrong place.
+        Err(error) if !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            FileState::Inaccessible {
+                detail: error.to_string(),
+            }
+        }
         Err(_) if std::fs::symlink_metadata(python).is_ok() => FileState::BrokenLink,
         Err(_) => FileState::Missing,
     }
@@ -610,20 +620,34 @@ mod tests {
         put(&python("plain"), "", 0o644);
         mkdir(&python("directory"));
         executable(&python("ready"));
+        mkdir(python("linked").parent().expect("bin"));
+        symlink(python("ready"), python("linked")).expect("links");
+        mkdir(python("looped").parent().expect("bin"));
+        symlink(python("looped"), python("looped")).expect("links");
+        // A file where `bin` should be gives `ENOTDIR`, which is still missing.
+        put(&root.join("notdir/.venv/bin"), "", 0o644);
         for (case, expected) in [
             ("missing", FileState::Missing),
+            ("notdir", FileState::Missing),
             ("broken", FileState::BrokenLink),
             ("plain", FileState::NotExecutable),
             ("directory", FileState::NotExecutable),
             ("ready", FileState::Present),
+            ("linked", FileState::Present),
         ] {
             let venv = nearest(&root.join(case)).dot_venv.expect(".venv");
             assert_eq!(venv.file, expected, "{case}");
         }
+        let looped = nearest(&root.join("looped")).dot_venv.expect(".venv");
+        assert!(
+            matches!(looped.file, FileState::Inaccessible { .. }),
+            "{:?}",
+            looped.file
+        );
     }
 
     #[test]
-    fn calls_an_unsearchable_interpreter_missing() {
+    fn tells_why_an_interpreter_cannot_be_looked_at() {
         if ignores_permissions() {
             return;
         }
@@ -632,7 +656,12 @@ mod tests {
         let locked = Locked::new(root.join(".venv"));
         let venv = nearest(&root).dot_venv.expect(".venv");
         drop(locked);
-        assert_eq!(venv.file, FileState::Missing);
+        assert_eq!(
+            venv.file,
+            FileState::Inaccessible {
+                detail: std::io::Error::from_raw_os_error(libc::EACCES).to_string(),
+            }
+        );
     }
 
     #[test]

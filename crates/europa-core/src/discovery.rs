@@ -168,8 +168,9 @@ pub enum Rejection {
     NotOwned,
     /// The interpreter cannot be run.
     NotExecutable {
-        /// `not executable` or `broken symbolic link` when seen before the
-        /// probe, otherwise why starting failed, or `Europa is stopping`.
+        /// `not executable`, `broken symbolic link`, or why the file could
+        /// not be looked at when seen before the probe, otherwise why
+        /// starting failed, or `Europa is stopping`.
         detail: String,
     },
     /// The probe ran and could not import `ipykernel`.

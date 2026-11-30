@@ -95,6 +95,11 @@ pub(crate) enum FileState {
     BrokenLink,
     /// A file without an execute bit, or not a file.
     NotExecutable,
+    /// The path cannot be looked up, for a reason other than a missing entry.
+    Inaccessible {
+        /// The error of the lookup, such as a denied permission.
+        detail: String,
+    },
     /// An executable file.
     Present,
 }
@@ -180,6 +185,7 @@ fn interpreter(source: PythonSource, python: PathBuf, file: FileState, uv: bool)
         FileState::Missing => Rejection::NotFound,
         FileState::BrokenLink => not_executable("broken symbolic link"),
         FileState::NotExecutable => not_executable("not executable"),
+        FileState::Inaccessible { detail } => Rejection::NotExecutable { detail },
         FileState::Present => {
             let install = if uv {
                 InstallHint::Uv
@@ -465,6 +471,12 @@ mod tests {
                 not_executable("broken symbolic link"),
             ),
             (FileState::NotExecutable, not_executable("not executable")),
+            (
+                FileState::Inaccessible {
+                    detail: "Permission denied (os error 13)".to_owned(),
+                },
+                not_executable("Permission denied (os error 13)"),
+            ),
         ] {
             let mut facts = facts();
             let mut dot_venv = venv("/home/u/proj/nb/.venv");
