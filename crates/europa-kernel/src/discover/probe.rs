@@ -196,15 +196,16 @@ mod tests {
         unbusy(|| probe(python, timeout, registry)).await
     }
 
+    /// The pid that a sleeper wrote, once all of it is there.
+    fn written_pid(file: &Path) -> Option<i32> {
+        std::fs::read_to_string(file).ok()?.trim().parse().ok()
+    }
+
     /// Wait for the pid that a sleeper writes.
     async fn recorded_pid(file: &Path) -> i32 {
         let start = Instant::now();
         loop {
-            if let Ok(pid) = std::fs::read_to_string(file)
-                .unwrap_or_default()
-                .trim()
-                .parse()
-            {
+            if let Some(pid) = written_pid(file) {
                 return pid;
             }
             assert!(start.elapsed() < Duration::from_secs(5), "no pid written");
@@ -347,6 +348,12 @@ mod tests {
         let (_dir, python) = sleeper(&pid_file);
         let task = tokio::spawn(async move { run(&python, LONG, &REGISTRY).await });
         let pid = recorded_pid(&pid_file).await;
+        // A stop before the listing would be the case of the next test.
+        let start = Instant::now();
+        while REGISTRY.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5), "never listed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         REGISTRY.kill_all();
         let outcome = task.await.expect("probe task");
         assert!(
@@ -361,10 +368,11 @@ mod tests {
         );
         assert!(vanishes(pid).await, "process {pid} survives");
 
-        let marker = record.path().join("started");
-        let (_dir, python) = fake(&format!(": > '{}'; exit 0", marker.display()));
-        assert_eq!(run(&python, LONG, &REGISTRY).await, stopping());
-        assert!(!marker.exists(), "a probe started after the stop");
+        // Starting this one would fail with its own reason, so only a check
+        // before the start gives the reason of the stop.
+        let missing = Path::new("/nonexistent-europa-python");
+        assert_eq!(run(missing, LONG, &REGISTRY).await, stopping());
+        assert!(REGISTRY.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -375,13 +383,21 @@ mod tests {
         let (_dir, python) = sleeper(&pid_file);
         let limit = Duration::from_secs(5);
         let start = Instant::now();
-        let outcome =
-            unbusy(|| probe_with(&python, limit, &REGISTRY, || REGISTRY.kill_all())).await;
+        let outcome = unbusy(|| {
+            probe_with(&python, limit, &REGISTRY, || {
+                // Once the pid is written, the child is surely running.
+                while written_pid(&pid_file).is_none() {
+                    assert!(start.elapsed() < limit, "no pid written");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                REGISTRY.kill_all();
+            })
+        })
+        .await;
         assert!(start.elapsed() < limit);
         assert_eq!(outcome, stopping());
-        if pid_file.exists() {
-            let pid = recorded_pid(&pid_file).await;
-            assert!(vanishes(pid).await, "process {pid} survives");
-        }
+        let pid = recorded_pid(&pid_file).await;
+        assert!(vanishes(pid).await, "process {pid} survives");
+        assert!(REGISTRY.is_empty());
     }
 }
