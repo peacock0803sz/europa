@@ -2,7 +2,7 @@
 //! Python.
 
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -181,19 +181,37 @@ fn file_state(python: &Path) -> FileState {
 /// Whether `pyvenv.cfg` in `root` has a `uv` key.
 fn created_by_uv(root: &Path) -> bool {
     let config = root.join("pyvenv.cfg");
-    // The directory may be anyone's: opening a pipe would hang, and a link to
-    // an endless device would never finish.
+    // Checking the name first keeps a device that is already there from being
+    // opened; a swap after the check is left to `read_regular`.
     if !std::fs::metadata(&config).is_ok_and(|file| file.is_file()) {
         return false;
     }
     let mut text = String::new();
-    let read = std::fs::File::open(config)
-        .and_then(|file| file.take(VENV_CONFIG_LIMIT).read_to_string(&mut text));
-    read.is_ok()
+    read_regular(&config, &mut text).is_ok()
         && text.lines().any(|line| {
             line.split_once('=')
                 .is_some_and(|(key, _)| key.trim() == "uv")
         })
+}
+
+/// Read up to [`VENV_CONFIG_LIMIT`] bytes of `path` when it opens as a regular
+/// file.
+///
+/// The directory may be anyone's, and its owner can swap the name after any
+/// check. Opening without blocking and judging the opened file keeps a FIFO
+/// or a terminal from stalling the search, which nothing could stop.
+fn read_regular(path: &Path, text: &mut String) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    file.take(VENV_CONFIG_LIMIT).read_to_string(text)?;
+    Ok(())
 }
 
 /// Whether the group `gid` is the effective user's private group.
@@ -364,6 +382,7 @@ mod tests {
     use crate::discover::plan::{EnvPython, FileState, LevelFact};
     use europa_core::{AncestorScope, DiscoveryEnv};
     use std::ffi::OsString;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::Path;
     use tempfile::TempDir;
@@ -799,5 +818,33 @@ mod tests {
         executable(&root.join(".venv/bin/python"));
         symlink("/dev/zero", root.join(".venv/pyvenv.cfg")).expect("links");
         assert!(!nearest(&root).dot_venv.expect(".venv").uv);
+    }
+
+    #[test]
+    fn opens_only_a_regular_file_without_waiting() {
+        let (_dir, root) = tree();
+        let fifo = root.join("pyvenv.cfg");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("no NUL");
+        // SAFETY: `name` is a C string that lives through the call. A library
+        // call rather than the `mkfifo` command forks nothing, which could
+        // hold another test's new script open and make it busy.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+        // A swap after the check in `created_by_uv` hands this the FIFO, and
+        // without a writer a blocking open never returns.
+        let (done, finished) = std::sync::mpsc::channel();
+        for path in [fifo, PathBuf::from("/dev/zero")] {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let read = read_regular(&path, &mut text).map_err(|error| error.kind());
+                let _ = done.send((path, read));
+            });
+        }
+        for _ in 0..2 {
+            let (path, read) = finished
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("returns without a writer");
+            assert_eq!(read, Err(ErrorKind::InvalidInput), "{path:?}");
+        }
     }
 }
