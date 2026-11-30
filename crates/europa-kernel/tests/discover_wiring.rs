@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use europa_core::{
-    Discovery, DiscoveryEnv, DiscoveryError, DiscoveryRequest, PythonSource, Rejection,
+    Discovery, DiscoveryEnv, DiscoveryError, DiscoveryRequest, ProcessExit, PythonSource, Rejection,
 };
 use europa_kernel::discover_python;
 use tempfile::TempDir;
@@ -101,10 +101,28 @@ async fn selects_fake_dot_venv() {
 async fn reports_fake_failure() {
     let (_dir, root, notebook) = repository();
     venv(&root.join("repo/nb/.venv"), 0o755, "exit 1");
-    let text = discover(&request(&notebook))
+    let error = discover(&request(&notebook))
         .await
-        .expect_err("nothing is usable")
-        .to_string();
+        .expect_err("nothing is usable");
+    let DiscoveryError::NoneUsable { reports, .. } = &error else {
+        panic!("not a failed search: {error:?}");
+    };
+    let dot_venv = reports
+        .iter()
+        .find(|report| report.source == PythonSource::DotVenv)
+        .expect(".venv is reported");
+    assert!(
+        matches!(
+            dot_venv.rejection,
+            Rejection::CannotImport {
+                exit: ProcessExit::Code(1),
+                ..
+            }
+        ),
+        "{:?}",
+        dot_venv.rejection
+    );
+    let text = error.to_string();
     let first = text
         .lines()
         .skip_while(|line| *line != "Checked in this order:")

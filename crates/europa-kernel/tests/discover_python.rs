@@ -244,9 +244,15 @@ async fn config_unusable_stops() {
     let bare = bare_venv(&root.join("bare"));
     let request = DiscoveryRequest::new(&notebook, Some(bare), DiscoveryEnv::default());
     let result = discover_python(&request).await;
+    let Err(DiscoveryError::ConfigUnusable { report }) = &result else {
+        panic!("not an unusable setting: {result:?}");
+    };
+    let Rejection::CannotImport { stderr_tail, .. } = &report.rejection else {
+        panic!("not a failed import: {report:?}");
+    };
     assert!(
-        matches!(result, Err(DiscoveryError::ConfigUnusable { .. })),
-        "{result:?}"
+        stderr_tail.contains("No module named 'ipykernel'"),
+        "{stderr_tail}"
     );
 
     let relative = Some(PathBuf::from("py/bin/python"));
