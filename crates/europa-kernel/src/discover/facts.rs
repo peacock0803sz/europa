@@ -611,6 +611,25 @@ mod tests {
     }
 
     #[test]
+    fn takes_the_owner_of_a_linked_environment_from_its_target() {
+        let top = std::fs::metadata("/").expect("stats /");
+        if top.uid() == account::euid() {
+            eprintln!("skipped: this user owns /");
+            return;
+        }
+        let (_dir, root) = tree();
+        symlink("/", root.join(".venv")).expect("links");
+        let venv = nearest(&root).dot_venv.expect(".venv");
+        assert_eq!(venv.root, Path::new("/"));
+        assert_eq!(venv.owner.uid, top.uid());
+        assert_eq!(venv.owner.mode, top.mode());
+        let user = account::current_user().expect("an account entry");
+        if top.gid() != user.primary_gid {
+            assert!(!venv.owner.group_private);
+        }
+    }
+
+    #[test]
     fn records_the_state_of_the_interpreter() {
         let (_dir, root) = tree();
         let python = |case: &str| root.join(case).join(".venv/bin/python");
