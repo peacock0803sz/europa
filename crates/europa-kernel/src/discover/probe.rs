@@ -52,7 +52,7 @@ pub(crate) async fn probe_with(
         Ok(watched) => watched,
         Err(error) => {
             return ProbeOutcome::NotExecutable {
-                detail: error.to_string(),
+                detail: start_failure(&error),
             }
         }
     };
@@ -89,6 +89,20 @@ async fn outcome(mut watched: Watched, timeout: Duration, remaining: Duration) -
                 stderr_tail: last_lines(&tail),
             }
         }
+    }
+}
+
+/// Why an interpreter that the facts showed as present did not start.
+///
+/// The file was there a moment ago, so a missing entry is most likely the
+/// program its `#!` line or its ELF header names, as with a Python built for
+/// another system's loader on NixOS. "No such file" alone would contradict
+/// the path printed beside it.
+fn start_failure(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        format!("{error}; its `#!` interpreter or program loader may be missing")
+    } else {
+        error.to_string()
     }
 }
 
@@ -246,11 +260,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn reports_why_an_interpreter_did_not_start() {
         static REGISTRY: Registry = Registry::new();
-        let outcome = run(Path::new("/nonexistent-europa-python"), LONG, &REGISTRY).await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let python = write(&dir, "python", b"#!/nonexistent-europa-interpreter\n");
+        let outcome = run(&python, LONG, &REGISTRY).await;
         let ProbeOutcome::NotExecutable { detail } = outcome else {
             panic!("{outcome:?}");
         };
-        assert!(!detail.is_empty());
+        assert!(
+            detail.ends_with("; its `#!` interpreter or program loader may be missing"),
+            "{detail}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
