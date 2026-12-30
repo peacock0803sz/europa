@@ -58,12 +58,14 @@ fn opening_and_moving_start_nothing() {
         let effects = common::press(&mut session, &mut painter, KeyCode::Char(key));
         assert_eq!(effects, [], "{key}");
     }
+    let selected = session.viewer.selected;
     let resize = Msg::Resize {
         columns: 60,
         rows: 30,
         cell_pixels: CellPixels::DEFAULT,
     };
     assert_eq!(update(&mut session, resize, &mut painter), []);
+    assert_eq!((session.viewer.selected, selected), (9, 9));
     let screen = session.screen();
     assert_eq!(screen.kernel, "no kernel");
     assert_eq!(screen.source, None);

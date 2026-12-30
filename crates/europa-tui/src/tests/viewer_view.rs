@@ -712,6 +712,7 @@ fn a_notice_shows_only_its_first_line() {
     for (notice, shown) in [
         ("a notice that is wider than it", "! a notice that is w"),
         ("first\nsecond", "! first             "),
+        ("a\u{1b}b", "! a\u{241b}b               "),
     ] {
         let screen = Screen {
             notice: Some(notice),
