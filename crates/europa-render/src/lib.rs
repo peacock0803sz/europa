@@ -219,11 +219,7 @@ pub fn render_outputs_with_images(
             // way it is when the text arrives live.
             Unit::Body { text, fill: shaded } => {
                 let fill = shaded.then_some(fill);
-                for runs in ansi::parse(&resolve_carriage_returns(&text)) {
-                    for spans in wrap::wrap(&runs, options.width) {
-                        collector.push(StyledLine { spans, fill });
-                    }
-                }
+                collector.push_body(&resolve_carriage_returns(&text), fill);
             }
             Unit::Image(image) => collector.push_image(image),
             // The names in a notice come from the file and can hold escape
@@ -265,7 +261,8 @@ pub fn decode_image(outputs: &[Output], slot: &ImageSlot) -> Option<DecodedImage
 ///
 /// Lines are counted as they arrive instead of being all held, so the lines
 /// it keeps stay in proportion to the limit however long the output is. The
-/// lines of one unit are still all built before they reach it.
+/// lines of a body that neither end can show are counted without being built;
+/// those of other units are all built before they reach it.
 struct Collector {
     max: usize,
     width: NonZeroU16,
@@ -303,6 +300,54 @@ impl Collector {
         self.tail.push_back(line);
         if self.tail.len() > self.tail_len {
             self.tail.pop_front();
+        }
+    }
+
+    /// Adds the display lines of one body of text, whose carriage returns are
+    /// resolved.
+    ///
+    /// Once the start of the output is complete, a line that cannot be among
+    /// the last ones is counted without being built. The lines after the
+    /// newline that is `tail_len + 1`th from the end give at least `tail_len`
+    /// display lines, so none of the counted ones could be in the tail, and
+    /// `finish` needs no other care.
+    fn push_body(&mut self, body: &str, fill: Option<Color>) {
+        let keep_from = body
+            .rmatch_indices('\n')
+            .nth(self.tail_len)
+            .map_or(0, |(at, _)| at + 1);
+        let mut style = Style::default();
+        let mut start = 0;
+        for piece in body.split_inclusive('\n') {
+            let at = start;
+            start += piece.len();
+            let (line, ended) = match piece.strip_suffix('\n') {
+                Some(line) => (line, true),
+                None => (piece, false),
+            };
+            // Only newline terminated lines come before `keep_from`, and each
+            // of them gives a display line even when nothing on it shows.
+            if self.total >= self.max && at < keep_from {
+                self.total += self.count_rows(line, &mut style);
+                continue;
+            }
+            let runs = ansi::parse_line(line, &mut style);
+            if !ended && runs.is_empty() {
+                continue;
+            }
+            for spans in wrap::wrap(&runs, self.width) {
+                self.push(StyledLine { spans, fill });
+            }
+        }
+    }
+
+    /// The number of display lines that `line` wraps into, without building
+    /// them when each of its characters takes one column.
+    fn count_rows(&self, line: &str, style: &mut Style) -> usize {
+        if line.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+            line.len().div_ceil(usize::from(self.width.get())).max(1)
+        } else {
+            wrap::wrap(&ansi::parse_line(line, style), self.width).len()
         }
     }
 

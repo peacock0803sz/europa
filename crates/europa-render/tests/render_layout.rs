@@ -532,3 +532,27 @@ fn the_line_limit_keeps_exactly_what_it_would_keep_from_the_whole_output() {
         }
     }
 }
+
+/// Prints how long the longest output of the specification takes, and checks
+/// the limit on a release build. Run it with
+/// `cargo test --release -p europa-render --test render_layout -- --ignored bench_long_stream --nocapture`.
+#[test]
+#[ignore]
+fn bench_long_stream() {
+    let outputs = [stdout(&numbered(100_000))];
+    let mut best = std::time::Duration::MAX;
+    // The first round warms up and does not count.
+    for round in 0..6 {
+        let start = std::time::Instant::now();
+        let cell = render_outputs(&outputs, &opts(80));
+        let took = start.elapsed();
+        assert_eq!(cell.lines.len(), 200);
+        if round > 0 {
+            best = best.min(took);
+        }
+    }
+    println!("100000 lines: {best:?}");
+    if !cfg!(debug_assertions) {
+        assert!(best <= std::time::Duration::from_millis(20), "{best:?}");
+    }
+}
