@@ -94,6 +94,11 @@ pub(crate) fn view(
         };
         placements.extend(crate::cell_view::visible_placements(area, cell, scroll));
         crate::cell_view::draw_cell(buf, area, cell, outputs, scroll, renderer);
+        // The mark goes over the border line when the frame is drawn, so that
+        // moving the selection draws no cell again.
+        if *index == viewer.selected && scroll == 0 {
+            buf.set_stringn(area.x, area.y, ">>", usize::from(area.width), Style::new());
+        }
         used += shown;
     }
     if viewer.cell_count == 0 && height >= 1 {

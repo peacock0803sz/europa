@@ -2,7 +2,7 @@
 
 use std::num::{NonZeroU16, NonZeroUsize};
 
-use europa_core::{Background, PythonSource, RenderOptions};
+use europa_core::{Background, CellExecState, PythonSource, RenderOptions};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -663,4 +663,33 @@ fn an_empty_notebook_has_no_selected_cell_in_the_status_line() {
     let line = status_line(&common::screen(&viewer, &notebook));
     assert!(line.ends_with("no kernel  /0"), "{line:?}");
     assert!(!line.contains("cell"), "{line:?}");
+}
+
+#[test]
+fn run_states_snapshot() {
+    let cells: Vec<String> = (1..=5)
+        .map(|n| common::code_cell(&format!("step({n})\n"), Some(n), &[]))
+        .collect();
+    let notebook = common::notebook(&cells);
+    let mut recorder = common::RecordingRenderer {
+        notebook: &notebook,
+        language: notebook.source_language(),
+        calls: Vec::new(),
+        images: None,
+        states: std::collections::BTreeMap::from([
+            (0, CellExecState::Queued),
+            (1, CellExecState::Running),
+            (2, CellExecState::Done),
+            (3, CellExecState::Error),
+        ]),
+    };
+    let viewer = crate::viewer::Viewer::open(
+        "test.ipynb".to_owned(),
+        notebook.cells.len(),
+        80,
+        24,
+        RenderOptions::new(NonZeroU16::new(80).expect("non-zero")),
+        &mut recorder,
+    );
+    insta::assert_snapshot!("run_states", common::frame(&viewer, &notebook));
 }
