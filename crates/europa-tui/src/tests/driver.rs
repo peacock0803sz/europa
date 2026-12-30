@@ -371,3 +371,29 @@ async fn bench_live() {
         "{worst_output:?}"
     );
 }
+
+#[tokio::test]
+async fn a_lost_input_a_signal_and_q_end_the_loop() {
+    let quit = Turn::Quit { interrupt: false };
+    for (end, expected) in [
+        (Event::InputFailed, Turn::InputLost),
+        (Event::Signal(15), Turn::Signal(15)),
+    ] {
+        let backend = Arc::new(ScriptedBackend::new(&Log::default()));
+        let (mut driver, input) = driver(printing(), backend);
+        turn(&mut driver).await;
+        input.send(end).expect("the driver reads");
+        assert_eq!(turn(&mut driver).await, expected);
+    }
+    let backend = Arc::new(ScriptedBackend::new(&Log::default()));
+    let (mut driver, input) = driver(printing(), backend);
+    turn(&mut driver).await;
+    press(&input, 'q');
+    press(&input, ']');
+    assert_eq!(turn(&mut driver).await, quit);
+    assert_eq!(
+        driver.session().viewer.selected,
+        0,
+        "applied after quitting"
+    );
+}
