@@ -56,7 +56,11 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         eprintln!("europa: standard output is not a terminal");
         return ExitCode::from(EX_IOERR);
     }
-    let signals = match Signals::new([signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP]) {
+    let signals = match Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGINT,
+    ]) {
         Ok(signals) => signals,
         Err(error) => {
             eprintln!("europa: cannot handle signals: {error}");
@@ -74,6 +78,9 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(EX_IOERR);
         }
     };
+    // Before `try_init`, whose hook then restores the terminal before a panic
+    // is written.
+    crate::panic_hook::install();
     let mut terminal = match ratatui::try_init() {
         Ok(terminal) => terminal,
         Err(_) => {
@@ -111,13 +118,21 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     watch(input, signals);
     let end = runtime.block_on(run_loop(&mut terminal, &mut driver));
     ratatui::restore();
-    // Dropping the driver kills the kernel.
-    drop(driver);
-    match end {
-        Turn::Quit { .. } => ExitCode::SUCCESS,
-        Turn::Signal(number) => ExitCode::from((128 + number) as u8),
-        _ => ExitCode::from(EX_IOERR),
+    let (interrupt, code) = match end {
+        Turn::Quit { interrupt } => (interrupt, ExitCode::SUCCESS),
+        // The signal thread has killed the kernels, so nothing is waited for.
+        Turn::Signal(number) => return signalled(number),
+        _ => (driver.interrupts(), ExitCode::from(EX_IOERR)),
+    };
+    match runtime.block_on(driver.stop(interrupt)) {
+        Some(number) => signalled(number),
+        None => code,
     }
+}
+
+/// The exit code of a program that the signal `number` ended.
+fn signalled(number: i32) -> ExitCode {
+    ExitCode::from((128 + number) as u8)
 }
 
 /// Send what the terminal and the signals report to the loop, each from a
@@ -139,6 +154,8 @@ fn watch(input: UnboundedSender<Event>, mut signals: Signals) {
     });
     std::thread::spawn(move || {
         for signal in signals.forever() {
+            // Killed from here, because the loop may be busy drawing.
+            europa_kernel::kill_all_kernels();
             if input.send(Event::Signal(signal)).is_err() {
                 break;
             }

@@ -194,6 +194,11 @@ impl<B: Backend> Driver<B> {
         None
     }
 
+    /// Whether ending has a running cell to interrupt.
+    pub(crate) fn interrupts(&self) -> bool {
+        self.session.interrupts()
+    }
+
     /// Stop the kernel, returning the number of a signal that arrives before it
     /// is gone.
     pub(crate) async fn stop(&mut self, interrupt: bool) -> Option<i32> {
