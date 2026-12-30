@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use europa_core::{Notebook, RenderOptions, RenderedCell, SourceLanguage};
+use europa_core::{CellExecState, Notebook, RenderOptions, RenderedCell, SourceLanguage};
 
 use crate::image_view::ImageRenderer;
 
@@ -64,10 +64,21 @@ pub(crate) enum Effect {
     Quit,
 }
 
+/// One visible cell as it was drawn.
+pub(crate) struct Shown {
+    /// Display lines and image slots of the cell.
+    pub(crate) cell: RenderedCell,
+    /// Execution state the cell was drawn in. A cell whose state differs now
+    /// is drawn again.
+    // Read once the session redraws cells.
+    #[allow(dead_code)]
+    pub(crate) state: CellExecState,
+}
+
 /// Makes display lines for one cell.
 pub(crate) trait CellRenderer {
     /// Render the cell `index` with `options`.
-    fn render(&mut self, index: usize, options: &RenderOptions) -> RenderedCell;
+    fn render(&mut self, index: usize, options: &RenderOptions) -> Shown;
 }
 
 /// What the viewer shows.
@@ -97,7 +108,7 @@ pub(crate) struct Viewer {
     ///
     /// The background is decided when opening and stays the same until the
     /// viewer closes.
-    pub(crate) visible: BTreeMap<usize, RenderedCell>,
+    pub(crate) visible: BTreeMap<usize, Shown>,
     /// Waiting for the second `g` of `gg`.
     pub(crate) pending_g: bool,
 }
@@ -146,12 +157,12 @@ impl Viewer {
         let mut ordered: Vec<usize> = self.visible.keys().copied().collect();
         ordered.sort_unstable();
         for index in ordered {
-            if let Some(cell) = self.visible.get(&index) {
+            if let Some(shown) = self.visible.get(&index) {
                 if first {
-                    sum += cell.lines.len().saturating_sub(self.position.row);
+                    sum += shown.cell.lines.len().saturating_sub(self.position.row);
                     first = false;
                 } else {
-                    sum += cell.lines.len();
+                    sum += shown.cell.lines.len();
                 }
             }
         }
@@ -178,7 +189,7 @@ impl Viewer {
             let cell_height = self
                 .visible
                 .get(&index)
-                .map(|cell| cell.lines.len())
+                .map(|shown| shown.cell.lines.len())
                 .unwrap_or(0);
             sum += cell_height;
             if sum >= height {
@@ -208,7 +219,7 @@ impl Viewer {
             let cell_height = self
                 .visible
                 .get(&index)
-                .map(|cell| cell.lines.len())
+                .map(|shown| shown.cell.lines.len())
                 .unwrap_or(0);
             let shown = if first {
                 cell_height.saturating_sub(self.position.row)
@@ -318,7 +329,7 @@ fn step_down(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
     let first_height = viewer
         .visible
         .get(&viewer.position.cell)
-        .map(|cell| cell.lines.len())
+        .map(|shown| shown.cell.lines.len())
         .unwrap_or(0);
     if viewer.position.row + 1 < first_height {
         viewer.position.row += 1;
@@ -347,7 +358,7 @@ fn step_up(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
         let prev_height = viewer
             .visible
             .get(&prev)
-            .map(|cell| cell.lines.len())
+            .map(|shown| shown.cell.lines.len())
             .unwrap_or(1);
         viewer.position.cell = prev;
         viewer.position.row = prev_height.saturating_sub(1);
@@ -380,7 +391,7 @@ fn step_next_cell(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
         let cell_height = viewer
             .visible
             .get(&index)
-            .map(|cell| cell.lines.len())
+            .map(|shown| shown.cell.lines.len())
             .unwrap_or(0);
         sum += cell_height;
         if sum >= height {
@@ -432,7 +443,7 @@ fn apply_resize(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRender
         let old_height = viewer
             .visible
             .get(&viewer.position.cell)
-            .map(|cell| cell.lines.len());
+            .map(|shown| shown.cell.lines.len());
         viewer.visible.clear();
         viewer.columns = columns;
         viewer.rows = rows;
@@ -448,7 +459,7 @@ fn apply_resize(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRender
             viewer
                 .visible
                 .get(&index)
-                .map(|cell| cell.lines.len())
+                .map(|shown| shown.cell.lines.len())
                 .unwrap_or(0)
         };
         viewer.position = match (old_height, new_height) {
@@ -466,7 +477,7 @@ fn apply_resize(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRender
             let height = viewer
                 .visible
                 .get(&index)
-                .map(|cell| cell.lines.len())
+                .map(|shown| shown.cell.lines.len())
                 .unwrap_or(0);
             if viewer.position.row >= height.max(1) {
                 viewer.position.row = height.saturating_sub(1);
@@ -498,8 +509,8 @@ pub(crate) struct NotebookRenderer<'a> {
 }
 
 impl CellRenderer for NotebookRenderer<'_> {
-    fn render(&mut self, index: usize, options: &RenderOptions) -> RenderedCell {
-        crate::cell_display::cell_display(
+    fn render(&mut self, index: usize, options: &RenderOptions) -> Shown {
+        let cell = crate::cell_display::cell_display(
             &self.notebook.cells[index],
             index + 1,
             self.language,
@@ -507,6 +518,11 @@ impl CellRenderer for NotebookRenderer<'_> {
             &mut |source, image| {
                 self.images.insert(source, image);
             },
-        )
+        );
+        // Nothing runs cells here, so every cell is idle.
+        Shown {
+            cell,
+            state: CellExecState::Idle,
+        }
     }
 }

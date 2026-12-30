@@ -54,7 +54,7 @@ pub(crate) fn view(
     let mut ordered: Vec<usize> = viewer.visible.keys().copied().collect();
     ordered.sort_unstable();
     for (order, index) in ordered.iter().enumerate() {
-        let Some(cell) = viewer.visible.get(index) else {
+        let Some(cell) = viewer.visible.get(index).map(|shown| &shown.cell) else {
             continue;
         };
         let scroll = if order == 0 { viewer.position.row } else { 0 };

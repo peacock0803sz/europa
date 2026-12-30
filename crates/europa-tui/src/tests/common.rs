@@ -1,9 +1,11 @@
 //! Helpers to draw images on a test screen.
 
+use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroUsize};
 
 use europa_core::{
-    Cell, CellPixels, ImageSlot, Notebook, Output, RenderOptions, RenderedCell, SourceLanguage,
+    Cell, CellExecState, CellPixels, ImageSlot, Notebook, Output, RenderOptions, RenderedCell,
+    SourceLanguage,
 };
 use image::DynamicImage;
 use ratatui::backend::TestBackend;
@@ -366,20 +368,34 @@ pub(crate) struct RecordingRenderer<'a> {
     pub(crate) calls: Vec<usize>,
     /// Keeps pixels when set.
     pub(crate) images: Option<ImageRenderer>,
+    /// Execution states of the cells; the others are idle.
+    pub(crate) states: BTreeMap<usize, CellExecState>,
 }
 
 impl crate::viewer::CellRenderer for RecordingRenderer<'_> {
-    fn render(&mut self, index: usize, options: &RenderOptions) -> RenderedCell {
+    fn render(&mut self, index: usize, options: &RenderOptions) -> crate::viewer::Shown {
         self.calls.push(index);
         let language = self.language;
         let cell = &self.notebook.cells[index];
         let number = index + 1;
         let images = &mut self.images;
-        crate::cell_display::cell_display(cell, number, language, options, &mut |source, image| {
-            if let Some(kept) = images.as_mut() {
-                kept.insert(source, image);
-            }
-        })
+        let state = self
+            .states
+            .get(&index)
+            .copied()
+            .unwrap_or(CellExecState::Idle);
+        let cell = crate::cell_display::cell_display(
+            cell,
+            number,
+            language,
+            options,
+            &mut |source, image| {
+                if let Some(kept) = images.as_mut() {
+                    kept.insert(source, image);
+                }
+            },
+        );
+        crate::viewer::Shown { cell, state }
     }
 }
 
@@ -413,6 +429,7 @@ fn open_with_images_opt(
         language: notebook.source_language(),
         calls: Vec::new(),
         images,
+        states: BTreeMap::new(),
     };
     let viewer = crate::viewer::Viewer::open(
         "test.ipynb".to_owned(),
