@@ -82,23 +82,103 @@ fn reply_completes_and_promotes_next() {
 }
 
 #[test]
-fn failed_replies_mark_error_and_promote() {
+fn failed_replies_cancel_the_queue() {
     use europa_core::{CellExecState, ReplyStatus};
     for status in [ReplyStatus::Error, ReplyStatus::Aborted] {
         let mut state = ExecState::default();
         let _ = apply(&mut state, enqueue("c1"));
         let _ = apply(&mut state, enqueue("c2"));
+        let _ = apply(&mut state, enqueue("c3"));
         let _ = apply(&mut state, sent("c1", "m1"));
+        let dirty = state.is_dirty();
         let applied = apply(&mut state, reply("m1", status));
+        assert_eq!(applied.effect, None);
+        assert_eq!(applied.cell, Some("c1".to_owned()));
+        assert_eq!(applied.cancelled, ["c2", "c3"]);
         assert_eq!(state.state("c1"), CellExecState::Error);
-        assert_eq!(
-            applied.effect,
-            Some(ExecEffect::Execute {
-                cell_id: "c2".to_owned()
-            })
-        );
-        assert_eq!(state.state("c2"), CellExecState::Running);
+        assert_eq!(state.state("c2"), CellExecState::Idle);
+        assert_eq!(state.state("c3"), CellExecState::Idle);
+        assert_eq!(state.running(), None);
+        assert_eq!(state.queue().count(), 0);
+        assert_eq!(state.is_dirty(), dirty);
     }
+}
+
+#[test]
+fn a_failed_cell_that_was_queued_again_keeps_its_failure() {
+    use europa_core::{CellExecState, ReplyStatus};
+    let mut state = ExecState::default();
+    let _ = apply(&mut state, enqueue("c1"));
+    let _ = apply(&mut state, sent("c1", "m1"));
+    let _ = apply(&mut state, enqueue("c2"));
+    let _ = apply(&mut state, enqueue("c1"));
+    let applied = apply(&mut state, reply("m1", ReplyStatus::Error));
+    assert_eq!(applied.cancelled, ["c2", "c1"]);
+    assert_eq!(state.state("c1"), CellExecState::Error);
+    assert_eq!(state.state("c2"), CellExecState::Idle);
+}
+
+#[test]
+fn a_cancelled_cell_loses_the_result_of_an_earlier_run() {
+    use europa_core::{CellExecState, ReplyStatus};
+    let mut state = ExecState::default();
+    let _ = apply(&mut state, enqueue("c1"));
+    let _ = apply(&mut state, sent("c1", "m1"));
+    let _ = apply(&mut state, enqueue("c2"));
+    let _ = apply(&mut state, enqueue("c1"));
+    let _ = apply(&mut state, reply("m1", ReplyStatus::Ok));
+    assert_eq!(state.running(), Some("c2"));
+    let _ = apply(&mut state, sent("c2", "m2"));
+    let applied = apply(&mut state, reply("m2", ReplyStatus::Error));
+    assert_eq!(applied.cancelled, ["c1"]);
+    assert_eq!(state.state("c1"), CellExecState::Idle);
+    assert_eq!(state.state("c2"), CellExecState::Error);
+}
+
+#[test]
+fn a_cancelled_cell_runs_when_asked_again() {
+    use europa_core::ReplyStatus;
+    let mut state = ExecState::default();
+    let _ = apply(&mut state, enqueue("c1"));
+    let _ = apply(&mut state, enqueue("c2"));
+    let _ = apply(&mut state, sent("c1", "m1"));
+    let _ = apply(&mut state, reply("m1", ReplyStatus::Error));
+    let applied = apply(&mut state, enqueue("c2"));
+    assert_eq!(
+        applied.effect,
+        Some(ExecEffect::Execute {
+            cell_id: "c2".to_owned()
+        })
+    );
+}
+
+#[test]
+fn a_failure_with_an_empty_queue_cancels_nothing() {
+    use europa_core::ReplyStatus;
+    let mut state = ExecState::default();
+    let _ = apply(&mut state, enqueue("c1"));
+    let _ = apply(&mut state, sent("c1", "m1"));
+    let applied = apply(&mut state, reply("m1", ReplyStatus::Error));
+    assert!(applied.cancelled.is_empty());
+}
+
+#[test]
+fn empty_cancelled_ids_are_left_out_of_the_serialized_form() {
+    let text = serde_json::to_string(&Applied::default()).expect("serializes");
+    assert!(!text.contains("cancelled"), "{text}");
+    let read: Applied = serde_json::from_str(r#"{"effect":null,"cell":null}"#).expect("reads");
+    assert!(read.cancelled.is_empty());
+
+    let applied = Applied {
+        effect: None,
+        cell: Some("c1".to_owned()),
+        cancelled: vec!["c2".to_owned()],
+    };
+    let text = serde_json::to_string(&applied).expect("serializes");
+    assert_eq!(
+        serde_json::from_str::<Applied>(&text).expect("reads"),
+        applied
+    );
 }
 
 #[test]

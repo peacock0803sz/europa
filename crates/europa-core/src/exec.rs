@@ -9,6 +9,9 @@
 //! Pending clears are the exception: [`crate::apply_iopub`] records and ends
 //! them, and events only drop them together with their correlation entries.
 //!
+//! A failed or aborted run takes the rest of the queue with it: nothing is
+//! promoted, and the cancelled cells are reported in [`Applied::cancelled`].
+//!
 //! Cell status is derived from queue, running slot, and results rather than
 //! stored per cell. A correlation entry is kept until both `execute_reply` and
 //! `status: idle` have been observed for its message id, in either order, so
@@ -261,9 +264,13 @@ pub enum ExecEvent {
     },
     /// An `execute_reply` arrived on the shell channel.
     ///
-    /// Records the terminal result of the running cell and promotes the next
-    /// queued cell. Ignored when `parent` is not the running cell's message
-    /// id; [`Applied::cell`] is then `None`, so callers can log the unknown id.
+    /// Records the terminal result of the running cell. On `Ok` the next
+    /// queued cell is promoted. On `Error` and `Aborted` nothing is promoted:
+    /// the queue is emptied, the cells in it lose any earlier result, and
+    /// their ids are listed in [`Applied::cancelled`] in queue order. A failed
+    /// cell that was also queued for a rerun is listed and keeps its error.
+    /// Ignored when `parent` is not the running cell's message id;
+    /// [`Applied::cell`] is then `None`, so callers can log the unknown id.
     ///
     /// When it drops the correlation entry, it drops the pending clear for the
     /// same id too.
@@ -347,6 +354,11 @@ pub struct Applied {
     pub effect: Option<ExecEffect>,
     /// Cell a reply or output mapped to, if any.
     pub cell: Option<String>,
+    /// Ids of the cells a failed run took off the queue, in queue order.
+    ///
+    /// Left out of the serialized form when empty, and optional when read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled: Vec<String>,
 }
 
 impl ExecState {
@@ -376,6 +388,7 @@ impl ExecState {
                 Applied {
                     effect: self.promote(),
                     cell: None,
+                    cancelled: Vec::new(),
                 }
             }
             ExecEvent::Sent { cell_id, msg_id } => {
@@ -405,14 +418,28 @@ impl ExecState {
                     ReplyStatus::Ok => Outcome::Done,
                     ReplyStatus::Error | ReplyStatus::Aborted => Outcome::Error,
                 };
+                // A failure takes every waiting cell off the queue. Their
+                // earlier results go too, or a cell that succeeded before it
+                // was queued again would read as done.
+                let cancelled: Vec<String> = match outcome {
+                    Outcome::Done => Vec::new(),
+                    Outcome::Error => self.queue.drain(..).collect(),
+                };
+                for cell_id in &cancelled {
+                    self.results.remove(cell_id);
+                }
+                // Set after the cancelled results are gone, so that a failed
+                // cell that was also waiting for a rerun keeps its error.
                 self.results.insert(running.cell_id.clone(), outcome);
                 if running.idle_seen {
                     self.correlation.remove(&parent);
                     self.pending_clear.remove(&parent);
                 }
                 Applied {
+                    // Nothing is left to promote after a failure.
                     effect: self.promote(),
                     cell: Some(running.cell_id),
+                    cancelled,
                 }
             }
             ExecEvent::RemoveCell { cell_id } => {
@@ -432,6 +459,7 @@ impl ExecState {
                 Applied {
                     effect: self.promote(),
                     cell: None,
+                    cancelled: Vec::new(),
                 }
             }
             ExecEvent::Output { parent } => match self.correlation.get(&parent) {
@@ -441,6 +469,7 @@ impl ExecState {
                     Applied {
                         effect: None,
                         cell: Some(cell_id),
+                        cancelled: Vec::new(),
                     }
                 }
                 None => Applied::default(),

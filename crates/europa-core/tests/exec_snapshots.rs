@@ -72,6 +72,7 @@ fn failures_end_cells_as_error() {
         enqueue("c2"),
         sent("c1", "m1"),
         reply("m1", ReplyStatus::Error),
+        enqueue("c2"),
         sent("c2", "m2"),
         reply("m2", ReplyStatus::Aborted),
     ];
