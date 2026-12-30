@@ -372,3 +372,135 @@ fn quitting_works_after_a_first_g() {
     let effects = common::press(&mut session, &mut painter, KeyCode::Char('q'));
     assert_eq!(effects, [Effect::Quit { interrupt: false }]);
 }
+
+fn run_all(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
+    common::press(session, painter, KeyCode::Char('R'))
+}
+
+/// The kernel answers the send of `id` and then runs the cell to `status`,
+/// returning what the reply leads to.
+fn finish(
+    session: &mut Session,
+    painter: &mut TestPainter,
+    id: &str,
+    status: ReplyStatus,
+) -> Vec<Effect> {
+    assert_eq!(update(session, common::sent(id), painter), []);
+    update(session, common::reply(id, status), painter)
+}
+
+#[test]
+fn running_all_sends_the_cells_with_code_from_the_top() {
+    let notebook = common::notebook(&[
+        common::code_cell("a", None, &[]),
+        common::markdown_cell("# T"),
+        common::code_cell(" \n", None, &[]),
+        common::code_cell("b", None, &[]),
+    ]);
+    let (mut session, mut painter) = common::session(notebook, 80, 40);
+    assert_eq!(run_all(&mut session, &mut painter), [Effect::Find]);
+    let states: Vec<_> = (0..4).map(|index| state(&session, index)).collect();
+    assert_eq!(
+        states,
+        [
+            CellExecState::Running,
+            CellExecState::Idle,
+            CellExecState::Idle,
+            CellExecState::Queued
+        ]
+    );
+    let _ = update(&mut session, common::found(), &mut painter);
+    let effects = update(&mut session, common::started(), &mut painter);
+    assert_eq!(effects, [execute("a")]);
+    let effects = finish(&mut session, &mut painter, "m1", ReplyStatus::Ok);
+    assert_eq!(effects, [execute("b")]);
+}
+
+#[test]
+fn running_all_without_code_only_says_why() {
+    let julia = with_metadata(
+        r#"{"language_info":{"name":"julia"}}"#,
+        &[common::code_cell("a", None, &[])],
+    );
+    for (notebook, notice) in [
+        (
+            common::notebook(&[common::markdown_cell("# T")]),
+            "No cell in this notebook has code to run.",
+        ),
+        (julia, "Europa runs Python notebooks only."),
+    ] {
+        let (mut session, mut painter) = common::session(notebook, 80, 40);
+        assert_eq!(run_all(&mut session, &mut painter), []);
+        assert_eq!(session.screen().notice, Some(notice));
+    }
+}
+
+#[test]
+fn moving_during_a_run_leaves_the_queue_alone() {
+    let (mut session, mut painter) = common::session(code(&["a", "b", "c"]), 80, 40);
+    let _ = run_all(&mut session, &mut painter);
+    let states = |session: &Session| -> Vec<_> { (0..3).map(|n| state(session, n)).collect() };
+    let before = states(&session);
+    for key in ['j', 'k', ']', '[', 'g', 'g', 'G'] {
+        let effects = common::press(&mut session, &mut painter, KeyCode::Char(key));
+        assert_eq!(effects, [], "{key}");
+    }
+    assert_eq!(states(&session), before);
+}
+
+#[test]
+fn running_all_during_a_run_queues_every_cell_in_order() {
+    let (mut session, mut painter) = common::session(code(&["a", "b", "c"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    assert_eq!(run(&mut session, &mut painter), []);
+    assert_eq!(run_all(&mut session, &mut painter), []);
+    for (id, next) in [("m1", "a"), ("m2", "b"), ("m3", "c")] {
+        let effects = finish(&mut session, &mut painter, id, ReplyStatus::Ok);
+        assert_eq!(effects, [execute(next)]);
+    }
+}
+
+#[test]
+fn a_terminal_of_one_row_runs_all_cells_too() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 1);
+    assert_eq!(run_all(&mut session, &mut painter), [Effect::Find]);
+}
+
+#[test]
+fn a_failure_stops_the_queue_and_says_how_much_was_not_run() {
+    for status in [ReplyStatus::Error, ReplyStatus::Aborted] {
+        let notebook = common::notebook(&[
+            common::code_cell("a", None, &[]),
+            common::code_cell("b", None, &[]),
+            common::code_cell("c", Some(4), &[common::stream("stdout", "old\n")]),
+        ]);
+        let (mut session, mut painter) = common::session(notebook, 80, 40);
+        let _ = run_all(&mut session, &mut painter);
+        let _ = update(&mut session, common::found(), &mut painter);
+        let _ = update(&mut session, common::started(), &mut painter);
+        let effects = finish(&mut session, &mut painter, "m1", ReplyStatus::Ok);
+        assert_eq!(effects, [execute("b")]);
+
+        let effects = finish(&mut session, &mut painter, "m2", status);
+        assert_eq!(effects, [], "{status:?}");
+        assert_eq!(state(&session, 1), CellExecState::Error);
+        assert_eq!(state(&session, 2), CellExecState::Idle);
+        assert_eq!(result(&session, 2), (1, Some(4)));
+        assert_eq!(
+            session.screen().notice,
+            Some("Stopped after the failure: 1 queued cell(s) not run.")
+        );
+        assert_eq!(run(&mut session, &mut painter), [execute("a")]);
+    }
+}
+
+#[test]
+fn a_failure_with_nothing_queued_says_nothing() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let effects = finish(&mut session, &mut painter, "m1", ReplyStatus::Error);
+    assert_eq!(effects, []);
+    assert_eq!(session.screen().notice, None);
+}

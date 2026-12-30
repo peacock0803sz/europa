@@ -257,19 +257,29 @@ impl Session {
         viewer::update(&mut self.viewer, input, &mut cells)
     }
 
-    /// Queue the selected cell, or say why it cannot run.
-    fn run_selected(&mut self) -> Vec<Effect> {
+    /// Queue the selected cell, or every cell with code from the top, or say
+    /// why none can run.
+    fn run(&mut self, all: bool) -> Vec<Effect> {
         if self.notebook.source_language() != SourceLanguage::Python {
             return self.refuse("Europa runs Python notebooks only.");
         }
-        let Some(cell) = self.notebook.cells.get(self.viewer.selected) else {
-            return self.refuse("No cell in this notebook has code to run.");
-        };
-        if !runnable(cell) {
-            return self.refuse("This cell has no code to run.");
+        let selected = self.viewer.selected;
+        let ids: Vec<String> = self
+            .notebook
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|&(index, cell)| (all || index == selected) && runnable(cell))
+            .map(|(_, cell)| cell.id().to_owned())
+            .collect();
+        if ids.is_empty() {
+            return self.refuse(if all || self.notebook.cells.is_empty() {
+                "No cell in this notebook has code to run."
+            } else {
+                "This cell has no code to run."
+            });
         }
-        let id = cell.id().to_owned();
-        self.enqueue(vec![id])
+        self.enqueue(ids)
     }
 
     fn refuse(&mut self, why: &str) -> Vec<Effect> {
@@ -376,7 +386,14 @@ impl Session {
                 let Some(event) = event.exec_event() else {
                     return Vec::new();
                 };
-                if self.exec.apply(event).effect.is_some() {
+                let applied = self.exec.apply(event);
+                if !applied.cancelled.is_empty() {
+                    let count = applied.cancelled.len();
+                    self.notice = Some(format!(
+                        "Stopped after the failure: {count} queued cell(s) not run."
+                    ));
+                }
+                if applied.effect.is_some() {
                     self.send_running()
                 } else {
                     Vec::new()
@@ -477,8 +494,8 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
     // the keys that run cells.
     let quit = session.move_view(Input::Key(key), painter) == viewer::Effect::Quit;
     match key {
-        Key::RunCell => session.run_selected(),
-        Key::RunAll => todo!(),
+        Key::RunCell => session.run(false),
+        Key::RunAll => session.run(true),
         _ if quit => vec![Effect::Quit {
             interrupt: session.interrupts(),
         }],
