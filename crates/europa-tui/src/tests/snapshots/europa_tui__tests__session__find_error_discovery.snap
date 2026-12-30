@@ -1,0 +1,8 @@
+---
+source: crates/europa-tui/src/tests/session.rs
+expression: error.to_string()
+---
+kernel.python must be an absolute path, but it is set to py/bin/python.
+Set it to the absolute path of a Python that has ipykernel.
+
+Europa config: /home/me/.config/europa/config.toml

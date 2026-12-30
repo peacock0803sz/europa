@@ -8,9 +8,9 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use europa_core::{
-    apply_iopub, begin_run, Cell, CellExecState, CellPixels, Discovery, DiscoveryError, ExecEvent,
-    ExecState, KernelError, KernelEvent, KernelLaunch, MsgId, Notebook, RenderOptions,
-    RenderedCell, SourceLanguage, SpawnError,
+    apply_iopub, begin_run, kernel_died_message, Cell, CellExecState, CellPixels, Discovery,
+    DiscoveryError, ExecEvent, ExecState, KernelError, KernelEvent, KernelLaunch, MsgId, Notebook,
+    RenderOptions, RenderedCell, SourceLanguage, SpawnError, WarningReason,
 };
 
 use crate::config::ConfigError;
@@ -95,9 +95,24 @@ pub(crate) enum FindError {
 }
 
 impl std::fmt::Display for FindError {
+    /// Write the message that is shown in place of the cells.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = f;
-        todo!()
+        match self {
+            Self::Config(ConfigError { path, reason }) => write!(
+                f,
+                "Cannot use the Europa config {}:\n{reason}\n\n\
+                 Fix or remove the file, then run the cell again. \
+                 Europa did not look for another Python.",
+                path.display()
+            ),
+            Self::Discovery { error, config } => {
+                write!(f, "{error}")?;
+                if let Some(path) = config {
+                    write!(f, "\n\nEuropa config: {}", path.display())?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -399,9 +414,35 @@ impl Session {
                     Vec::new()
                 }
             }
+            KernelEvent::Died { exit, stderr_tail } => {
+                if self.phase == Phase::Ready {
+                    self.reset();
+                    self.phase = Phase::Dead;
+                    self.show(kernel_died_message(exit, &stderr_tail));
+                }
+                Vec::new()
+            }
+            KernelEvent::Warning { reason, detail, .. } => {
+                let notice = match reason {
+                    WarningReason::BadSignature => {
+                        "Ignored a kernel message whose signature does not match.".to_owned()
+                    }
+                    WarningReason::Malformed => {
+                        format!("Ignored a kernel message that could not be read: {detail}")
+                    }
+                    // Europa has no use for the message types it does not know.
+                    WarningReason::UnknownType => return Vec::new(),
+                };
+                self.notice = Some(notice);
+                Vec::new()
+            }
             KernelEvent::Restarted { .. } => Vec::new(),
-            KernelEvent::Died { .. } | KernelEvent::Warning { .. } => todo!(),
         }
+    }
+
+    /// Show `text` in place of the cells, instead of any text shown before.
+    fn show(&mut self, text: String) {
+        self.message = Some(Message::new(text, self.viewer.columns, self.viewer.rows));
     }
 }
 
@@ -451,6 +492,9 @@ pub(crate) fn update(
                 cell_pixels,
             };
             let _ = session.move_view(input, painter);
+            if let Some(message) = &mut session.message {
+                message.resize(columns, rows);
+            }
             Vec::new()
         }
         Msg::Found(Ok(found)) if session.phase == Phase::Finding => {
@@ -458,9 +502,23 @@ pub(crate) fn update(
             session.phase = Phase::Starting;
             session.launch().map(Effect::Start).into_iter().collect()
         }
+        Msg::Found(Err(error)) if session.phase == Phase::Finding => {
+            session.reset();
+            session.phase = Phase::Off;
+            session.show(error.to_string());
+            Vec::new()
+        }
         Msg::Started(Ok(())) if session.phase == Phase::Starting => {
             session.phase = Phase::Ready;
             session.send_running()
+        }
+        Msg::Started(Err(error)) if session.phase == Phase::Starting => {
+            session.reset();
+            // No kernel is left to have reported them.
+            session.held.clear();
+            session.phase = Phase::Off;
+            session.show(error.to_string());
+            Vec::new()
         }
         Msg::Sent(result) if session.sending => {
             session.sending = false;
@@ -483,12 +541,26 @@ pub(crate) fn update(
             Vec::new()
         }
         Msg::Kernel(event) => session.apply_event(event),
-        Msg::Found(Ok(_)) | Msg::Started(Ok(())) | Msg::Sent(_) => Vec::new(),
-        Msg::Found(Err(_)) | Msg::Started(Err(_)) => todo!(),
+        Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) => Vec::new(),
     }
 }
 
 fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -> Vec<Effect> {
+    // A message takes the keys for itself, and the notice waits behind it.
+    if let Some(message) = &mut session.message {
+        match key {
+            Key::Quit | Key::Close => session.message = None,
+            Key::Down => message.scroll(true, session.viewer.rows),
+            Key::Up => message.scroll(false, session.viewer.rows),
+            Key::Exit => {
+                return vec![Effect::Quit {
+                    interrupt: session.interrupts(),
+                }]
+            }
+            _ => {}
+        }
+        return Vec::new();
+    }
     session.notice = None;
     // The viewer moves on the movement keys, and only ends a pending `g` on
     // the keys that run cells.

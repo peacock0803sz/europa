@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use europa_core::{
     Cell, CellExecState, CellPixels, Discovery, ImageSlot, IopubMsg, KernelEvent, KernelStatus,
-    MsgId, Notebook, Output, PythonSource, RenderOptions, RenderedCell, ReplyStatus,
+    MsgId, Notebook, Output, ProcessExit, PythonSource, RenderOptions, RenderedCell, ReplyStatus,
     SourceLanguage,
 };
 use image::DynamicImage;
@@ -685,4 +685,12 @@ pub(crate) fn kernel_stream(parent: &str, text: &str) -> Msg {
 /// Draw the screen of `session` with a half-block renderer.
 pub(crate) fn session_frame(session: &Session) -> String {
     frame_of(&session.screen(), &mut halfblocks())
+}
+
+/// The kernel was killed.
+pub(crate) fn died() -> Msg {
+    Msg::Kernel(KernelEvent::Died {
+        exit: ProcessExit::Signal(9),
+        stderr_tail: "Killed\n".to_owned(),
+    })
 }

@@ -1,0 +1,8 @@
+---
+source: crates/europa-tui/src/tests/session.rs
+expression: error.to_string()
+---
+Cannot use the Europa config /home/me/.config/europa/config.toml:
+invalid table header
+
+Fix or remove the file, then run the cell again. Europa did not look for another Python.

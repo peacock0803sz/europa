@@ -1,12 +1,15 @@
 //! Running cells, from messages to effects and state.
 
 use europa_core::{
-    Cell, CellExecState, CellPixels, IopubMsg, KernelError, KernelEvent, KernelLaunch, MsgId,
-    Notebook, ProcessExit, PythonSource, ReplyStatus,
+    kernel_died_message, Cell, CellExecState, CellPixels, DiscoveryError, IopubMsg, JsonMap,
+    KernelError, KernelEvent, KernelInfo, KernelLaunch, LanguageInfo, MsgId, Notebook, ProcessExit,
+    PythonSource, ReplyStatus, SpawnError, SpawnErrorKind, WarningReason,
 };
 use ratatui::crossterm::event::KeyCode;
 
-use crate::session::{update, Effect, Msg, Session};
+use crate::config::ConfigError;
+use crate::message::Message;
+use crate::session::{update, Effect, FindError, Msg, Phase, Session};
 use crate::tests::common::{self, TestPainter};
 use crate::viewer::Key;
 
@@ -503,4 +506,301 @@ fn a_failure_with_nothing_queued_says_nothing() {
     let effects = finish(&mut session, &mut painter, "m1", ReplyStatus::Error);
     assert_eq!(effects, []);
     assert_eq!(session.screen().notice, None);
+}
+
+fn press(session: &mut Session, painter: &mut TestPainter, code: KeyCode) {
+    assert_eq!(common::press(session, painter, code), [], "{code:?}");
+}
+
+fn close(session: &mut Session, painter: &mut TestPainter) {
+    press(session, painter, KeyCode::Char('q'));
+    assert!(session.message.is_none());
+}
+
+fn text(session: &Session) -> &str {
+    &session.message.as_ref().expect("a message").text
+}
+
+fn saved(session: &Session) -> String {
+    europa_core::serialize(&session.notebook)
+}
+
+fn config_error() -> ConfigError {
+    ConfigError {
+        path: "/home/me/.config/europa/config.toml".into(),
+        reason: "invalid table header".to_owned(),
+    }
+}
+
+/// A MIME bundle of plain text.
+fn bundle(text: &str) -> JsonMap {
+    JsonMap::from([("text/plain".to_owned(), text.into())])
+}
+
+#[test]
+fn a_failed_search_says_why_and_searches_again_next_time() {
+    let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
+    let _ = run_all(&mut session, &mut painter);
+    let found = Msg::Found(Err(FindError::Config(config_error())));
+    assert_eq!(update(&mut session, found, &mut painter), []);
+    assert_eq!(session.phase, Phase::Off);
+    assert_eq!(state(&session, 0), CellExecState::Idle);
+    assert_eq!(state(&session, 1), CellExecState::Idle);
+    assert_eq!(
+        text(&session),
+        FindError::Config(config_error()).to_string()
+    );
+    close(&mut session, &mut painter);
+    assert_eq!(run(&mut session, &mut painter), [Effect::Find]);
+}
+
+#[test]
+fn find_error_config_snapshot() {
+    let error = FindError::Config(config_error());
+    insta::assert_snapshot!("find_error_config", error.to_string());
+}
+
+#[test]
+fn find_error_discovery_snapshot() {
+    let error = FindError::Discovery {
+        error: DiscoveryError::ConfigNotAbsolute {
+            path: "py/bin/python".into(),
+        },
+        config: Some(config_error().path),
+    };
+    insta::assert_snapshot!("find_error_discovery", error.to_string());
+}
+
+#[test]
+fn a_search_without_a_config_file_names_none() {
+    let error = FindError::Discovery {
+        error: DiscoveryError::ConfigNotAbsolute { path: "py".into() },
+        config: None,
+    };
+    assert!(!error.to_string().contains("Europa config"), "{error}");
+}
+
+#[test]
+fn a_failed_start_says_why_and_starts_the_same_python_next_time() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = run(&mut session, &mut painter);
+    let start = update(&mut session, common::found(), &mut painter);
+    let error = SpawnError {
+        kind: SpawnErrorKind::IpykernelMissing,
+        python: "/proj/.venv/bin/python".into(),
+        stderr_tail: String::new(),
+    };
+    let failed = Msg::Started(Err(error.clone()));
+    assert_eq!(update(&mut session, failed, &mut painter), []);
+    assert_eq!(session.phase, Phase::Off);
+    assert_eq!(state(&session, 0), CellExecState::Idle);
+    assert_eq!(text(&session), error.to_string());
+    assert_eq!(session.screen().source, Some(&PythonSource::DotVenv));
+    close(&mut session, &mut painter);
+    assert_eq!(run(&mut session, &mut painter), start);
+}
+
+#[test]
+fn a_death_returns_queued_cells_to_idle_and_keeps_the_rest() {
+    let (mut session, mut painter) = common::session(code(&["a", "b", "c"]), 80, 40);
+    let _ = run_all(&mut session, &mut painter);
+    let start = update(&mut session, common::found(), &mut painter);
+    let _ = update(&mut session, common::started(), &mut painter);
+    let _ = finish(&mut session, &mut painter, "m1", ReplyStatus::Ok);
+    let _ = update(&mut session, common::sent("m2"), &mut painter);
+    let partial = common::kernel_stream("m2", "partial\n");
+    let _ = update(&mut session, partial, &mut painter);
+
+    assert_eq!(update(&mut session, common::died(), &mut painter), []);
+    assert_eq!(session.phase, Phase::Dead);
+    assert_eq!(session.screen().kernel, "dead");
+    assert_eq!(state(&session, 0), CellExecState::Done);
+    assert_eq!(state(&session, 1), CellExecState::Idle);
+    assert_eq!(state(&session, 2), CellExecState::Idle);
+    assert_eq!(result(&session, 1), (1, None));
+    let died = kernel_died_message(ProcessExit::Signal(9), "Killed\n");
+    assert_eq!(text(&session), died);
+
+    close(&mut session, &mut painter);
+    assert_eq!(run(&mut session, &mut painter), start);
+}
+
+#[test]
+fn a_death_while_idle_quits_without_interrupting() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = finish(&mut session, &mut painter, "m1", ReplyStatus::Error);
+    let _ = update(&mut session, common::died(), &mut painter);
+    assert_eq!(session.phase, Phase::Dead);
+    assert_eq!(state(&session, 0), CellExecState::Error);
+    let effects = update(&mut session, Msg::Key(Key::Exit), &mut painter);
+    assert_eq!(effects, [Effect::Quit { interrupt: false }]);
+}
+
+#[test]
+fn a_new_kernel_does_not_replace_the_displays_of_a_dead_one() {
+    let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let shown = IopubMsg::DisplayData {
+        parent: MsgId::new("m1"),
+        data: bundle("before"),
+        metadata: JsonMap::new(),
+        display_id: Some("p".to_owned()),
+    };
+    let _ = update(&mut session, common::sent("m1"), &mut painter);
+    let shown = Msg::Kernel(KernelEvent::Iopub(shown));
+    let _ = update(&mut session, shown, &mut painter);
+    let _ = update(&mut session, common::died(), &mut painter);
+    close(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let effects = update(&mut session, common::started(), &mut painter);
+    assert_eq!(effects, [execute("b")]);
+    let _ = update(&mut session, common::sent("m2"), &mut painter);
+    let replaced = IopubMsg::UpdateDisplayData {
+        parent: MsgId::new("m2"),
+        data: bundle("after"),
+        metadata: JsonMap::new(),
+        display_id: "p".to_owned(),
+    };
+    let replaced = Msg::Kernel(KernelEvent::Iopub(replaced));
+    assert_eq!(update(&mut session, replaced, &mut painter), []);
+    assert!(saved(&session).contains("before"));
+    assert!(!saved(&session).contains("after"));
+}
+
+#[test]
+fn a_death_right_after_the_start_is_told_after_the_send() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = run(&mut session, &mut painter);
+    let start = update(&mut session, common::found(), &mut painter);
+    assert_eq!(update(&mut session, common::died(), &mut painter), []);
+    assert_eq!(session.phase, Phase::Starting);
+    assert!(session.message.is_none());
+
+    let effects = update(&mut session, common::started(), &mut painter);
+    assert_eq!(effects, [execute("a")]);
+    let dead = KernelError::Dead {
+        exit: ProcessExit::Signal(9),
+    };
+    assert_eq!(update(&mut session, Msg::Sent(Err(dead)), &mut painter), []);
+    assert_eq!(session.phase, Phase::Dead);
+    assert!(text(&session).starts_with("The kernel died"));
+    close(&mut session, &mut painter);
+    assert_eq!(run(&mut session, &mut painter), start);
+}
+
+#[test]
+fn warnings_become_notices_without_touching_the_run() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = update(&mut session, common::sent("m1"), &mut painter);
+    let warnings = [
+        (
+            WarningReason::BadSignature,
+            "Ignored a kernel message whose signature does not match.",
+        ),
+        (
+            WarningReason::Malformed,
+            "Ignored a kernel message that could not be read: bad json",
+        ),
+    ];
+    let warning = |reason| {
+        Msg::Kernel(KernelEvent::Warning {
+            reason,
+            msg_type: None,
+            detail: "bad json".to_owned(),
+        })
+    };
+    for (reason, notice) in warnings {
+        assert_eq!(update(&mut session, warning(reason), &mut painter), []);
+        assert_eq!(session.screen().notice, Some(notice));
+    }
+    session.notice = None;
+    let info = KernelInfo {
+        protocol_version: "5.4".to_owned(),
+        implementation: "ipython".to_owned(),
+        implementation_version: "9.0".to_owned(),
+        language: LanguageInfo {
+            name: "python".to_owned(),
+            version: "3.14".to_owned(),
+            file_extension: None,
+        },
+        banner: String::new(),
+    };
+    for msg in [
+        warning(WarningReason::UnknownType),
+        Msg::Kernel(KernelEvent::Restarted { info }),
+    ] {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+        assert_eq!(session.screen().notice, None);
+    }
+    assert_eq!(state(&session, 0), CellExecState::Running);
+    assert_eq!(result(&session, 0), (0, None));
+}
+
+/// 31 lines, which do not fit on a screen of 24 rows.
+fn long_text() -> String {
+    (1..=31).map(|n| format!("line {n}\n")).collect()
+}
+
+#[test]
+fn keys_scroll_and_close_a_message() {
+    let (mut session, mut painter) = common::session(common::large_notebook(10), 80, 24);
+    next(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    let view = (session.viewer.selected, session.viewer.position);
+    let open = |session: &mut Session| {
+        session.message = Some(Message::new(long_text(), 80, 24));
+    };
+    open(&mut session);
+    for (code, top) in [
+        (KeyCode::Char('j'), 1),
+        (KeyCode::Down, 2),
+        (KeyCode::Char('k'), 1),
+        (KeyCode::Up, 0),
+    ] {
+        press(&mut session, &mut painter, code);
+        assert_eq!(session.message.as_ref().expect("shown").top, top);
+    }
+    for code in ['r', 'R', ']', '[', 'g', 'g', 'G'] {
+        press(&mut session, &mut painter, KeyCode::Char(code));
+        assert_eq!(text(&session), long_text(), "{code}");
+        assert_eq!(session.phase, Phase::Off, "{code}");
+    }
+    assert_eq!((session.viewer.selected, session.viewer.position), view);
+    for code in [KeyCode::Esc, KeyCode::Char('q')] {
+        open(&mut session);
+        press(&mut session, &mut painter, code);
+        assert!(session.message.is_none(), "{code:?}");
+        assert_eq!((session.viewer.selected, session.viewer.position), view);
+    }
+    open(&mut session);
+    let effects = update(&mut session, Msg::Key(Key::Exit), &mut painter);
+    assert_eq!(effects, [Effect::Quit { interrupt: false }]);
+}
+
+#[test]
+fn a_message_takes_resizes_events_and_newer_messages() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 24);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = update(&mut session, common::sent("m1"), &mut painter);
+    session.message = Some(Message::new("x".repeat(100), 80, 24));
+    let resize = Msg::Resize {
+        columns: 40,
+        rows: 24,
+        cell_pixels: CellPixels::DEFAULT,
+    };
+    assert_eq!(update(&mut session, resize, &mut painter), []);
+    assert_eq!(session.message.as_ref().expect("shown").lines.len(), 3);
+    let output = common::kernel_stream("m1", "out\n");
+    assert_eq!(update(&mut session, output, &mut painter), []);
+    close(&mut session, &mut painter);
+    session.settle(&mut painter);
+    let rows = common::rows_of(&session.screen());
+    assert!(rows.iter().any(|row| row.trim_end() == "out"), "{rows:?}");
+
+    session.message = Some(Message::new("old".to_owned(), 40, 24));
+    let _ = update(&mut session, common::died(), &mut painter);
+    assert!(text(&session).starts_with("The kernel died"));
 }
