@@ -693,3 +693,15 @@ fn run_states_snapshot() {
     );
     insta::assert_snapshot!("run_states", common::frame(&viewer, &notebook));
 }
+
+#[test]
+fn selected_cell_snapshot() {
+    let notebook = common::notebook(&[
+        common::code_cell("x = 1\n", Some(1), &[]),
+        common::markdown_cell("# T\n"),
+        common::raw_cell("r\n"),
+    ]);
+    let (mut viewer, mut recorder) = common::open(&notebook, 40, 12);
+    apply(&mut viewer, &mut recorder, crate::viewer::Key::NextCell);
+    insta::assert_snapshot!("selected_cell", common::frame(&viewer, &notebook));
+}

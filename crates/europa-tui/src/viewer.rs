@@ -25,13 +25,13 @@ pub(crate) enum Key {
     Down,
     /// Move up one line.
     Up,
-    /// Move to the next cell.
+    /// Select the next cell.
     NextCell,
-    /// Move to the previous cell.
+    /// Show the border of the selected cell, or select the previous cell.
     PrevCell,
-    /// Wait for the next key to decide on going to the top.
+    /// Wait for the next key to decide on selecting the first cell.
     GPrefix,
-    /// Move to the bottom.
+    /// Select the last cell and move to the bottom.
     Bottom,
     /// Run the selected cell, `r`.
     RunCell,
@@ -165,6 +165,11 @@ impl Viewer {
         usize::from(self.rows.saturating_sub(1))
     }
 
+    /// Whether there are cells and room to show them, which moving needs.
+    fn can_move(&self) -> bool {
+        self.viewport_lines() != 0 && self.cell_count != 0 && self.columns != 0
+    }
+
     fn visible_sum(&self) -> usize {
         let mut sum = 0usize;
         let mut first = true;
@@ -267,8 +272,7 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                 match key {
                     Key::GPrefix => {
                         viewer.pending_g = false;
-                        viewer.position = Position { cell: 0, row: 0 };
-                        viewer.fill_visible(renderer);
+                        step_top(viewer, renderer);
                         return Effect::None;
                     }
                     Key::Quit | Key::Exit => return Effect::Quit,
@@ -292,11 +296,13 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                 Key::Down => {
                     viewer.pending_g = false;
                     step_down(viewer, renderer);
+                    select_visible(viewer);
                     Effect::None
                 }
                 Key::Up => {
                     viewer.pending_g = false;
                     step_up(viewer, renderer);
+                    select_visible(viewer);
                     Effect::None
                 }
                 Key::NextCell => {
@@ -332,11 +338,56 @@ fn needs_bottom(viewer: &Viewer) -> bool {
     viewer.visible_sum() < viewer.viewport_lines()
 }
 
-fn step_down(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
+/// After a line move, keep the selection on a cell that shows: when it
+/// scrolled out of the viewport, the nearest cell in it takes over.
+fn select_visible(viewer: &mut Viewer) {
+    if let Some((first, last)) = viewer.visible_range() {
+        viewer.selected = viewer.selected.clamp(first, last);
+    }
+}
+
+/// Put the border of `cell` at the top of the viewport, or stop at the bottom
+/// limit when the cells from it down do not fill the viewport.
+fn show_from(viewer: &mut Viewer, cell: usize, renderer: &mut dyn CellRenderer) {
     let height = viewer.viewport_lines();
-    if height == 0 || viewer.cell_count == 0 || viewer.columns == 0 {
+    let mut sum = 0usize;
+    let mut index = cell;
+    while index < viewer.cell_count {
+        if !viewer.visible.contains_key(&index) {
+            let rendered = renderer.render(index, &viewer.options);
+            viewer.visible.insert(index, rendered);
+        }
+        let cell_height = viewer
+            .visible
+            .get(&index)
+            .map(|shown| shown.cell.lines.len())
+            .unwrap_or(0);
+        sum += cell_height;
+        if sum >= height {
+            viewer.position = Position { cell, row: 0 };
+            viewer.fill_visible(renderer);
+            return;
+        }
+        index += 1;
+    }
+    viewer.position = viewer.bottom(renderer);
+    viewer.fill_visible(renderer);
+}
+
+fn step_top(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
+    if !viewer.can_move() {
         return;
     }
+    viewer.selected = 0;
+    viewer.position = Position { cell: 0, row: 0 };
+    viewer.fill_visible(renderer);
+}
+
+fn step_down(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
+    if !viewer.can_move() {
+        return;
+    }
+    let height = viewer.viewport_lines();
     let sum = viewer.visible_sum();
     let last = viewer.last_visible().unwrap_or(viewer.position.cell);
     if sum <= height && last + 1 >= viewer.cell_count {
@@ -359,8 +410,7 @@ fn step_down(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
 }
 
 fn step_up(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
-    let height = viewer.viewport_lines();
-    if height == 0 || viewer.cell_count == 0 || viewer.columns == 0 {
+    if !viewer.can_move() {
         return;
     }
     if viewer.position.row > 0 {
@@ -385,63 +435,36 @@ fn step_up(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
 }
 
 fn step_next_cell(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
-    let height = viewer.viewport_lines();
-    if height == 0 || viewer.cell_count == 0 || viewer.columns == 0 {
+    if !viewer.can_move() {
         return;
     }
-    let Some(next) = viewer.position.cell.checked_add(1) else {
-        return;
-    };
-    if next >= viewer.cell_count {
+    if viewer.selected + 1 < viewer.cell_count {
+        viewer.selected += 1;
+        show_from(viewer, viewer.selected, renderer);
+    } else {
         viewer.position = viewer.bottom(renderer);
         viewer.fill_visible(renderer);
-        return;
     }
-    let mut sum = 0usize;
-    let mut index = next;
-    while index < viewer.cell_count {
-        if !viewer.visible.contains_key(&index) {
-            let rendered = renderer.render(index, &viewer.options);
-            viewer.visible.insert(index, rendered);
-        }
-        let cell_height = viewer
-            .visible
-            .get(&index)
-            .map(|shown| shown.cell.lines.len())
-            .unwrap_or(0);
-        sum += cell_height;
-        if sum >= height {
-            viewer.position = Position { cell: next, row: 0 };
-            viewer.fill_visible(renderer);
-            return;
-        }
-        index += 1;
-    }
-    viewer.position = viewer.bottom(renderer);
-    viewer.fill_visible(renderer);
 }
 
 fn step_prev_cell(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
-    let height = viewer.viewport_lines();
-    if height == 0 || viewer.cell_count == 0 || viewer.columns == 0 {
+    if !viewer.can_move() {
         return;
     }
-    if viewer.position.row > 0 {
-        viewer.position.row = 0;
-    } else if viewer.position.cell > 0 {
-        viewer.position.cell -= 1;
-        viewer.position.row = 0;
-    } else {
-        return;
+    // With the border of the selected cell above the viewport, show it first.
+    if (viewer.position.cell, viewer.position.row) > (viewer.selected, 0) {
+        show_from(viewer, viewer.selected, renderer);
+    } else if viewer.selected > 0 {
+        viewer.selected -= 1;
+        show_from(viewer, viewer.selected, renderer);
     }
-    viewer.fill_visible(renderer);
 }
 
 fn step_bottom(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
-    let height = viewer.viewport_lines();
-    if height == 0 || viewer.cell_count == 0 || viewer.columns == 0 {
+    if !viewer.can_move() {
         return;
     }
+    viewer.selected = viewer.cell_count - 1;
     viewer.position = viewer.bottom(renderer);
     viewer.fill_visible(renderer);
 }
