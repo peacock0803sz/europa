@@ -3,6 +3,8 @@
 use std::num::{NonZeroU16, NonZeroUsize};
 
 use europa_core::{Background, RenderOptions};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 
 use crate::tests::common;
 
@@ -537,4 +539,33 @@ fn file_names_lose_controls() {
         crate::viewer_view::status_name(Path::new("plain.ipynb")),
         "plain.ipynb"
     );
+}
+
+#[test]
+fn a_frame_fits_a_buffer_of_another_size_than_the_viewer() {
+    // The terminal can shrink before its resize event arrives, and output can
+    // redraw the screen meanwhile.
+    let data = base64_simd::STANDARD.encode_to_string(common::png(640, 480));
+    let image = format!(
+        "{{\"output_type\":\"display_data\",\"data\":{{\"image/png\":\"{data}\"}},\"metadata\":{{}}}}"
+    );
+    let mut cells = vec![common::code_cell("plot()\n", Some(1), &[image])];
+    cells.push(common::code_cell(
+        &"x = 1234567890123456789012345678901234567890123456789012345678901234567890\n".repeat(5),
+        Some(2),
+        &[],
+    ));
+    let notebook = common::notebook(&cells);
+    let options = RenderOptions::new(NonZeroU16::new(80).expect("non-zero"));
+    let images = common::renderer(
+        ratatui_image::picker::ProtocolType::Halfblocks,
+        crate::image_protocol::ColorDepth::TrueColor,
+        crate::image_cache::DEFAULT_LIMIT,
+    );
+    let (viewer, mut recorder) = common::open_with_images(&notebook, 80, 40, options, images);
+    let images = recorder.images.as_mut().expect("images");
+    for (columns, rows) in [(60, 20), (100, 50), (80, 1), (1, 40)] {
+        let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
+        let _ = crate::viewer_view::view(&common::screen(&viewer, &notebook), &mut buf, images);
+    }
 }

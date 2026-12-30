@@ -53,10 +53,15 @@ pub(crate) fn view(
     renderer: &mut ImageRenderer,
 ) -> Vec<Placement> {
     let Screen { viewer, notebook } = *screen;
-    if viewer.rows == 0 || viewer.columns == 0 {
+    // A terminal that has shrunk hands over a smaller buffer before its resize
+    // event arrives, when output redraws the screen in between, and writing
+    // outside a buffer panics.
+    let columns = viewer.columns.min(buf.area.width);
+    let rows = viewer.rows.min(buf.area.height);
+    if rows == 0 || columns == 0 {
         return Vec::new();
     }
-    let height = viewer.rows.saturating_sub(1);
+    let height = rows - 1;
     let mut placements = Vec::new();
     let mut used: u16 = 0;
     let mut ordered: Vec<usize> = viewer.visible.keys().copied().collect();
@@ -75,7 +80,7 @@ pub(crate) fn view(
         if shown == 0 {
             continue;
         }
-        let area = Rect::new(0, used, viewer.columns, shown);
+        let area = Rect::new(0, used, columns, shown);
         let outputs: &[europa_core::Output] = match notebook.cells.get(*index) {
             Some(europa_core::Cell::Code(code)) => &code.outputs,
             _ => &[],
@@ -86,23 +91,21 @@ pub(crate) fn view(
     }
     if viewer.cell_count == 0 && height >= 1 {
         let style = Style::new().add_modifier(Modifier::DIM);
-        buf.set_stringn(0, 0, "[no cells]", usize::from(viewer.columns), style);
+        buf.set_stringn(0, 0, "[no cells]", usize::from(columns), style);
     }
-    draw_status(viewer, buf);
+    draw_status(viewer, Rect::new(0, rows - 1, columns, 1), buf);
     placements
 }
 
-fn draw_status(viewer: &Viewer, buf: &mut Buffer) {
-    if viewer.rows == 0 || viewer.columns == 0 {
-        return;
-    }
+/// Draw the status line into `line`, which is one row tall.
+fn draw_status(viewer: &Viewer, line: Rect, buf: &mut Buffer) {
     let count = viewer.cell_count;
     let range = match viewer.visible_range() {
         None => format!("/{count}"),
         Some((first, last)) if first == last => format!("{}/{count}", first + 1),
         Some((first, last)) => format!("{}-{}/{}", first + 1, last + 1, count),
     };
-    let width = usize::from(viewer.columns);
+    let width = usize::from(line.width);
     let range_shown: String = if range.chars().count() > width {
         range.chars().take(width).collect()
     } else {
@@ -117,10 +120,9 @@ fn draw_status(viewer: &Viewer, buf: &mut Buffer) {
     let gaps = width
         .saturating_sub(file_shown.chars().count())
         .saturating_sub(range_shown.chars().count());
-    let mut line = file_shown;
-    line.extend(std::iter::repeat_n(' ', gaps));
-    line.push_str(&range_shown);
+    let mut text = file_shown;
+    text.extend(std::iter::repeat_n(' ', gaps));
+    text.push_str(&range_shown);
     let style = Style::new().add_modifier(Modifier::REVERSED);
-    let y = viewer.rows - 1;
-    buf.set_stringn(0, y, &line, width, style);
+    buf.set_stringn(line.x, line.y, &text, width, style);
 }
