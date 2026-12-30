@@ -6,7 +6,7 @@ use europa_core::{
     LanguageInfo, MsgId, Notebook, Output, ProcessExit, PythonSource, Rejection, ReplyStatus,
     SpawnError, SpawnErrorKind, WarningReason,
 };
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::ConfigError;
 use crate::message::Message;
@@ -1029,4 +1029,102 @@ fn output_of_the_top_cell_keeps_the_view_in_place() {
     let _ = update(&mut session, common::sent("m2"), &mut painter);
     session.settle(&mut painter);
     assert_eq!(session.viewer.position, Position { cell: 0, row: 1 });
+}
+
+/// A run through every branch of the session, from moves to quitting.
+fn scenario() -> Vec<Msg> {
+    let key = |code: KeyCode| {
+        let event = KeyEvent::new(code, KeyModifiers::NONE);
+        Msg::Key(crate::keymap::key_from(event).expect("mapped"))
+    };
+    let type_key = |c: char| key(KeyCode::Char(c));
+    let resize = Msg::Resize {
+        columns: 60,
+        rows: 10,
+        cell_pixels: CellPixels::DEFAULT,
+    };
+    vec![
+        type_key(']'),
+        type_key('r'),
+        Msg::Found(Err(FindError::Config(config_error()))),
+        type_key('j'),
+        type_key('q'),
+        type_key('r'),
+        common::found(),
+        common::started(),
+        type_key('R'),
+        common::kernel_stream("m1", "early\n"),
+        common::reply("m1", ReplyStatus::Ok),
+        common::sent("m1"),
+        common::sent("m2"),
+        common::reply("m2", ReplyStatus::Error),
+        type_key('r'),
+        common::sent("m3"),
+        common::kernel_stream("m3", "x\n"),
+        common::died(),
+        resize,
+        type_key('j'),
+        key(KeyCode::Esc),
+        type_key('R'),
+        common::started(),
+        common::sent("m4"),
+        type_key('G'),
+        type_key('q'),
+    ]
+}
+
+#[test]
+fn the_same_messages_give_the_same_state_and_effects() {
+    let run_through = || {
+        let notebook = common::notebook(&[
+            common::code_cell("a", None, &[]),
+            common::code_cell("b", None, &[]),
+            common::markdown_cell("# T"),
+            common::code_cell("c", None, &[]),
+        ]);
+        let (mut session, mut painter) = common::session(notebook, 80, 12);
+        let effects: Vec<Effect> = scenario()
+            .into_iter()
+            .flat_map(|msg| update(&mut session, msg, &mut painter))
+            .collect();
+        session.settle(&mut painter);
+        (effects, session)
+    };
+    let (first_effects, first) = run_through();
+    let (second_effects, second) = run_through();
+
+    let sources: Vec<&str> = first_effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Execute { code } => Some(code.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sources, ["b", "a", "b", "a"]);
+    let quit = Effect::Quit { interrupt: true };
+    assert_eq!(first_effects.last(), Some(&quit));
+
+    assert_eq!(first_effects, second_effects);
+    assert_eq!(first.exec, second.exec);
+    assert_eq!(saved(&first), saved(&second));
+    assert_eq!(first.phase, second.phase);
+    assert_eq!(first.viewer.selected, second.viewer.selected);
+    assert_eq!(first.viewer.position, second.viewer.position);
+    let shown = |session: &Session| -> Vec<(usize, CellExecState)> {
+        let visible = session.viewer.visible.iter();
+        visible
+            .map(|(&index, shown)| (index, shown.state))
+            .collect()
+    };
+    assert_eq!(shown(&first), shown(&second));
+    assert_eq!(first.notice, second.notice);
+    let message = |session: &Session| {
+        let message = session.message.as_ref();
+        message.map(|message| (message.text.clone(), message.top))
+    };
+    assert_eq!(message(&first), message(&second));
+    assert_eq!(
+        common::session_frame(&first),
+        common::session_frame(&second)
+    );
 }
