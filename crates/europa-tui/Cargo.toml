@@ -20,6 +20,8 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
 signal-hook = "0.3.18"
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "time", "macros"] }
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 
 [dev-dependencies]
 insta = "1.49.0"
