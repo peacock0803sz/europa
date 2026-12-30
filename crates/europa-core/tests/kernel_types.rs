@@ -191,6 +191,35 @@ fn maps_nothing_else_to_exec_events() {
 }
 
 #[test]
+fn reads_the_kernel_name_from_the_kernelspec() {
+    let notebook = |metadata: &str| {
+        let text =
+            format!(r#"{{"nbformat":4,"nbformat_minor":5,"metadata":{metadata},"cells":[]}}"#);
+        europa_core::parse(text.as_bytes()).expect("loads")
+    };
+    assert_eq!(
+        notebook(r#"{"kernelspec":{"name":"py312"}}"#).kernel_name(),
+        Some("py312")
+    );
+    for metadata in [
+        r#"{"kernelspec":{"name":""}}"#,
+        r#"{"kernelspec":{"name":3}}"#,
+        r#"{"kernelspec":{"display_name":"Python 3"}}"#,
+        r#"{}"#,
+        r#"{"kernelspec":"python3"}"#,
+    ] {
+        assert_eq!(notebook(metadata).kernel_name(), None, "{metadata}");
+    }
+    // A notebook that names no kernel still launches under the default name.
+    let unnamed = notebook("{}");
+    let launch = KernelLaunch::new(
+        "/usr/bin/python3",
+        unnamed.kernel_name().unwrap_or_default(),
+    );
+    assert_eq!(launch.kernel_name, "python3");
+}
+
+#[test]
 fn launch_new_fills_defaults() {
     let launch = KernelLaunch::new("/usr/bin/python3", "");
     assert_eq!(launch.kernel_name, "python3");
