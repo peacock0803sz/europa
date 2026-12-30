@@ -3,7 +3,9 @@
 //! After spawning, five sockets connect to the kernel and three signals are
 //! awaited: a `kernel_info_reply` on shell, any message on iopub, and a
 //! heartbeat echo. iopub delivery proves the subscription is live, so the
-//! first execution cannot lose its `busy` or outputs.
+//! first execution cannot lose its `busy` or outputs. Only one
+//! `kernel_info_request` is outstanding at a time, so that none is left for the
+//! kernel to answer while the first execution arrives.
 
 use std::time::Duration;
 
@@ -14,6 +16,9 @@ use crate::connection::Ports;
 use crate::convert::{convert, Channel, Converted};
 use crate::process::Watched;
 use crate::wire::{decode, encode, header, WireMessage};
+
+/// How long to wait for iopub after a `kernel_info_reply` before asking again.
+const IOPUB_WAIT: Duration = Duration::from_millis(200);
 
 /// Connected sockets for one kernel.
 ///
@@ -121,7 +126,8 @@ async fn run_handshake(
     }
 }
 
-/// Send requests until shell, iopub, and heartbeat all answer.
+/// Ask for the kernel description, one request at a time, until shell, iopub,
+/// and heartbeat have all answered and no request is waiting for a reply.
 ///
 /// The heartbeat round trip runs as one pinned future: cancelling a `REQ`
 /// receive drops its in-flight request, so it is never re-polled.
@@ -158,10 +164,14 @@ async fn probe(
     let mut info = None;
     let mut iopub_seen = false;
     let mut hb_seen = false;
-    let mut resend = tokio::time::interval(Duration::from_secs(1));
-    resend.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A second request must not be sent before the first is answered:
+    // ipykernel 7.0 to 7.3 stop reading the shell channel for good when a
+    // request arrives while they send a reply (ipython/ipykernel#1529, fixed
+    // in 7.4.0), and the first execution would never finish.
+    let mut awaiting_reply = true;
+    let mut ask_again_at = tokio::time::Instant::now();
     loop {
-        if info.is_some() && iopub_seen && hb_seen {
+        if info.is_some() && iopub_seen && hb_seen && !awaiting_reply {
             break;
         }
         tokio::select! {
@@ -173,6 +183,8 @@ async fn probe(
                 match convert(Channel::Shell, &message) {
                     Converted::KernelInfoReply { result: Ok(found), .. } => {
                         info = Some(found);
+                        awaiting_reply = false;
+                        ask_again_at = tokio::time::Instant::now() + IOPUB_WAIT;
                     }
                     Converted::KernelInfoReply { result: Err(detail), .. } => {
                         return Err(SpawnErrorKind::ConnectFailed { message: detail });
@@ -191,8 +203,11 @@ async fn probe(
                 sockets.hb = back;
                 hb_seen = ok;
             }
-            _ = resend.tick(), if info.is_none() => {
+            // Nothing from iopub means its subscription may not be live yet;
+            // another request makes the kernel publish again.
+            () = tokio::time::sleep_until(ask_again_at), if !awaiting_reply && !iopub_seen => {
                 send_kernel_info(&mut sockets.shell_send, key, session).await?;
+                awaiting_reply = true;
             }
         }
     }
@@ -249,4 +264,168 @@ fn into_frames(
         .map_err(|error| SpawnErrorKind::ConnectFailed {
             message: error.to_string(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+    use zeromq::{Endpoint, PubSocket, RepSocket, RouterSocket};
+
+    use super::*;
+
+    /// Key of the fake kernel and of the client.
+    const KEY: &[u8] = b"test-key";
+
+    /// What the fake kernel saw and did on shell, in order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Seen {
+        Request,
+        Reply,
+    }
+
+    type Log = Arc<Mutex<Vec<Seen>>>;
+
+    /// A kernel that answers `kernel_info_request` slowly and, past its first
+    /// `silent` requests, publishes on iopub. The control and stdin sockets
+    /// only have to exist.
+    struct FakeKernel {
+        ports: Ports,
+        log: Log,
+        _control: RouterSocket,
+        _stdin: RouterSocket,
+    }
+
+    async fn bind<S: Socket>(socket: &mut S) -> u16 {
+        match socket.bind("tcp://127.0.0.1:0").await.expect("binds") {
+            Endpoint::Tcp(_, port) => port,
+            other => panic!("unexpected endpoint {other:?}"),
+        }
+    }
+
+    fn frames_of(message: zeromq::ZmqMessage) -> Vec<Vec<u8>> {
+        message
+            .into_vec()
+            .into_iter()
+            .map(|frame| frame.to_vec())
+            .collect()
+    }
+
+    fn reply_to(request: WireMessage, msg_type: &str, content: serde_json::Value) -> WireMessage {
+        WireMessage {
+            identities: request.identities,
+            header: header(msg_type, "fake-kernel"),
+            parent_header: Some(request.header),
+            metadata: json!({}),
+            content,
+            buffers: Vec::new(),
+        }
+    }
+
+    async fn fake_kernel(delay: Duration, silent: usize) -> FakeKernel {
+        let (mut shell, mut iopub, mut hb) =
+            (RouterSocket::new(), PubSocket::new(), RepSocket::new());
+        let (mut control, mut stdin) = (RouterSocket::new(), RouterSocket::new());
+        let ports = Ports {
+            shell: bind(&mut shell).await,
+            iopub: bind(&mut iopub).await,
+            stdin: bind(&mut stdin).await,
+            control: bind(&mut control).await,
+            hb: bind(&mut hb).await,
+        };
+        let log = Log::default();
+
+        let (mut shell_send, mut shell_recv) = shell.split();
+        let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+        let received_log = Arc::clone(&log);
+        tokio::spawn(async move {
+            while let Ok(message) = shell_recv.recv().await {
+                let request = decode(&frames_of(message), KEY).expect("signed request");
+                received_log.lock().expect("locks").push(Seen::Request);
+                if requests_tx.send(request).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let reply_log = Arc::clone(&log);
+        tokio::spawn(async move {
+            let mut answered = 0;
+            while let Some(request) = requests_rx.recv().await {
+                tokio::time::sleep(delay).await;
+                reply_log.lock().expect("locks").push(Seen::Reply);
+                let parent = request.header.clone();
+                let info = json!({
+                    "status": "ok",
+                    "protocol_version": "5.3",
+                    "implementation": "ipython",
+                    "implementation_version": "9.0.0",
+                    "language_info": {"name": "python", "version": "3.14.0"},
+                    "banner": ""
+                });
+                let reply = reply_to(request, "kernel_info_reply", info);
+                shell_send
+                    .send(into_zmq(encode(&reply, KEY)))
+                    .await
+                    .expect("replies");
+                answered += 1;
+                // Published with the reply, long after the subscription of
+                // the client has reached this socket.
+                if answered > silent {
+                    let status = WireMessage {
+                        identities: Vec::new(),
+                        header: header("status", "fake-kernel"),
+                        parent_header: Some(parent),
+                        metadata: json!({}),
+                        content: json!({"execution_state": "idle"}),
+                        buffers: Vec::new(),
+                    };
+                    iopub
+                        .send(into_zmq(encode(&status, KEY)))
+                        .await
+                        .expect("publishes");
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            while let Ok(message) = hb.recv().await {
+                if hb.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        FakeKernel {
+            ports,
+            log,
+            _control: control,
+            _stdin: stdin,
+        }
+    }
+
+    /// Shake hands with `kernel` and return what it saw meanwhile.
+    async fn shake(kernel: &FakeKernel) -> Vec<Seen> {
+        let result = run_handshake(&kernel.ports, KEY, "client", Duration::from_secs(20)).await;
+        if let Err(kind) = result {
+            panic!("handshake failed: {kind:?}");
+        }
+        kernel.log.lock().expect("locks").clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waits_for_each_reply_before_asking_again() {
+        let kernel = fake_kernel(Duration::from_millis(1500), 0).await;
+        assert_eq!(shake(&kernel).await, [Seen::Request, Seen::Reply]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn asks_again_while_iopub_is_silent_and_waits_for_that_reply() {
+        let kernel = fake_kernel(Duration::from_millis(300), 1).await;
+        assert_eq!(
+            shake(&kernel).await,
+            [Seen::Request, Seen::Reply, Seen::Request, Seen::Reply]
+        );
+    }
 }
