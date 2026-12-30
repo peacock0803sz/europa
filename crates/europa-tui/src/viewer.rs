@@ -154,6 +154,35 @@ impl Viewer {
         viewer
     }
 
+    /// Draw again the cells in `stale`, keeping the top line where it is.
+    ///
+    /// The row stays inside the top cell when that cell shrank, and the view
+    /// moves up when the cells from the top line down no longer fill it. The
+    /// selection stays as it is. Indices of cells that do not show are
+    /// ignored.
+    // Read once the session redraws cells.
+    #[allow(dead_code)]
+    pub(crate) fn refresh(&mut self, stale: &[usize], renderer: &mut dyn CellRenderer) {
+        let top = self.position.cell;
+        let redraw_top = stale.contains(&top) && self.visible.contains_key(&top);
+        // Dropping them all first and drawing only what the viewport needs
+        // leaves out a cell that one above it, now taller, pushes out of view.
+        for index in stale {
+            self.visible.remove(index);
+        }
+        if redraw_top {
+            let rendered = renderer.render(top, &self.options);
+            let height = rendered.cell.lines.len();
+            self.visible.insert(top, rendered);
+            self.position.row = self.position.row.min(height.saturating_sub(1));
+        }
+        self.fill_visible(renderer);
+        if needs_bottom(self) {
+            self.position = self.bottom(renderer);
+            self.fill_visible(renderer);
+        }
+    }
+
     /// First and last cells with at least one visible line.
     pub(crate) fn visible_range(&self) -> Option<(usize, usize)> {
         let first = *self.visible.keys().next()?;
