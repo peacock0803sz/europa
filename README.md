@@ -33,15 +33,22 @@ The exit codes are 0 for success and `--help`, 64 for usage errors, 65 for
 a notebook that cannot be parsed, 66 for a file that cannot be read, 74 for
 a terminal that cannot be used, 129 for SIGHUP and 143 for SIGTERM.
 
-| Keys | Move |
-|------|------|
+One cell is selected, and its border line starts with `>>`. The status line
+shows the file name, the state of the kernel, the number of the selected
+cell and the range of cells on screen.
+
+| Keys | Action |
+|------|--------|
 | `j`, `↓` | One line down |
 | `k`, `↑` | One line up |
-| `]` | Next cell |
-| `[` | Previous cell |
-| `gg` | First cell |
-| `G` | Last cell |
+| `]` | Select the next cell |
+| `[` | Go back to the border of the selected cell, or select the previous cell |
+| `gg` | Select the first cell |
+| `G` | Select the last cell and move to the bottom |
 | `q`, `Ctrl-C` | Quit |
+
+When `j` or `k` scrolls the selected cell off the screen, the nearest cell on
+screen becomes the selected one.
 
 At startup the terminal is asked for its background color in the same
 single query as the graphics protocol. When it answers, light or dark
