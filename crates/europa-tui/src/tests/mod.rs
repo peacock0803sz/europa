@@ -4,6 +4,7 @@ mod common;
 mod image_draw;
 mod image_select;
 mod keymap;
+mod message;
 mod probe;
 mod viewer;
 mod viewer_view;
