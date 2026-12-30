@@ -5,8 +5,9 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 use europa_core::{
-    Cell, CellExecState, CellPixels, Discovery, ImageSlot, KernelEvent, KernelStatus, MsgId,
-    Notebook, Output, PythonSource, RenderOptions, RenderedCell, ReplyStatus, SourceLanguage,
+    Cell, CellExecState, CellPixels, Discovery, ImageSlot, IopubMsg, KernelEvent, KernelStatus,
+    MsgId, Notebook, Output, PythonSource, RenderOptions, RenderedCell, ReplyStatus,
+    SourceLanguage,
 };
 use image::DynamicImage;
 use ratatui::backend::TestBackend;
@@ -670,4 +671,18 @@ pub(crate) fn rows_of(screen: &Screen<'_>) -> Vec<String> {
             text
         })
         .collect()
+}
+
+/// Output `text` on the stdout of the request `parent`.
+pub(crate) fn kernel_stream(parent: &str, text: &str) -> Msg {
+    Msg::Kernel(KernelEvent::Iopub(IopubMsg::Stream {
+        parent: MsgId::new(parent),
+        name: "stdout".to_owned(),
+        text: text.to_owned(),
+    }))
+}
+
+/// Draw the screen of `session` with a half-block renderer.
+pub(crate) fn session_frame(session: &Session) -> String {
+    frame_of(&session.screen(), &mut halfblocks())
 }

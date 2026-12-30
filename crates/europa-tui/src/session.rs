@@ -8,9 +8,9 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use europa_core::{
-    begin_run, Cell, CellExecState, CellPixels, Discovery, DiscoveryError, ExecEvent, ExecState,
-    KernelError, KernelEvent, KernelLaunch, MsgId, Notebook, RenderOptions, RenderedCell,
-    SourceLanguage, SpawnError,
+    apply_iopub, begin_run, Cell, CellExecState, CellPixels, Discovery, DiscoveryError, ExecEvent,
+    ExecState, KernelError, KernelEvent, KernelLaunch, MsgId, Notebook, RenderOptions,
+    RenderedCell, SourceLanguage, SpawnError,
 };
 
 use crate::config::ConfigError;
@@ -195,8 +195,25 @@ impl Session {
 
     /// Draw again the cells on screen that changed since they were drawn.
     pub(crate) fn settle(&mut self, painter: &mut dyn CellPainter) {
-        let _ = painter;
-        todo!()
+        let stale: Vec<usize> = self
+            .viewer
+            .visible
+            .iter()
+            .filter(|(&index, shown)| {
+                let id = self.notebook.cells[index].id();
+                self.changed.contains(id) || shown.state != self.exec.state(id)
+            })
+            .map(|(&index, _)| index)
+            .collect();
+        let mut cells = Cells {
+            notebook: &self.notebook,
+            exec: &self.exec,
+            changed: &mut self.changed,
+            painter,
+        };
+        self.viewer.refresh(&stale, &mut cells);
+        // A cell that does not show is drawn anew when it comes into view.
+        self.changed.clear();
     }
 
     /// What a frame shows.
@@ -310,9 +327,45 @@ impl Session {
         vec![Effect::Execute { code }]
     }
 
+    /// Record the message id of the running cell, dropping what its last run
+    /// left.
+    fn begin(&mut self, msg_id: MsgId) {
+        let Some(cell_id) = self.exec.running().map(str::to_owned) else {
+            return;
+        };
+        if begin_run(&mut self.exec, &mut self.notebook, &cell_id, msg_id) {
+            self.changed.insert(cell_id);
+        }
+    }
+
+    /// Return the queued and running cells to idle.
+    fn reset(&mut self) {
+        let _ = self.exec.apply(ExecEvent::Reset);
+        self.sending = false;
+    }
+
+    /// Apply the events put aside, in order, until one of them has the next
+    /// cell sent.
+    fn release(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        while !self.sending {
+            let Some(event) = self.held.pop_front() else {
+                break;
+            };
+            effects.extend(self.apply_event(event));
+        }
+        effects
+    }
+
     /// Apply what the kernel reported.
     fn apply_event(&mut self, event: KernelEvent) -> Vec<Effect> {
         match event {
+            KernelEvent::Iopub(msg) => {
+                if let Some(applied) = apply_iopub(&mut self.exec, &mut self.notebook, &msg) {
+                    self.changed.extend(applied.changed);
+                }
+                Vec::new()
+            }
             KernelEvent::Status { .. } | KernelEvent::ExecuteReply { .. } => {
                 let Some(event) = event.exec_event() else {
                     return Vec::new();
@@ -324,9 +377,7 @@ impl Session {
                 }
             }
             KernelEvent::Restarted { .. } => Vec::new(),
-            KernelEvent::Iopub(_) | KernelEvent::Died { .. } | KernelEvent::Warning { .. } => {
-                todo!()
-            }
+            KernelEvent::Died { .. } | KernelEvent::Warning { .. } => todo!(),
         }
     }
 }
@@ -388,19 +439,29 @@ pub(crate) fn update(
             session.phase = Phase::Ready;
             session.send_running()
         }
-        Msg::Sent(Ok(msg_id)) if session.sending => {
+        Msg::Sent(result) if session.sending => {
             session.sending = false;
-            let running = session.exec.running().map(str::to_owned);
-            if let Some(cell_id) = running {
-                if begin_run(&mut session.exec, &mut session.notebook, &cell_id, msg_id) {
-                    session.changed.insert(cell_id);
+            match result {
+                Ok(msg_id) => session.begin(msg_id),
+                Err(error) => {
+                    session.reset();
+                    // A dead kernel is told by the event of its death.
+                    if !matches!(error, KernelError::Dead { .. }) {
+                        session.notice = Some(format!("Could not run the cell: {error}"));
+                    }
                 }
             }
+            session.release()
+        }
+        // Events can overtake the result of a send, or that of the start, and
+        // what they belong to is only known after it.
+        Msg::Kernel(event) if session.sending || session.phase == Phase::Starting => {
+            session.held.push_back(event);
             Vec::new()
         }
-        Msg::Found(Ok(_)) | Msg::Started(Ok(())) | Msg::Sent(Ok(_)) => Vec::new(),
         Msg::Kernel(event) => session.apply_event(event),
-        Msg::Found(Err(_)) | Msg::Started(Err(_)) | Msg::Sent(Err(_)) => todo!(),
+        Msg::Found(Ok(_)) | Msg::Started(Ok(())) | Msg::Sent(_) => Vec::new(),
+        Msg::Found(Err(_)) | Msg::Started(Err(_)) => todo!(),
     }
 }
 

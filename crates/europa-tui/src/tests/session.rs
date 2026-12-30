@@ -1,6 +1,9 @@
 //! Running cells, from messages to effects and state.
 
-use europa_core::{CellExecState, CellPixels, KernelLaunch, Notebook, PythonSource, ReplyStatus};
+use europa_core::{
+    Cell, CellExecState, CellPixels, IopubMsg, KernelError, KernelEvent, KernelLaunch, MsgId,
+    Notebook, ProcessExit, PythonSource, ReplyStatus,
+};
 use ratatui::crossterm::event::KeyCode;
 
 use crate::session::{update, Effect, Msg, Session};
@@ -225,4 +228,107 @@ fn a_run_request_keeps_the_view_and_ends_a_pending_g() {
     assert_eq!(run(&mut session, &mut painter), [Effect::Find]);
     let _ = common::press(&mut session, &mut painter, KeyCode::Char('g'));
     assert_eq!((session.viewer.selected, session.viewer.position), view);
+}
+
+/// How many outputs the code cell `index` has, and its execution count.
+fn result(session: &Session, index: usize) -> (usize, Option<i64>) {
+    let Cell::Code(code) = &session.notebook.cells[index] else {
+        panic!("no code cell");
+    };
+    (code.outputs.len(), code.execution_count)
+}
+
+/// Two code cells, the first of which ran before.
+fn one_ran_before() -> Notebook {
+    common::notebook(&[
+        common::code_cell("a", Some(3), &[common::stream("stdout", "old\n")]),
+        common::code_cell("b", None, &[]),
+    ])
+}
+
+#[test]
+fn a_sent_cell_drops_the_result_of_its_last_run() {
+    let (mut session, mut painter) = common::session(one_ran_before(), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    assert_eq!(result(&session, 0), (1, Some(3)));
+    assert!(!session.exec.is_dirty());
+    assert_eq!(update(&mut session, common::sent("m1"), &mut painter), []);
+    assert_eq!(result(&session, 0), (0, None));
+    assert!(session.exec.is_dirty());
+}
+
+#[test]
+fn a_failed_send_keeps_the_last_result_and_says_why() {
+    let broken = KernelError::Io {
+        message: "broken".to_owned(),
+    };
+    let dead = KernelError::Dead {
+        exit: ProcessExit::Signal(9),
+    };
+    let why = "Could not run the cell: Kernel I/O failed: broken.";
+    for (error, notice) in [(broken, Some(why)), (dead, None)] {
+        let (mut session, mut painter) = common::session(one_ran_before(), 80, 40);
+        let _ = common::until_execute(&mut session, &mut painter);
+        next(&mut session, &mut painter);
+        let _ = run(&mut session, &mut painter);
+
+        let failed = Msg::Sent(Err(error));
+        assert_eq!(update(&mut session, failed, &mut painter), []);
+        assert_eq!(state(&session, 0), CellExecState::Idle);
+        assert_eq!(state(&session, 1), CellExecState::Idle);
+        assert_eq!(result(&session, 0), (1, Some(3)));
+        assert_eq!(session.screen().notice, notice);
+        assert_eq!(run(&mut session, &mut painter), [execute("b")]);
+    }
+}
+
+#[test]
+fn events_that_arrive_before_the_send_result_are_applied_after_it() {
+    let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    for msg in [
+        common::kernel_stream("m1", "one\n"),
+        common::reply("m1", ReplyStatus::Ok),
+        common::idle("m1"),
+    ] {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+    }
+    assert_eq!(result(&session, 0), (0, None));
+    assert_eq!(state(&session, 0), CellExecState::Running);
+
+    // The reply sends the next cell, and the rest waits for that send.
+    let effects = update(&mut session, common::sent("m1"), &mut painter);
+    assert_eq!(effects, [execute("b")]);
+    assert_eq!(result(&session, 0), (1, None));
+    assert_eq!(state(&session, 0), CellExecState::Done);
+    assert_eq!(session.held.len(), 1);
+    assert_eq!(update(&mut session, common::sent("m2"), &mut painter), []);
+    assert!(session.held.is_empty());
+}
+
+#[test]
+fn live_output_snapshot() {
+    let notebook = code(&["for i in range(5):\n    print(i)", "x"]);
+    let (mut session, mut painter) = common::session(notebook, 80, 12);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let input = IopubMsg::ExecuteInput {
+        parent: MsgId::new("m1"),
+        execution_count: 1,
+    };
+    for msg in [
+        common::sent("m1"),
+        Msg::Kernel(KernelEvent::Iopub(input)),
+        common::kernel_stream("m1", "0\n"),
+        common::kernel_stream("m1", "1\n"),
+    ] {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+    }
+    session.settle(&mut painter);
+    let rows = common::rows_of(&session.screen());
+    assert!(rows[0].starts_with(">> 1 code [1] running ="), "{rows:?}");
+    assert_eq!((rows[4].trim_end(), rows[5].trim_end()), ("0", "1"));
+    assert!(rows[11].contains("busy (.venv)"), "{rows:?}");
+    insta::assert_snapshot!("live_output", common::session_frame(&session));
 }
