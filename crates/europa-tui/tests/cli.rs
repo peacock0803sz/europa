@@ -75,6 +75,19 @@ fn help_prints_usage_to_stdout() {
         assert_eq!(output.status.code(), Some(0), "{args:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("Usage"), "{stdout:?}");
+        for told in [
+            "Run the selected cell",
+            "Run every cell",
+            "next or previous cell",
+            ".venv",
+            "europa/config.toml",
+            "kernel.python",
+            "directory of the notebook",
+            "not saved",
+            "130",
+        ] {
+            assert!(stdout.contains(told), "no {told:?} in {stdout}");
+        }
         assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     }
 }

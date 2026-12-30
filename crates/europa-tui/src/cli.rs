@@ -6,9 +6,41 @@ use std::process::ExitCode;
 
 use crate::exit::EX_USAGE;
 
+/// What `--help` tells beyond the arguments.
+const HELP: &str = r#"Keys:
+  j, k, arrows  Move one line, or scroll a message
+  ], [          Select the next or previous cell
+  gg, G         Select the first or last cell
+  r             Run the selected cell
+  R             Run every cell with code, from the top
+  q             Quit, or close a message
+  Esc           Close a message
+  Ctrl-C        Quit
+
+Python:
+  The first run looks for a Python with ipykernel, in order: kernel.python,
+  .venv or venv from the directory of the notebook up to the root of its Git
+  repository, $VIRTUAL_ENV, $CONDA_PREFIX, then python3 and python on PATH.
+  When kernel.python is set, nothing else is tried. It is read from
+  europa/config.toml in $XDG_CONFIG_HOME, or else in ~/.config:
+
+    [kernel]
+    python = "/home/me/proj/.venv/bin/python"
+
+Cells run in the directory of the notebook. Their results are not saved yet,
+so they are lost when Europa ends.
+
+Exit codes:
+  0 success, 64 usage error, 65 notebook not understood, 66 file not read,
+  74 terminal not usable, 101 panic, 129 SIGHUP, 130 SIGINT, 143 SIGTERM"#;
+
 /// Arguments of the viewer.
 #[derive(clap::Parser)]
-#[command(name = "europa", about = "View a Jupyter notebook in the terminal")]
+#[command(
+    name = "europa",
+    about = "View and run a Jupyter notebook in the terminal",
+    after_help = HELP
+)]
 pub(crate) struct Args {
     /// The notebook to open
     pub(crate) notebook: PathBuf,
