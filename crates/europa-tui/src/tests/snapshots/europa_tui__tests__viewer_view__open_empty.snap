@@ -17,7 +17,7 @@ Buffer {
         "                                        ",
         "                                        ",
         "                                        ",
-        "test.ipynb                            /0",
+        "test.ipynb                 no kernel  /0",
     ],
     styles: [
         x: 0, y: 0, fg: Reset, bg: Reset, modifier: DIM,

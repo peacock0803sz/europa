@@ -456,7 +456,12 @@ pub(crate) fn open(
 
 /// What a frame of `viewer` is drawn from, the way the application builds it.
 pub(crate) fn screen<'a>(viewer: &'a crate::viewer::Viewer, notebook: &'a Notebook) -> Screen<'a> {
-    Screen { viewer, notebook }
+    Screen {
+        viewer,
+        notebook,
+        kernel: "no kernel",
+        source: None,
+    }
 }
 
 /// Draw `screen` and describe the frame after its position line.

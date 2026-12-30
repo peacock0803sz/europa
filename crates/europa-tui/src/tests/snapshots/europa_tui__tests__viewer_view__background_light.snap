@@ -17,7 +17,7 @@ Buffer {
         "                                        ",
         "                                        ",
         "                                        ",
-        "test.ipynb                           1/1",
+        "test.ipynb        no kernel  cell 1  1/1",
     ],
     styles: [
         x: 0, y: 0, fg: Reset, bg: Reset, modifier: BOLD,

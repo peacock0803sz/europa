@@ -17,7 +17,7 @@ Buffer {
         "x = 7       ",
         "x = 8       ",
         "x = 9       ",
-        "test.ip1/100",
+        "no kernel  c",
     ],
     styles: [
         x: 0, y: 0, fg: Reset, bg: Reset, modifier: BOLD,

@@ -2,11 +2,12 @@
 
 use std::num::{NonZeroU16, NonZeroUsize};
 
-use europa_core::{Background, RenderOptions};
+use europa_core::{Background, PythonSource, RenderOptions};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use crate::tests::common;
+use crate::viewer_view::Screen;
 
 fn opts_40_12() -> (u16, u16) {
     (40, 12)
@@ -599,9 +600,67 @@ fn a_wide_file_name_leaves_the_range_whole() {
     viewer.file_name = "分析と集計.ipynb".to_owned();
     let line = status_line(&common::screen(&viewer, &notebook));
     assert!(line.ends_with("1/100"), "{line:?}");
+    assert!(line.contains("no kernel"), "{line:?}");
     assert_eq!(
         ratatui::text::Span::raw(line.as_str()).width(),
         40,
         "{line:?}"
     );
+}
+
+#[test]
+fn status_phases_snapshot() {
+    let notebook = common::large_notebook(10);
+    let (viewer, _) = common::open(&notebook, 80, 12);
+    let phases: [(&str, Option<PythonSource>); 6] = [
+        ("no kernel", None),
+        ("finding python", None),
+        ("starting", Some(PythonSource::DotVenv)),
+        ("idle", Some(PythonSource::DotVenv)),
+        ("busy", Some(PythonSource::PathPython3)),
+        ("dead", Some(PythonSource::DotVenv)),
+    ];
+    let lines: Vec<String> = phases
+        .iter()
+        .map(|(kernel, source)| {
+            status_line(&Screen {
+                viewer: &viewer,
+                notebook: &notebook,
+                kernel,
+                source: source.as_ref(),
+            })
+        })
+        .collect();
+    assert!(
+        lines[4].contains("busy (python3 on PATH)  cell 1  1/10"),
+        "{}",
+        lines[4]
+    );
+    insta::assert_snapshot!("status_phases", lines.join("\n"));
+}
+
+#[test]
+fn status_narrow_source_snapshot() {
+    let notebook = common::large_notebook(100);
+    let (viewer, _) = common::open(&notebook, 30, 12);
+    let source = PythonSource::PathPython3;
+    let line = status_line(&Screen {
+        viewer: &viewer,
+        notebook: &notebook,
+        kernel: "busy",
+        source: Some(&source),
+    });
+    assert!(!line.contains("python3"), "{line:?}");
+    assert!(line.starts_with("test.ipyn"), "{line:?}");
+    assert!(line.ends_with("busy  cell 1  1/100"), "{line:?}");
+    insta::assert_snapshot!("status_narrow_source", line);
+}
+
+#[test]
+fn an_empty_notebook_has_no_selected_cell_in_the_status_line() {
+    let notebook = common::notebook(&[]);
+    let (viewer, _) = common::open(&notebook, 40, 12);
+    let line = status_line(&common::screen(&viewer, &notebook));
+    assert!(line.ends_with("no kernel  /0"), "{line:?}");
+    assert!(!line.contains("cell"), "{line:?}");
 }

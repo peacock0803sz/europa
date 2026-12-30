@@ -1,0 +1,5 @@
+---
+source: crates/europa-tui/src/tests/viewer_view.rs
+expression: line
+---
+test.ipyn  busy  cell 1  1/100

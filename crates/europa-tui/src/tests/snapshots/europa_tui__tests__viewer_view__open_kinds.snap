@@ -17,7 +17,7 @@ Buffer {
         "== 4 ? =================================",
         "[unknown cell type: widget]             ",
         "== 5 code [ ] ==========================",
-        "test.ipynb                         1-5/5",
+        "test.ipynb      no kernel  cell 1  1-5/5",
     ],
     styles: [
         x: 0, y: 0, fg: Reset, bg: Reset, modifier: BOLD,

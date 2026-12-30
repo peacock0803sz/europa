@@ -191,6 +191,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         let screen = Screen {
             viewer: &viewer,
             notebook: &notebook,
+            kernel: "no kernel",
+            source: None,
         };
         match draw_frame(&mut terminal, &screen, &mut renderer) {
             Ok(()) => failures = 0,

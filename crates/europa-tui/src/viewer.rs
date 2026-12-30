@@ -95,6 +95,11 @@ pub(crate) struct Viewer {
     pub(crate) rows: u16,
     /// How cells are rendered.
     pub(crate) options: RenderOptions,
+    /// Index of the selected cell, which stays 0 without cells.
+    ///
+    /// Smaller than `cell_count` when there is a cell. Only the movement keys
+    /// change it: redrawing cells and resizing never do.
+    pub(crate) selected: usize,
     /// Rendered cells that are visible.
     ///
     /// The keys are consecutive numbers starting at `position.cell`, ending
@@ -133,6 +138,7 @@ impl Viewer {
             columns,
             rows,
             options,
+            selected: 0,
             visible: std::collections::BTreeMap::new(),
             pending_g: false,
         };

@@ -3,7 +3,7 @@
 use std::num::NonZeroU16;
 use std::path::Path;
 
-use europa_core::{Notebook, SourceLanguage};
+use europa_core::{Notebook, PythonSource, SourceLanguage};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -45,6 +45,10 @@ pub(crate) struct Screen<'a> {
     pub(crate) viewer: &'a Viewer,
     /// Notebook that the pixels of images are decoded from again.
     pub(crate) notebook: &'a Notebook,
+    /// State of the kernel, as the status line words it.
+    pub(crate) kernel: &'a str,
+    /// Where the Python of the kernel came from, once one has been found.
+    pub(crate) source: Option<&'a PythonSource>,
 }
 
 /// Draw the visible cells and the status line.
@@ -53,7 +57,9 @@ pub(crate) fn view(
     buf: &mut Buffer,
     renderer: &mut ImageRenderer,
 ) -> Vec<Placement> {
-    let Screen { viewer, notebook } = *screen;
+    let Screen {
+        viewer, notebook, ..
+    } = *screen;
     // A terminal that has shrunk hands over a smaller buffer before its resize
     // event arrives, when output redraws the screen in between, and writing
     // outside a buffer panics.
@@ -94,33 +100,50 @@ pub(crate) fn view(
         let style = Style::new().add_modifier(Modifier::DIM);
         buf.set_stringn(0, 0, "[no cells]", usize::from(columns), style);
     }
-    draw_status(viewer, Rect::new(0, rows - 1, columns, 1), buf);
+    draw_status(screen, Rect::new(0, rows - 1, columns, 1), buf);
     placements
 }
 
+/// Columns kept blank between the file name and the text on the right.
+const STATUS_GAP: usize = 2;
+
 /// Draw the status line into `line`, which is one row tall.
-fn draw_status(viewer: &Viewer, line: Rect, buf: &mut Buffer) {
+///
+/// The right end holds the state of the kernel with the source of its Python,
+/// the selected cell and the range of visible cells, and the file name takes
+/// the columns before them. When the right text does not fit, the source goes
+/// first and then the text is cut at its right end, so that the state of the
+/// kernel stays.
+fn draw_status(screen: &Screen<'_>, line: Rect, buf: &mut Buffer) {
+    let viewer = screen.viewer;
     let count = viewer.cell_count;
     let range = match viewer.visible_range() {
         None => format!("/{count}"),
         Some((first, last)) if first == last => format!("{}/{count}", first + 1),
         Some((first, last)) => format!("{}-{}/{}", first + 1, last + 1, count),
     };
+    let cell = if count > 0 {
+        format!("  cell {}", viewer.selected + 1)
+    } else {
+        String::new()
+    };
+    let right = |source: Option<&PythonSource>| match source {
+        Some(source) => format!("{} ({source}){cell}  {range}", screen.kernel),
+        None => format!("{}{cell}  {range}", screen.kernel),
+    };
+    // Columns and not characters are counted, since a wide character takes
+    // two of them.
     let width = usize::from(line.width);
+    let mut text = right(screen.source);
+    if Span::raw(text.as_str()).width() > width {
+        text = right(None);
+    }
+    let text_width = Span::raw(text.as_str()).width().min(width);
+    let name_width = (width - text_width).saturating_sub(STATUS_GAP);
     let style = Style::new().add_modifier(Modifier::REVERSED);
     buf.set_stringn(line.x, line.y, " ".repeat(width), width, style);
-    // The range goes at the right end, and the name gets the columns before
-    // it. Columns and not characters are counted, since a wide character
-    // takes two of them.
-    let range_width = Span::raw(range.as_str()).width().min(width);
-    let name_width = width - range_width;
-    // Both fit in `line`, so the offset fits in a `u16`.
-    buf.set_stringn(
-        line.x + name_width as u16,
-        line.y,
-        &range,
-        range_width,
-        style,
-    );
+    // The text fits in `line`, so the offset fits in a `u16`.
+    let start = line.x + (width - text_width) as u16;
+    buf.set_stringn(start, line.y, &text, text_width, style);
     buf.set_stringn(line.x, line.y, &viewer.file_name, name_width, style);
 }
