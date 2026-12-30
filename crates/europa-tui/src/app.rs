@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{self, Event};
 use crate::exit::{EX_DATAERR, EX_IOERR, EX_NOINPUT};
 use crate::image_view::{clear_screen, ImageRenderer};
 use crate::viewer::{self, Effect, Input, Viewer};
-use crate::viewer_view::{status_name, view};
+use crate::viewer_view::{status_name, view, Screen};
 
 /// Message from background threads.
 enum Msg {
@@ -188,7 +188,11 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         if let Some(code) = quit {
             break code;
         }
-        match draw_frame(&mut terminal, &viewer, &notebook, &mut renderer) {
+        let screen = Screen {
+            viewer: &viewer,
+            notebook: &notebook,
+        };
+        match draw_frame(&mut terminal, &screen, &mut renderer) {
             Ok(()) => failures = 0,
             Err(()) => {
                 failures += 1;
@@ -204,18 +208,17 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 
 fn draw_frame(
     terminal: &mut ratatui::DefaultTerminal,
-    viewer: &Viewer,
-    notebook: &europa_core::Notebook,
+    screen: &Screen<'_>,
     renderer: &mut ImageRenderer,
 ) -> Result<(), ()> {
-    let area = ratatui::layout::Rect::new(0, 0, viewer.columns, viewer.rows);
+    let area = ratatui::layout::Rect::new(0, 0, screen.viewer.columns, screen.viewer.rows);
     let mut scratch = ratatui::buffer::Buffer::empty(area);
-    let placements = view(viewer, notebook, &mut scratch, renderer);
+    let placements = view(screen, &mut scratch, renderer);
     if renderer.placements_changed(&placements) {
         clear_screen(terminal).map_err(|_| ())?;
     }
     match terminal.draw(|frame| {
-        view(viewer, notebook, frame.buffer_mut(), renderer);
+        view(screen, frame.buffer_mut(), renderer);
     }) {
         Ok(_) => Ok(()),
         Err(_) => {
@@ -223,7 +226,7 @@ fn draw_frame(
             clear_screen(terminal).map_err(|_| ())?;
             terminal
                 .draw(|frame| {
-                    view(viewer, notebook, frame.buffer_mut(), renderer);
+                    view(screen, frame.buffer_mut(), renderer);
                 })
                 .map_err(|_| ())?;
             Ok(())

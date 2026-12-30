@@ -38,13 +38,21 @@ pub(crate) fn status_name(path: &Path) -> String {
     out
 }
 
+/// What a frame is drawn from.
+pub(crate) struct Screen<'a> {
+    /// Position of the viewport and the rendered cells.
+    pub(crate) viewer: &'a Viewer,
+    /// Notebook that the pixels of images are decoded from again.
+    pub(crate) notebook: &'a Notebook,
+}
+
 /// Draw the visible cells and the status line.
 pub(crate) fn view(
-    viewer: &Viewer,
-    notebook: &Notebook,
+    screen: &Screen<'_>,
     buf: &mut Buffer,
     renderer: &mut ImageRenderer,
 ) -> Vec<Placement> {
+    let Screen { viewer, notebook } = *screen;
     if viewer.rows == 0 || viewer.columns == 0 {
         return Vec::new();
     }

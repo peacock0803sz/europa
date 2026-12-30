@@ -19,6 +19,7 @@ use ratatui_image::sliced::SlicedProtocol;
 
 use crate::image_protocol::ColorDepth;
 use crate::image_view::{Encoder, ImageRenderer, RatatuiEncoder};
+use crate::viewer_view::Screen;
 
 /// A PNG whose color follows from the coordinates.
 pub(crate) fn png(width: u32, height: u32) -> Vec<u8> {
@@ -453,17 +454,19 @@ pub(crate) fn open(
     open_with(notebook, columns, rows, RenderOptions::new(width))
 }
 
-/// Draw `viewer` and describe the frame after its position line.
-pub(crate) fn frame_in(
-    viewer: &crate::viewer::Viewer,
-    notebook: &Notebook,
-    renderer: &mut ImageRenderer,
-) -> String {
+/// What a frame of `viewer` is drawn from, the way the application builds it.
+pub(crate) fn screen<'a>(viewer: &'a crate::viewer::Viewer, notebook: &'a Notebook) -> Screen<'a> {
+    Screen { viewer, notebook }
+}
+
+/// Draw `screen` and describe the frame after its position line.
+pub(crate) fn frame_of(screen: &Screen<'_>, renderer: &mut ImageRenderer) -> String {
+    let viewer = screen.viewer;
     let mut terminal =
         Terminal::new(TestBackend::new(viewer.columns, viewer.rows)).expect("terminal");
     terminal
         .draw(|frame| {
-            crate::viewer_view::view(viewer, notebook, frame.buffer_mut(), renderer);
+            crate::viewer_view::view(screen, frame.buffer_mut(), renderer);
         })
         .expect("draws");
     format!(
@@ -471,6 +474,15 @@ pub(crate) fn frame_in(
         viewer.position,
         describe(terminal.backend().buffer())
     )
+}
+
+/// Draw `viewer` and describe the frame after its position line.
+pub(crate) fn frame_in(
+    viewer: &crate::viewer::Viewer,
+    notebook: &Notebook,
+    renderer: &mut ImageRenderer,
+) -> String {
+    frame_of(&screen(viewer, notebook), renderer)
 }
 
 /// Draw `viewer` with a half-block renderer.
