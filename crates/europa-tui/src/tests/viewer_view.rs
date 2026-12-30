@@ -7,7 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use crate::message::Message;
-use crate::tests::common;
+use crate::tests::common::{self, halfblocks, rows_of};
 use crate::viewer_view::Screen;
 
 fn opts_40_12() -> (u16, u16) {
@@ -574,24 +574,7 @@ fn a_frame_fits_a_buffer_of_another_size_than_the_viewer() {
 
 /// The status line of a frame drawn from `screen`, the way a terminal shows it.
 fn status_line(screen: &crate::viewer_view::Screen<'_>) -> String {
-    let (columns, rows) = (screen.viewer.columns, screen.viewer.rows);
-    let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
-    let mut images = common::renderer(
-        ratatui_image::picker::ProtocolType::Halfblocks,
-        crate::image_protocol::ColorDepth::TrueColor,
-        crate::image_cache::DEFAULT_LIMIT,
-    );
-    let _ = crate::viewer_view::view(screen, &mut buf, &mut images);
-    let mut text = String::new();
-    let mut x = 0;
-    while x < columns {
-        let symbol = buf[(x, rows - 1)].symbol();
-        text.push_str(symbol);
-        // The cells after a wide character hold nothing of their own.
-        let width = ratatui::text::Span::raw(symbol).width().max(1);
-        x += u16::try_from(width).expect("a narrow symbol");
-    }
-    text
+    common::rows_of(screen).pop().expect("a status line")
 }
 
 #[test]
@@ -703,36 +686,6 @@ fn selected_cell_snapshot() {
     let (mut viewer, mut recorder) = common::open(&notebook, 40, 12);
     apply(&mut viewer, &mut recorder, crate::viewer::Key::NextCell);
     insta::assert_snapshot!("selected_cell", common::frame(&viewer, &notebook));
-}
-
-/// The rows of a frame drawn from `screen`, the way a terminal shows them.
-fn rows_of(screen: &Screen<'_>) -> Vec<String> {
-    let (columns, rows) = (screen.viewer.columns, screen.viewer.rows);
-    let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
-    let mut images = halfblocks();
-    let _ = crate::viewer_view::view(screen, &mut buf, &mut images);
-    (0..rows)
-        .map(|y| {
-            let mut text = String::new();
-            let mut x = 0;
-            while x < columns {
-                let symbol = buf[(x, y)].symbol();
-                text.push_str(symbol);
-                // The cells after a wide character hold nothing of their own.
-                let width = ratatui::text::Span::raw(symbol).width().max(1);
-                x += u16::try_from(width).expect("a narrow symbol");
-            }
-            text
-        })
-        .collect()
-}
-
-fn halfblocks() -> crate::image_view::ImageRenderer {
-    common::renderer(
-        ratatui_image::picker::ProtocolType::Halfblocks,
-        crate::image_protocol::ColorDepth::TrueColor,
-        crate::image_cache::DEFAULT_LIMIT,
-    )
 }
 
 /// A message of 31 lines for a terminal of `columns` by `rows`.

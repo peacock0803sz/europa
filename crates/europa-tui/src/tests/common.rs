@@ -640,3 +640,34 @@ pub(crate) fn until_execute(session: &mut Session, painter: &mut TestPainter) ->
     let _ = crate::session::update(session, found(), painter);
     crate::session::update(session, started(), painter)
 }
+
+/// A renderer that draws images with half-blocks.
+pub(crate) fn halfblocks() -> ImageRenderer {
+    renderer(
+        ProtocolType::Halfblocks,
+        ColorDepth::TrueColor,
+        crate::image_cache::DEFAULT_LIMIT,
+    )
+}
+
+/// The rows of a frame drawn from `screen`, the way a terminal shows them.
+pub(crate) fn rows_of(screen: &Screen<'_>) -> Vec<String> {
+    let (columns, rows) = (screen.viewer.columns, screen.viewer.rows);
+    let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
+    let mut images = halfblocks();
+    let _ = crate::viewer_view::view(screen, &mut buf, &mut images);
+    (0..rows)
+        .map(|y| {
+            let mut text = String::new();
+            let mut x = 0;
+            while x < columns {
+                let symbol = buf[(x, y)].symbol();
+                text.push_str(symbol);
+                // The cells after a wide character hold nothing of their own.
+                let width = ratatui::text::Span::raw(symbol).width().max(1);
+                x += u16::try_from(width).expect("a narrow symbol");
+            }
+            text
+        })
+        .collect()
+}
