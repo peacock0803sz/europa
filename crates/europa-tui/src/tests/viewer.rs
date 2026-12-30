@@ -310,6 +310,7 @@ fn resize_keeps_ratio() {
         &notebook.cells[0],
         1,
         notebook.source_language(),
+        europa_core::CellExecState::Idle,
         &wide,
         &mut |_, _| {},
     );
@@ -317,6 +318,7 @@ fn resize_keeps_ratio() {
         &notebook.cells[0],
         1,
         notebook.source_language(),
+        europa_core::CellExecState::Idle,
         &narrow,
         &mut |_, _| {},
     );

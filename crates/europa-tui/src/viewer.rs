@@ -510,19 +510,18 @@ pub(crate) struct NotebookRenderer<'a> {
 
 impl CellRenderer for NotebookRenderer<'_> {
     fn render(&mut self, index: usize, options: &RenderOptions) -> Shown {
+        // Nothing runs cells here, so every cell is idle.
+        let state = CellExecState::Idle;
         let cell = crate::cell_display::cell_display(
             &self.notebook.cells[index],
             index + 1,
             self.language,
+            state,
             options,
             &mut |source, image| {
                 self.images.insert(source, image);
             },
         );
-        // Nothing runs cells here, so every cell is idle.
-        Shown {
-            cell,
-            state: CellExecState::Idle,
-        }
+        Shown { cell, state }
     }
 }

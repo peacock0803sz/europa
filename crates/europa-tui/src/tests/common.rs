@@ -388,6 +388,7 @@ impl crate::viewer::CellRenderer for RecordingRenderer<'_> {
             cell,
             number,
             language,
+            state,
             options,
             &mut |source, image| {
                 if let Some(kept) = images.as_mut() {
