@@ -8,6 +8,7 @@ use ratatui::crossterm::event::KeyCode;
 
 use crate::session::{update, Effect, Msg, Session};
 use crate::tests::common::{self, TestPainter};
+use crate::viewer::Key;
 
 /// A notebook of code cells with these sources.
 fn code(sources: &[&str]) -> Notebook {
@@ -331,4 +332,43 @@ fn live_output_snapshot() {
     assert_eq!((rows[4].trim_end(), rows[5].trim_end()), ("0", "1"));
     assert!(rows[11].contains("busy (.venv)"), "{rows:?}");
     insta::assert_snapshot!("live_output", common::session_frame(&session));
+}
+
+#[test]
+fn quitting_interrupts_only_a_running_cell() {
+    fn quit(session: &mut Session, painter: &mut TestPainter, interrupt: bool) {
+        for key in [Key::Quit, Key::Exit] {
+            let effects = update(session, Msg::Key(key), painter);
+            assert_eq!(effects, [Effect::Quit { interrupt }], "{key:?}");
+        }
+    }
+    let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
+    quit(&mut session, &mut painter, false);
+    let _ = run(&mut session, &mut painter);
+    quit(&mut session, &mut painter, false);
+    let _ = update(&mut session, common::found(), &mut painter);
+    quit(&mut session, &mut painter, false);
+    // The code is on its way before the result of the send is known.
+    let _ = update(&mut session, common::started(), &mut painter);
+    quit(&mut session, &mut painter, true);
+    let _ = update(&mut session, common::sent("m1"), &mut painter);
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    quit(&mut session, &mut painter, true);
+    for (reply, sends) in [("m1", "m2"), ("m2", "")] {
+        let done = common::reply(reply, ReplyStatus::Ok);
+        let _ = update(&mut session, done, &mut painter);
+        if !sends.is_empty() {
+            let _ = update(&mut session, common::sent(sends), &mut painter);
+        }
+    }
+    quit(&mut session, &mut painter, false);
+}
+
+#[test]
+fn quitting_works_after_a_first_g() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::press(&mut session, &mut painter, KeyCode::Char('g'));
+    let effects = common::press(&mut session, &mut painter, KeyCode::Char('q'));
+    assert_eq!(effects, [Effect::Quit { interrupt: false }]);
 }

@@ -228,6 +228,12 @@ impl Session {
         }
     }
 
+    /// Whether ending has a running cell to interrupt, without which the
+    /// kernel would keep running it until it is killed.
+    pub(crate) fn interrupts(&self) -> bool {
+        self.phase == Phase::Ready && self.exec.running().is_some()
+    }
+
     /// The words for the kernel in the status line.
     fn kernel_label(&self) -> &'static str {
         match self.phase {
@@ -473,7 +479,9 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
     match key {
         Key::RunCell => session.run_selected(),
         Key::RunAll => todo!(),
-        _ if quit => todo!(),
+        _ if quit => vec![Effect::Quit {
+            interrupt: session.interrupts(),
+        }],
         _ => Vec::new(),
     }
 }
