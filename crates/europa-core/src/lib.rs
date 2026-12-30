@@ -169,9 +169,9 @@ pub use io::{parse, serialize};
 pub use iopub::{apply_iopub, begin_run, resolve_carriage_returns, IopubApplied, IopubMsg};
 pub use json::{JsonMap, JsonNumber, JsonValue};
 pub use kernel::{
-    admit, next_state, Admission, KernelError, KernelEvent, KernelInfo, KernelLaunch, KernelOp,
-    KernelState, KernelStatus, KernelTransition, LanguageInfo, ProcessExit, SpawnError,
-    SpawnErrorKind, WarningReason,
+    admit, kernel_died_message, next_state, Admission, KernelError, KernelEvent, KernelInfo,
+    KernelLaunch, KernelOp, KernelState, KernelStatus, KernelTransition, LanguageInfo, ProcessExit,
+    SpawnError, SpawnErrorKind, WarningReason,
 };
 pub use normalize::MultilineText;
 pub use notebook::{Cell, Notebook, Output};

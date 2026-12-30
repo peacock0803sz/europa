@@ -436,6 +436,20 @@ impl fmt::Display for SpawnError {
     }
 }
 
+/// The text to show a user whose kernel died.
+///
+/// It says how the kernel ended, that its variables are lost while the
+/// outputs stay, and that the next run starts a new kernel. The last 20 lines
+/// of `stderr_tail` follow, when there are any.
+#[must_use]
+pub fn kernel_died_message(exit: ProcessExit, stderr_tail: &str) -> String {
+    format!(
+        "The kernel died ({}).\n\nIts variables are gone. The outputs shown so far are kept.\nRun a cell to start a new kernel.{}",
+        exit_text(exit),
+        stderr_section(stderr_tail)
+    )
+}
+
 /// Short human text for how a child ended.
 pub(crate) fn exit_text(exit: ProcessExit) -> String {
     match exit {

@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use europa_core::{KernelError, KernelOp, ProcessExit, SpawnError, SpawnErrorKind};
+use europa_core::{
+    kernel_died_message, KernelError, KernelOp, ProcessExit, SpawnError, SpawnErrorKind,
+};
 
 fn spawn(kind: SpawnErrorKind, tail: &str) -> SpawnError {
     SpawnError {
@@ -106,6 +108,26 @@ fn states_next_action_in_message() {
         ipykernel.contains("-m pip install ipykernel"),
         "{ipykernel}"
     );
+}
+
+#[test]
+fn snapshots_the_message_of_a_dead_kernel() {
+    let silent = kernel_died_message(ProcessExit::Signal(9), "");
+    insta::assert_snapshot!("kernel_died", silent);
+
+    let lines: Vec<String> = (1..=25).map(|n| format!("line{n}")).collect();
+    let tail = format!("{}\n", lines.join("\n"));
+    let noisy = kernel_died_message(ProcessExit::Code(1), &tail);
+    insta::assert_snapshot!("kernel_died_stderr", noisy);
+
+    for text in [&silent, &noisy] {
+        assert!(text.contains("Its variables are gone."), "{text}");
+        assert!(text.contains("Run a cell to start a new kernel."), "{text}");
+    }
+    assert!(!silent.contains("stderr:"), "{silent}");
+    assert!(noisy.contains("stderr:\nline6\n"), "{noisy}");
+    assert!(noisy.contains("line25"), "{noisy}");
+    assert!(!noisy.contains("line5\n"), "{noisy}");
 }
 
 #[test]
