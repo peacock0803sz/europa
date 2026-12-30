@@ -2,9 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use europa_core::{CellExecState, Notebook, RenderOptions, RenderedCell, SourceLanguage};
-
-use crate::image_view::ImageRenderer;
+use europa_core::{CellExecState, RenderOptions, RenderedCell};
 
 /// Where the top of the viewport is.
 ///
@@ -559,33 +557,5 @@ fn apply_resize(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRender
             viewer.position = viewer.bottom(renderer);
             viewer.fill_visible(renderer);
         }
-    }
-}
-
-/// Renders cells of a notebook, handing pixels to the image renderer.
-pub(crate) struct NotebookRenderer<'a> {
-    /// Notebook the cells are read from.
-    pub(crate) notebook: &'a Notebook,
-    /// How code source is highlighted.
-    pub(crate) language: SourceLanguage,
-    /// Renderer that keeps the decoded pixels.
-    pub(crate) images: &'a mut ImageRenderer,
-}
-
-impl CellRenderer for NotebookRenderer<'_> {
-    fn render(&mut self, index: usize, options: &RenderOptions) -> Shown {
-        // Nothing runs cells here, so every cell is idle.
-        let state = CellExecState::Idle;
-        let cell = crate::cell_display::cell_display(
-            &self.notebook.cells[index],
-            index + 1,
-            self.language,
-            state,
-            options,
-            &mut |source, image| {
-                self.images.insert(source, image);
-            },
-        );
-        Shown { cell, state }
     }
 }

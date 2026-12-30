@@ -1,33 +1,38 @@
-//! Startup and event loop.
+//! Startup, the threads that read the terminal and the signals, and drawing.
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::process::ExitCode;
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::Arc;
 
 use europa_core::{ImageProtocolChoice, RenderOptions};
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event;
+use ratatui::DefaultTerminal;
+use signal_hook::iterator::Signals;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::Instant;
 
+use crate::driver::{Driver, Event, ImagePainter, Turn};
 use crate::exit::{EX_DATAERR, EX_IOERR, EX_NOINPUT};
 use crate::image_view::{clear_screen, ImageRenderer};
-use crate::viewer::{self, Effect, Input, Viewer};
-use crate::viewer_view::{status_name, view, Screen};
-
-/// Message from background threads.
-enum Msg {
-    /// Terminal event.
-    Event(Event),
-    /// Signal number.
-    Signal(i32),
-    /// Input thread failed.
-    InputFailed(std::io::Error),
-}
+use crate::runner::{Backend, LocalBackend};
+use crate::session::Session;
+use crate::viewer_view::{view, Screen};
 
 /// Run the viewer for `args`, returning the exit code.
 pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let path = match crate::cli::parse(args) {
         Ok(path) => path,
         Err(code) => return code,
+    };
+    // The kernel runs in the directory of the notebook, which has to be named
+    // from the root for that.
+    let path = match std::path::absolute(&path) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("europa: {}: {error}", path.display());
+            return ExitCode::from(EX_NOINPUT);
+        }
     };
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -51,13 +56,21 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         eprintln!("europa: standard output is not a terminal");
         return ExitCode::from(EX_IOERR);
     }
-    let mut signals = match signal_hook::iterator::Signals::new([
-        signal_hook::consts::SIGTERM,
-        signal_hook::consts::SIGHUP,
-    ]) {
+    let signals = match Signals::new([signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP]) {
         Ok(signals) => signals,
         Err(error) => {
             eprintln!("europa: cannot handle signals: {error}");
+            return ExitCode::from(EX_IOERR);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("europa: cannot start the async runtime: {error}");
             return ExitCode::from(EX_IOERR);
         }
     };
@@ -68,7 +81,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(EX_IOERR);
         }
     };
-    let mut renderer = ImageRenderer::new(ImageProtocolChoice::Auto);
+    // Asks the terminal before the input thread starts reading from it.
+    let mut images = ImageRenderer::new(ImageProtocolChoice::Auto);
     let size = match terminal.size() {
         Ok(size) => size,
         Err(_) => {
@@ -78,141 +92,86 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     };
     let mut options =
         RenderOptions::new(std::num::NonZeroU16::new(size.width.max(1)).expect("non-zero"));
-    options.background = renderer.background();
-    options.cell_pixels = renderer.cell_pixels();
+    options.background = images.background();
+    options.cell_pixels = images.cell_pixels();
     let language = notebook.source_language();
-    let file_name = status_name(&path);
-    let mut viewer = {
-        let mut opener = viewer::NotebookRenderer {
-            notebook: &notebook,
-            language,
-            images: &mut renderer,
-        };
-        Viewer::open(
-            file_name,
-            notebook.cells.len(),
-            size.width,
-            size.height,
-            options,
-            &mut opener,
-        )
+    let mut painter = ImagePainter {
+        language,
+        images: &mut images,
     };
-    let (sender, receiver) = mpsc::channel::<Msg>();
-    let input_sender = sender.clone();
+    let session = Session::open(
+        notebook,
+        &path,
+        size.width,
+        size.height,
+        options,
+        &mut painter,
+    );
+    let (mut driver, input) = Driver::new(session, Arc::new(LocalBackend::new(path)), images);
+    watch(input, signals);
+    let end = runtime.block_on(run_loop(&mut terminal, &mut driver));
+    ratatui::restore();
+    // Dropping the driver kills the kernel.
+    drop(driver);
+    match end {
+        Turn::Quit { .. } => ExitCode::SUCCESS,
+        Turn::Signal(number) => ExitCode::from((128 + number) as u8),
+        _ => ExitCode::from(EX_IOERR),
+    }
+}
+
+/// Send what the terminal and the signals report to the loop, each from a
+/// thread of its own because both block while waiting.
+fn watch(input: UnboundedSender<Event>, mut signals: Signals) {
+    let keys = input.clone();
     std::thread::spawn(move || loop {
         match event::read() {
             Ok(event) => {
-                if input_sender.send(Msg::Event(event)).is_err() {
+                if keys.send(Event::Terminal(event)).is_err() {
                     break;
                 }
             }
             Err(error) => {
-                let _ = input_sender.send(Msg::InputFailed(error));
+                let _ = keys.send(Event::InputFailed(error));
                 break;
             }
         }
     });
     std::thread::spawn(move || {
         for signal in signals.forever() {
-            if sender.send(Msg::Signal(signal)).is_err() {
+            if input.send(Event::Signal(signal)).is_err() {
                 break;
             }
         }
     });
+}
+
+/// Turn the loop and draw its frames until one of its turns ends it.
+async fn run_loop<B: Backend>(terminal: &mut DefaultTerminal, driver: &mut Driver<B>) -> Turn {
     let mut failures = 0;
-    let code = loop {
-        // Drawn before waiting, so that the first screen shows without input.
-        let screen = Screen {
-            viewer: &viewer,
-            notebook: &notebook,
-            kernel: "no kernel",
-            source: None,
-            notice: None,
-            message: None,
-        };
-        match draw_frame(&mut terminal, &screen, &mut renderer) {
-            Ok(()) => failures = 0,
-            Err(()) => {
-                failures += 1;
+    loop {
+        match driver.turn().await {
+            Turn::Draw => {
+                let (screen, images) = driver.parts();
+                match draw_frame(terminal, &screen, images) {
+                    Ok(()) => failures = 0,
+                    Err(()) => failures += 1,
+                }
+                // A terminal that cannot be written ends the program like one
+                // that cannot be read.
                 if failures >= 2 {
-                    break ExitCode::from(EX_IOERR);
+                    return Turn::InputLost;
                 }
+                driver.drew(Instant::now());
             }
+            Turn::Wait => {}
+            end => return end,
         }
-        let first = match receiver.recv() {
-            Ok(message) => message,
-            Err(_) => break ExitCode::from(EX_IOERR),
-        };
-        let mut pending = vec![first];
-        loop {
-            match receiver.try_recv() {
-                Ok(message) => pending.push(message),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
-        }
-        let mut quit = None;
-        for message in pending {
-            match message {
-                Msg::Event(Event::Key(key)) => {
-                    let Some(mapped) = crate::keymap::key_from(key) else {
-                        continue;
-                    };
-                    let mut cell_renderer = viewer::NotebookRenderer {
-                        notebook: &notebook,
-                        language,
-                        images: &mut renderer,
-                    };
-                    match viewer::update(&mut viewer, Input::Key(mapped), &mut cell_renderer) {
-                        Effect::None => {}
-                        Effect::Quit => {
-                            quit = Some(ExitCode::SUCCESS);
-                            break;
-                        }
-                    }
-                }
-                Msg::Event(Event::Resize(columns, rows)) => {
-                    renderer.on_resize();
-                    let input = Input::Resize {
-                        columns,
-                        rows,
-                        cell_pixels: renderer.cell_pixels(),
-                    };
-                    let mut cell_renderer = viewer::NotebookRenderer {
-                        notebook: &notebook,
-                        language,
-                        images: &mut renderer,
-                    };
-                    match viewer::update(&mut viewer, input, &mut cell_renderer) {
-                        Effect::None => {}
-                        Effect::Quit => {
-                            quit = Some(ExitCode::SUCCESS);
-                            break;
-                        }
-                    }
-                }
-                Msg::Event(_) => {}
-                Msg::Signal(number) => {
-                    quit = Some(ExitCode::from((128 + number) as u8));
-                    break;
-                }
-                Msg::InputFailed(error) => {
-                    let _ = error;
-                    quit = Some(ExitCode::from(EX_IOERR));
-                    break;
-                }
-            }
-        }
-        if let Some(code) = quit {
-            break code;
-        }
-    };
-    ratatui::restore();
-    code
+    }
 }
 
 fn draw_frame(
-    terminal: &mut ratatui::DefaultTerminal,
+    terminal: &mut DefaultTerminal,
     screen: &Screen<'_>,
     renderer: &mut ImageRenderer,
 ) -> Result<(), ()> {
