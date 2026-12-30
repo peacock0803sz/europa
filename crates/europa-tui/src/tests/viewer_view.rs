@@ -569,3 +569,39 @@ fn a_frame_fits_a_buffer_of_another_size_than_the_viewer() {
         let _ = crate::viewer_view::view(&common::screen(&viewer, &notebook), &mut buf, images);
     }
 }
+
+/// The status line of a frame drawn from `screen`, the way a terminal shows it.
+fn status_line(screen: &crate::viewer_view::Screen<'_>) -> String {
+    let (columns, rows) = (screen.viewer.columns, screen.viewer.rows);
+    let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
+    let mut images = common::renderer(
+        ratatui_image::picker::ProtocolType::Halfblocks,
+        crate::image_protocol::ColorDepth::TrueColor,
+        crate::image_cache::DEFAULT_LIMIT,
+    );
+    let _ = crate::viewer_view::view(screen, &mut buf, &mut images);
+    let mut text = String::new();
+    let mut x = 0;
+    while x < columns {
+        let symbol = buf[(x, rows - 1)].symbol();
+        text.push_str(symbol);
+        // The cells after a wide character hold nothing of their own.
+        let width = ratatui::text::Span::raw(symbol).width().max(1);
+        x += u16::try_from(width).expect("a narrow symbol");
+    }
+    text
+}
+
+#[test]
+fn a_wide_file_name_leaves_the_range_whole() {
+    let notebook = common::large_notebook(100);
+    let (mut viewer, _) = common::open(&notebook, 40, 12);
+    viewer.file_name = "分析と集計.ipynb".to_owned();
+    let line = status_line(&common::screen(&viewer, &notebook));
+    assert!(line.ends_with("1/100"), "{line:?}");
+    assert_eq!(
+        ratatui::text::Span::raw(line.as_str()).width(),
+        40,
+        "{line:?}"
+    );
+}

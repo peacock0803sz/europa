@@ -7,6 +7,7 @@ use europa_core::{Notebook, SourceLanguage};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use ratatui::text::Span;
 
 use crate::image_view::{ImageRenderer, Placement};
 use crate::viewer::Viewer;
@@ -106,23 +107,20 @@ fn draw_status(viewer: &Viewer, line: Rect, buf: &mut Buffer) {
         Some((first, last)) => format!("{}-{}/{}", first + 1, last + 1, count),
     };
     let width = usize::from(line.width);
-    let range_shown: String = if range.chars().count() > width {
-        range.chars().take(width).collect()
-    } else {
-        range
-    };
-    let remaining = width.saturating_sub(range_shown.chars().count());
-    let file_shown: String = if viewer.file_name.chars().count() > remaining {
-        viewer.file_name.chars().take(remaining).collect()
-    } else {
-        viewer.file_name.clone()
-    };
-    let gaps = width
-        .saturating_sub(file_shown.chars().count())
-        .saturating_sub(range_shown.chars().count());
-    let mut text = file_shown;
-    text.extend(std::iter::repeat_n(' ', gaps));
-    text.push_str(&range_shown);
     let style = Style::new().add_modifier(Modifier::REVERSED);
-    buf.set_stringn(line.x, line.y, &text, width, style);
+    buf.set_stringn(line.x, line.y, " ".repeat(width), width, style);
+    // The range goes at the right end, and the name gets the columns before
+    // it. Columns and not characters are counted, since a wide character
+    // takes two of them.
+    let range_width = Span::raw(range.as_str()).width().min(width);
+    let name_width = width - range_width;
+    // Both fit in `line`, so the offset fits in a `u16`.
+    buf.set_stringn(
+        line.x + name_width as u16,
+        line.y,
+        &range,
+        range_width,
+        style,
+    );
+    buf.set_stringn(line.x, line.y, &viewer.file_name, name_width, style);
 }
