@@ -56,6 +56,28 @@ fn snapshots_spawn_error_messages() {
 }
 
 #[test]
+fn snapshots_a_working_directory_that_cannot_be_used() {
+    let text = spawn(
+        SpawnErrorKind::WorkingDirectory {
+            dir: "/home/user/proj/nb".into(),
+            message: "No such file or directory (os error 2)".to_owned(),
+        },
+        "",
+    )
+    .to_string();
+    insta::assert_snapshot!("spawn_working_directory", text);
+    assert!(text.contains("/home/user/proj/nb"), "{text}");
+    assert!(
+        text.contains("No such file or directory (os error 2)"),
+        "{text}"
+    );
+    assert!(text.contains("Check that the directory exists"), "{text}");
+    // The interpreter is fine; installing anything would not help.
+    assert!(!text.contains("ipykernel"), "{text}");
+    assert!(!text.contains("interpreter"), "{text}");
+}
+
+#[test]
 fn snapshots_long_stderr_tail() {
     let lines: Vec<String> = (1..=25).map(|n| format!("line{n}")).collect();
     let tail = format!("{}\n", lines.join("\n"));

@@ -105,6 +105,10 @@ fn round_trips_info_launch_errors() {
         SpawnErrorKind::ConnectFailed {
             message: "refused".to_owned(),
         },
+        SpawnErrorKind::WorkingDirectory {
+            dir: "/proj/nb".into(),
+            message: "Permission denied (os error 13)".to_owned(),
+        },
     ] {
         round_trip(&SpawnError {
             kind,

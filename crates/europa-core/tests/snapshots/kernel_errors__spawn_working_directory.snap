@@ -1,0 +1,5 @@
+---
+source: crates/europa-core/tests/kernel_errors.rs
+expression: text
+---
+Failed to spawn kernel in /home/user/proj/nb: No such file or directory (os error 2). Check that the directory exists and that you can open it.

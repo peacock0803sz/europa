@@ -386,6 +386,14 @@ pub enum SpawnErrorKind {
         /// What failed.
         message: String,
     },
+    /// The working directory does not exist, is not a directory, or cannot be
+    /// entered. No child was started.
+    WorkingDirectory {
+        /// Directory the kernel was to run in.
+        dir: PathBuf,
+        /// What was wrong with it.
+        message: String,
+    },
 }
 
 impl fmt::Display for SpawnError {
@@ -418,6 +426,11 @@ impl fmt::Display for SpawnError {
                 f,
                 "Failed to spawn kernel with {python}: connection failed: {message}.{}",
                 stderr_section(&self.stderr_tail)
+            ),
+            SpawnErrorKind::WorkingDirectory { dir, message } => write!(
+                f,
+                "Failed to spawn kernel in {}: {message}. Check that the directory exists and that you can open it.",
+                dir.display()
             ),
         }
     }
