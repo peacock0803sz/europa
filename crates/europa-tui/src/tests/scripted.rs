@@ -11,6 +11,7 @@ use europa_core::{
     Discovery, KernelError, KernelEvent, KernelInfo, KernelLaunch, MsgId, Notebook, SpawnError,
 };
 use europa_kernel::KernelClient;
+use ratatui::crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -254,4 +255,30 @@ pub(crate) fn case_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create");
     dir
+}
+
+/// Send the key `c` to a driver, as the terminal would.
+pub(crate) fn press(input: &UnboundedSender<Event>, c: char) {
+    let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    let event = Event::Terminal(TerminalEvent::Key(key));
+    input.send(event).expect("the driver reads");
+}
+
+/// The status line of the frame `rows`.
+pub(crate) fn status(rows: &[String]) -> &str {
+    rows.last().expect("a status line")
+}
+
+/// The border line of the cell `number`, or nothing while it does not show.
+pub(crate) fn border(rows: &[String], number: usize) -> &str {
+    let mark = format!(" {number} ");
+    let found = rows.iter().find(|row| {
+        (row.starts_with("==") || row.starts_with(">>")) && row[2..].starts_with(&mark)
+    });
+    found.map_or("", String::as_str)
+}
+
+/// Whether a line of the frame `rows` is exactly `line`.
+pub(crate) fn shows(rows: &[String], line: &str) -> bool {
+    rows.iter().any(|row| row.trim_end() == line)
 }

@@ -3,20 +3,12 @@
 use std::sync::Arc;
 
 use europa_core::{Discovery, IopubMsg, KernelEvent, MsgId, Notebook, PythonSource, ReplyStatus};
-use ratatui::crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers};
-use tokio::sync::mpsc::UnboundedSender;
 
-use crate::driver::Event;
 use crate::tests::common;
 use crate::tests::scripted::{
-    driver, entries, frames_until, gate, Log, ScriptedBackend, ScriptedKernel,
+    border, driver, entries, frames_until, gate, press, shows, status, Log, ScriptedBackend,
+    ScriptedKernel,
 };
-
-fn press(input: &UnboundedSender<Event>, c: char) {
-    let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-    let event = Event::Terminal(TerminalEvent::Key(key));
-    input.send(event).expect("the driver reads");
-}
 
 fn discovery() -> Discovery {
     Discovery {
@@ -40,23 +32,6 @@ fn reply(parent: &str) -> KernelEvent {
         status: ReplyStatus::Ok,
         execution_count: None,
     }
-}
-
-fn status(rows: &[String]) -> &str {
-    rows.last().expect("a status line")
-}
-
-/// The border line of the cell `number`, or nothing while it does not show.
-fn border(rows: &[String], number: usize) -> &str {
-    let mark = format!(" {number} ");
-    let found = rows.iter().find(|row| {
-        (row.starts_with("==") || row.starts_with(">>")) && row[2..].starts_with(&mark)
-    });
-    found.map_or("", String::as_str)
-}
-
-fn shows(rows: &[String], line: &str) -> bool {
-    rows.iter().any(|row| row.trim_end() == line)
 }
 
 /// Two cells that write their output a line at a time.
