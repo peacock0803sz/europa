@@ -2,10 +2,10 @@
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use europa_core::{
-    Discovery, DiscoveryEnv, DiscoveryRequest, KernelEvent, KernelLaunch, SpawnError,
+    Discovery, DiscoveryEnv, DiscoveryRequest, KernelError, KernelEvent, KernelLaunch, SpawnError,
 };
 use europa_kernel::{KernelClient, LocalKernel};
 use tokio::sync::mpsc::UnboundedSender;
@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::config;
 use crate::driver::Event;
-use crate::session::{Effect, FindError};
+use crate::session::{Effect, FindError, Msg};
 
 /// Finds a Python and starts its kernel, so that tests can stand in for both.
 pub(crate) trait Backend: Send + Sync + 'static {
@@ -71,9 +71,40 @@ impl Backend for LocalBackend {
     }
 
     async fn start(&self, launch: KernelLaunch) -> Result<LocalKernel, SpawnError> {
-        let _ = launch;
-        todo!()
+        let (kernel, _info) = LocalKernel::spawn(launch).await?;
+        Ok(kernel)
     }
+}
+
+/// Put `kernel` where the next send looks for it, in place of any other, and
+/// pass its events on to `events`.
+///
+/// The start is reported only after this, so that the send it leads to reaches
+/// this kernel.
+fn place<K: KernelClient>(
+    mut kernel: K,
+    slot: &Mutex<Option<Arc<K>>>,
+    events: UnboundedSender<KernelEvent>,
+) {
+    let messages = kernel.messages();
+    let old = lock(slot).replace(Arc::new(kernel));
+    // Dropping a kernel kills its process, which no lock needs to wait for.
+    drop(old);
+    if let Some(messages) = messages {
+        // The channel of a kernel blocks, so a thread of its own reads it and
+        // ends with the kernel.
+        std::thread::spawn(move || {
+            for event in messages {
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Runs effects in the background and sends their results back as events.
@@ -109,8 +140,38 @@ impl<B: Backend> Runner<B> {
 
     /// Start the work of `effect` without waiting for it.
     pub(crate) fn run(&mut self, effect: Effect) {
-        let _ = effect;
-        todo!()
+        let events = self.events.clone();
+        match effect {
+            Effect::Find => {
+                let backend = Arc::clone(&self.backend);
+                self.starting = Some(tokio::spawn(async move {
+                    let found = backend.find().await;
+                    let _ = events.send(Event::Done(Msg::Found(found)));
+                }));
+            }
+            Effect::Start(launch) => {
+                let backend = Arc::clone(&self.backend);
+                let slot = Arc::clone(&self.kernel);
+                let kernel_events = self.kernel_events.clone();
+                self.starting = Some(tokio::spawn(async move {
+                    let started = backend.start(launch).await;
+                    let started = started.map(|kernel| place(kernel, &slot, kernel_events));
+                    let _ = events.send(Event::Done(Msg::Started(started)));
+                }));
+            }
+            Effect::Execute { code } => {
+                let kernel = lock(&self.kernel).clone();
+                self.sending = Some(tokio::spawn(async move {
+                    let sent = match kernel {
+                        Some(kernel) => kernel.execute(&code).await,
+                        None => Err(KernelError::Closed),
+                    };
+                    let _ = events.send(Event::Done(Msg::Sent(sent)));
+                }));
+            }
+            // The driver ends the loop on it and then stops the runner.
+            Effect::Quit { .. } => {}
+        }
     }
 
     /// Stop the work in progress and shut the kernel down, interrupting it
