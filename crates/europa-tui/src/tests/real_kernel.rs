@@ -1,10 +1,13 @@
 //! Running cells with a real kernel. Ignored unless a Python is given.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
-use europa_core::{Notebook, RenderOptions};
+use europa_core::{KernelLaunch, Notebook, RenderOptions};
+use europa_kernel::LocalKernel;
 
 use crate::driver::Driver;
 use crate::runner::LocalBackend;
@@ -90,4 +93,79 @@ async fn real_kernel_runs_two_cells() {
         }
     }
     assert_eq!(contents(&dir, &path), before);
+}
+
+/// Set for the child of [`real_kernel_is_gone_after_a_panic`], to the place
+/// it panics at.
+const PANIC_PROBE: &str = "EUROPA_TUI_PANIC_PROBE";
+
+/// The child: start a kernel that nothing drops, then panic. It does nothing
+/// without its variable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "the child of real_kernel_is_gone_after_a_panic"]
+async fn panic_probe() {
+    let Some(place) = std::env::var_os(PANIC_PROBE) else {
+        return;
+    };
+    crate::panic_hook::install();
+    let launch = KernelLaunch::new(python(), "python3");
+    let (kernel, _) = LocalKernel::spawn(launch).await.expect("starts");
+    let kernel = Box::leak(Box::new(kernel));
+    let file = kernel.connection_file().expect("a connection file");
+    println!("kernel-file={}", file.display());
+    println!("kernel-pid={}", kernel.process_id().expect("running"));
+    std::io::stdout().flush().expect("flushes");
+    if place == "task" {
+        tokio::spawn(async { panic!("the probe panics in a task") });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    } else {
+        panic!("the probe panics on the thread of its hook");
+    }
+}
+
+/// Whether the process `pid` still exists.
+fn alive(pid: &str) -> bool {
+    let status = Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status();
+    status.expect("runs kill").success()
+}
+
+#[test]
+#[ignore = "needs a Python with ipykernel"]
+fn real_kernel_is_gone_after_a_panic() {
+    for place in ["hook", "task"] {
+        let child = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", "tests::real_kernel::panic_probe"])
+            .args(["--ignored", "--nocapture"])
+            .env(PANIC_PROBE, place)
+            .env("EUROPA_KERNEL_PYTHON", python())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .expect("runs the probe");
+        assert_eq!(child.status.code(), Some(101), "{place}");
+        let printed = String::from_utf8_lossy(&child.stdout);
+        // libtest may print the name of the test in front of the first line.
+        let value = |name: &str| {
+            let line = printed.lines().find_map(|line| line.split_once(name));
+            line.unwrap_or_else(|| panic!("no {name}: {printed}"))
+                .1
+                .trim()
+                .to_owned()
+        };
+        let file = PathBuf::from(value("kernel-file="));
+        let pid = value("kernel-pid=");
+        let waiting = Instant::now();
+        while alive(&pid) || file.exists() {
+            assert!(
+                waiting.elapsed() < Duration::from_secs(10),
+                "{place}: kernel {pid} alive {}, file {file:?} left {}",
+                alive(&pid),
+                file.exists()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
