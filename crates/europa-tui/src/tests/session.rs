@@ -88,10 +88,13 @@ fn a_first_run_finds_a_python_starts_a_kernel_and_sends_the_cell() {
     assert_eq!(effects, [execute("a = 1")]);
     assert_eq!(session.screen().kernel, "busy");
     assert_eq!(update(&mut session, common::sent("m1"), &mut painter), []);
+    let output = common::kernel_stream("m1", "1\n");
+    assert_eq!(update(&mut session, output, &mut painter), []);
     let done = common::reply("m1", ReplyStatus::Ok);
     assert_eq!(update(&mut session, done, &mut painter), []);
     assert_eq!(session.screen().kernel, "idle");
     assert_eq!(state(&session, 0), CellExecState::Done);
+    assert_eq!(result(&session, 0), (1, None));
     assert_eq!(session.screen().source, Some(&PythonSource::DotVenv));
 
     // A kernel that runs only needs the code.
