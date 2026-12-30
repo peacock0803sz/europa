@@ -1,6 +1,5 @@
 //! One turn of the event loop, which needs no terminal.
 
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +27,7 @@ pub(crate) enum Event {
     /// The terminal reported something.
     Terminal(event::Event),
     /// The terminal can no longer be read.
-    InputFailed(io::Error),
+    InputFailed,
     /// A signal asks the program to end.
     Signal(i32),
     /// An effect ended.
@@ -209,7 +208,7 @@ impl<B: Backend> Driver<B> {
             }
             Event::Terminal(_) => return None,
             Event::Done(msg) => msg,
-            Event::InputFailed(_) => return Some(Turn::InputLost),
+            Event::InputFailed => return Some(Turn::InputLost),
             Event::Signal(number) => return Some(Turn::Signal(number)),
         };
         self.apply(msg)

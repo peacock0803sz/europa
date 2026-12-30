@@ -146,8 +146,8 @@ fn watch(input: UnboundedSender<Event>, mut signals: Signals) {
                     break;
                 }
             }
-            Err(error) => {
-                let _ = keys.send(Event::InputFailed(error));
+            Err(_) => {
+                let _ = keys.send(Event::InputFailed);
                 break;
             }
         }

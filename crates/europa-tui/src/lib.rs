@@ -1,13 +1,14 @@
 //! Terminal interface for Europa.
 //!
 //! The library draws what `europa-render` makes of a cell, including images
-//! of PNG and JPEG outputs. [`run`] opens a notebook in the terminal, and
-//! the probe program shows a notebook with images to check each protocol on
-//! a real terminal.
+//! of PNG and JPEG outputs. [`run`] opens a notebook in the terminal and runs
+//! its cells on request, and the probe program shows a notebook with images to
+//! check each protocol on a real terminal.
 //!
 //! # How a viewer uses the drawing
 //!
-//! The viewer in `app.rs` opens a notebook and draws it, and the probe in
+//! The application in `app.rs` draws the screen of an open notebook, which the
+//! driver in `driver.rs` keeps up to date as cells run, and the probe in
 //! `probe.rs` is an example of each step.
 //!
 //! 1. `ImageRenderer::new` once, after `ratatui::init` and before the first
@@ -16,8 +17,8 @@
 //!    `render_outputs_with_images` gets, and `ImageRenderer::insert` receives
 //!    the decoded images from it. That call decodes every image of the cell,
 //!    so it is not made for every frame: keep the `RenderedCell`, and render
-//!    again only when the outputs, the width, the line limit, the background
-//!    or the size of a cell change.
+//!    again only when the outputs, the execution state, the width, the line
+//!    limit, the background or the size of a cell change.
 //! 3. For every frame, `cell_view::visible_placements` for each visible cell,
 //!    and one call of `ImageRenderer::placements_changed` with all of them.
 //!    When it returns `true`, `clear_screen` is called before drawing.
@@ -38,11 +39,7 @@ mod app;
 mod cell_display;
 mod cell_view;
 mod cli;
-// Read once the application runs sessions.
-#[allow(dead_code)]
 mod config;
-// Used once the application runs sessions.
-#[allow(dead_code)]
 mod driver;
 mod exit;
 mod image_cache;
@@ -50,15 +47,9 @@ mod image_protocol;
 mod image_view;
 mod keymap;
 mod message;
-// Used once the application runs sessions.
-#[allow(dead_code)]
 mod panic_hook;
 mod probe;
-// Used once the application runs sessions.
-#[allow(dead_code)]
 mod runner;
-// Used once the application runs sessions.
-#[allow(dead_code)]
 mod session;
 #[cfg(test)]
 mod tests;
@@ -87,12 +78,13 @@ pub fn run_image_probe(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-/// Open a notebook in the terminal.
+/// Open a notebook in the terminal, and run its cells on request.
 ///
 /// `args` holds the arguments without the name of the program. The exit
 /// codes are 0 for success and `--help`, 64 for usage errors, 65 for a
 /// notebook that cannot be parsed, 66 for a file that cannot be read, 74 for
-/// a terminal that cannot be used, 129 for SIGHUP and 143 for SIGTERM.
+/// a terminal that cannot be used, 101 for a panic, 129 for SIGHUP, 130 for
+/// SIGINT and 143 for SIGTERM.
 pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
     crate::app::run(args)
 }
