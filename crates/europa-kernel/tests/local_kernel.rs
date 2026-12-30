@@ -1317,3 +1317,67 @@ async fn first_request_is_answered() {
         kernel.shutdown().await.expect("shutdown");
     }
 }
+
+/// Wait until the file at `path` exists.
+async fn wait_for_file(path: &Path) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Ask a busy kernel to stop the way a viewer quits, and return how long it
+/// took: interrupt without waiting for the reply, then shut down.
+async fn interrupt_and_shutdown(kernel: &LocalKernel) -> Duration {
+    let pid = kernel.process_id().expect("running");
+    let file = kernel.connection_file().expect("file");
+    let start = Instant::now();
+    drop(kernel.interrupt());
+    kernel.shutdown().await.expect("shutdown");
+    let took = start.elapsed();
+    assert_gone_now(pid);
+    assert!(!file.exists());
+    took
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_then_shutdown() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // The interrupt reaches the running cell, whose cleanup then runs.
+    let mark = dir.path().join("mark");
+    let kernel = spawn(launch()).await;
+    kernel
+        .execute(&format!(
+            "import pathlib, time\nmark = pathlib.Path(r'{}')\nmark.write_text('x')\n\
+             try:\n    time.sleep(60)\nfinally:\n    mark.unlink()",
+            mark.display()
+        ))
+        .await
+        .expect("sends");
+    wait_for_file(&mark).await;
+    let took = interrupt_and_shutdown(&kernel).await;
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(!mark.exists(), "the finally clause did not run");
+
+    // A cell that ignores the interrupt is killed after the grace period.
+    let ready = dir.path().join("ready");
+    let kernel = spawn(launch()).await;
+    kernel
+        .execute(&format!(
+            "import pathlib, signal, time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n\
+             pathlib.Path(r'{}').write_text('x')\ntime.sleep(60)",
+            ready.display()
+        ))
+        .await
+        .expect("sends");
+    wait_for_file(&ready).await;
+    let took = interrupt_and_shutdown(&kernel).await;
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
