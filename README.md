@@ -31,11 +31,12 @@ europa notebook.ipynb
 The first screen shows the cells from the top. Quit with `q` or `Ctrl-C`.
 The exit codes are 0 for success and `--help`, 64 for usage errors, 65 for
 a notebook that cannot be parsed, 66 for a file that cannot be read, 74 for
-a terminal that cannot be used, 129 for SIGHUP and 143 for SIGTERM.
+a terminal that cannot be used, 101 for a panic, 129 for SIGHUP, 130 for
+SIGINT and 143 for SIGTERM.
 
 One cell is selected, and its border line starts with `>>`. The status line
-shows the file name, the state of the kernel, the number of the selected
-cell and the range of cells on screen.
+shows the file name, the state of the kernel and where its Python came from,
+the number of the selected cell and the range of cells on screen.
 
 | Keys | Action |
 |------|--------|
@@ -45,10 +46,34 @@ cell and the range of cells on screen.
 | `[` | Go back to the border of the selected cell, or select the previous cell |
 | `gg` | Select the first cell |
 | `G` | Select the last cell and move to the bottom |
-| `q`, `Ctrl-C` | Quit |
+| `r` | Run the selected cell |
+| `R` | Run every cell with code, from the top |
+| `q` | Quit, or close a message |
+| `Esc` | Close a message |
+| `Ctrl-C` | Quit |
 
 When `j` or `k` scrolls the selected cell off the screen, the nearest cell on
 screen becomes the selected one.
+
+### Running cells
+
+The first `r` or `R` looks for a Python and starts a kernel with it, and later
+runs go to the same kernel. Cells run one at a time, in the order they were
+asked for, and their output appears as it arrives. The border of a cell says
+`queued`, `running`, `done` or `failed`. When a cell fails, the cells still
+queued are not run. Only Python notebooks run.
+
+The results are not saved yet, so they are lost when Europa ends. The notebook
+file is never written.
+
+Cells run in the directory of the notebook, so relative paths and the modules
+beside it work. `!pip` runs whichever `pip` is on `PATH`, which may not belong
+to the environment of the kernel, such as a `.venv`. Use `%pip` instead.
+
+A message that does not fit on one line, such as a failed search, takes the
+place of the cells. `j` and `k` scroll it, and `q` or `Esc` closes it.
+`Ctrl-C` quits even then. Quitting during a run interrupts the cell and waits
+for the kernel to exit.
 
 At startup the terminal is asked for its background color in the same
 single query as the graphics protocol. When it answers, light or dark
@@ -58,13 +83,14 @@ because the query scales 16-bit values down without knowing their digits.
 
 ## Python discovery
 
-The viewer does not run cells yet, so nothing uses this search yet.
-`europa-kernel` provides `discover_python`, which picks the first of these
-that can import `ipykernel`; `LocalKernel` runs whichever interpreter it is
-given.
+The first run looks for a Python that has `ipykernel` and starts the kernel
+with it, and the status line names where it came from, such as `idle (.venv)`.
+The search is `discover_python` of `europa-kernel`, which picks the first of
+these that can import `ipykernel`; `LocalKernel` runs whichever interpreter it
+is given.
 
 1. The `kernel.python` setting, an absolute path. When it is set, nothing else
-   is tried. Europa does not read a configuration file yet.
+   is tried.
 2. `.venv` and then `venv` in the notebook's directory, then in each parent up
    to the root of its Git repository. Both names are tried in one directory
    before its parent, so `nb/venv` comes before `.venv` beside `nb`. Outside a
@@ -87,8 +113,22 @@ ran is not run again. Each start has 10 seconds, start-up included, to import
 the root directory, so a version manager's shim on `PATH`, such as pyenv's,
 picks the version set for `/` rather than the one for the notebook's
 directory. Empty and relative `PATH` entries are ignored. When no candidate
-works, the error lists every one with the reason and what to do next. Europa
-never installs packages or creates virtual environments.
+works, the error lists every one with the reason and what to do next. When a
+`.venv` or `venv` without `ipykernel` is passed over, a notice names the
+Python used instead. Europa never installs packages or creates virtual
+environments.
+
+The `kernel.python` setting is read from `$XDG_CONFIG_HOME/europa/config.toml`,
+or from `~/.config/europa/config.toml` without `XDG_CONFIG_HOME`:
+
+```toml
+[kernel]
+python = "/home/me/proj/.venv/bin/python"
+```
+
+The file is read again for every search, so a mistake in it can be fixed while
+Europa runs. A file that cannot be used stops the search and says why. `~` and
+variables in the path are not expanded.
 
 ## Images
 
@@ -147,6 +187,13 @@ runs them, and so does:
 cargo test -p europa-kernel --test discover_wiring --test discover_kill
 ```
 
+The terminal UI has tests of the same kind, which run cells with a real kernel
+and panic with one running:
+
+```sh
+EUROPA_KERNEL_PYTHON=/path/to/python cargo test -p europa-tui --lib -- --ignored real_kernel --test-threads=1
+```
+
 Europa never installs packages into your Python environment; bring your
 own `ipykernel`.
 
@@ -155,10 +202,11 @@ the kernel to exit and kills its process group only after the grace period,
 dropping the kernel value kills the group at once, or right after the
 spawn returns when a restart is still spawning it, and whenever a kernel
 ends, whatever is left of its group is killed too. `kill_all_kernels` is the
-best-effort cleanup meant for panic hooks and signal handling; it also kills
-the interpreter that Python discovery is trying, and no further one is left
-running in that process. From a raw signal handler, set a flag that a normal
-thread acts on. If Europa itself is killed with `SIGKILL`, the kernel still
+best-effort cleanup, which `europa` calls from its panic hook and from the
+thread that receives SIGHUP, SIGINT and SIGTERM; it also kills the interpreter
+that Python discovery is trying, and no further one is left running in that
+process. From a raw signal handler, set a flag that a normal thread acts on.
+If Europa itself is killed with `SIGKILL`, the kernel still
 ends through the Linux parent-death signal and, on both Linux and macOS, the
 `JPY_PARENT_PID` watch in `ipykernel`, which checks about once a second.
 Processes the kernel started and its connection file are left behind in that
