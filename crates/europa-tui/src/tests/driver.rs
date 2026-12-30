@@ -1,13 +1,18 @@
 //! Turns of the event loop, without Python or a terminal.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use europa_core::{Discovery, IopubMsg, KernelEvent, MsgId, Notebook, PythonSource, ReplyStatus};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::Semaphore;
 
+use crate::driver::{Driver, Event};
+use crate::session::Msg;
 use crate::tests::common;
 use crate::tests::scripted::{
-    border, driver, entries, frames_until, gate, press, shows, status, Log, ScriptedBackend,
-    ScriptedKernel,
+    border, driver, entries, frames_until, gate, press, reached, shows, status, Log,
+    ScriptedBackend, ScriptedKernel,
 };
 
 fn discovery() -> Discovery {
@@ -94,4 +99,46 @@ async fn a_run_reaches_the_frame_as_it_happens() {
             && status(rows).contains("idle (.venv)")
     })
     .await;
+}
+
+/// A driver with a running cell on a kernel that answers no interrupt.
+async fn busy(
+    log: &Log,
+    shutdown_gate: Option<Arc<Semaphore>>,
+) -> (Driver<ScriptedBackend>, UnboundedSender<Event>) {
+    let (mut kernel, _) = ScriptedKernel::new(log, vec![("m1", vec![])]);
+    kernel.shutdown_gate = shutdown_gate;
+    let backend = ScriptedBackend::new(log)
+        .finds(Ok(discovery()))
+        .starts(Ok(kernel));
+    let (mut driver, input) = driver(printing(), Arc::new(backend));
+    press(&input, 'r');
+    frames_until(&mut driver, |rows| status(rows).contains("busy")).await;
+    reached(log, "execute").await;
+    (driver, input)
+}
+
+#[tokio::test]
+async fn a_signal_ends_the_wait_for_the_kernel() {
+    let log = Log::default();
+    let (mut driver, input) = busy(&log, Some(gate())).await;
+    let stopping = driver.stop(true);
+    tokio::pin!(stopping);
+    press(&input, 'j');
+    let done = Event::Done(Msg::Started(Ok(())));
+    input.send(done).expect("the driver reads");
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut stopping).await;
+    assert!(early.is_err(), "ended by {early:?}");
+    input.send(Event::Signal(2)).expect("the driver reads");
+    let ended = tokio::time::timeout(Duration::from_secs(5), stopping).await;
+    assert_eq!(ended, Ok(Some(2)));
+}
+
+#[tokio::test]
+async fn stopping_ends_once_the_kernel_is_gone() {
+    let log = Log::default();
+    let (mut driver, _input) = busy(&log, None).await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), driver.stop(true)).await;
+    assert_eq!(ended, Ok(None));
+    assert!(entries(&log).contains(&"shutdown".to_owned()));
 }

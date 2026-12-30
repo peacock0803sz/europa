@@ -177,7 +177,24 @@ impl<B: Backend> Runner<B> {
     /// Stop the work in progress and shut the kernel down, interrupting it
     /// first when `interrupt` is set.
     pub(crate) async fn stop(&mut self, interrupt: bool) {
-        let _ = interrupt;
-        todo!()
+        if let Some(task) = self.starting.take() {
+            task.abort();
+            // The search or the start is dropped, which stops the child it
+            // runs, only once the task has ended.
+            let _ = task.await;
+        }
+        if let Some(task) = self.sending.take() {
+            // The interrupt would otherwise be queued ahead of the execute, and
+            // the cell that then starts would run until the kernel is killed.
+            let _ = task.await;
+        }
+        let kernel = lock(&self.kernel).take();
+        if let Some(kernel) = kernel {
+            if interrupt {
+                // The call queues the request, whose reply is not waited for.
+                drop(kernel.interrupt());
+            }
+            let _ = kernel.shutdown().await;
+        }
     }
 }

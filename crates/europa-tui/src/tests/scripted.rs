@@ -282,3 +282,14 @@ pub(crate) fn border(rows: &[String], number: usize) -> &str {
 pub(crate) fn shows(rows: &[String], line: &str) -> bool {
     rows.iter().any(|row| row.trim_end() == line)
 }
+
+/// Let the tasks run until `entry` is in `log`.
+pub(crate) async fn reached(log: &Log, entry: &str) {
+    let found = async {
+        while !entries(log).iter().any(|done| done == entry) {
+            tokio::task::yield_now().await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(5), found).await;
+    waited.unwrap_or_else(|_| panic!("no {entry}: {:?}", entries(log)));
+}

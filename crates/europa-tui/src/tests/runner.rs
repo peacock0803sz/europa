@@ -12,7 +12,9 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use crate::driver::Event;
 use crate::runner::{Backend, LocalBackend, Runner};
 use crate::session::{Effect, FindError, Msg};
-use crate::tests::scripted::{case_dir, entries, gate, Log, ScriptedBackend, ScriptedKernel};
+use crate::tests::scripted::{
+    case_dir, entries, gate, reached, Log, ScriptedBackend, ScriptedKernel,
+};
 
 #[tokio::test]
 async fn every_search_reads_the_configuration_again() {
@@ -167,4 +169,85 @@ async fn a_new_kernel_replaces_the_old_one() {
         assert!(matches!(done(&mut events).await, Msg::Started(Ok(()))));
     }
     assert_eq!(entries(&log), ["start", "start", "kernel dropped"]);
+}
+
+/// Stop the runner, which must not take long.
+async fn stop(runner: &mut Runner<ScriptedBackend>, interrupt: bool) {
+    let stopped = tokio::time::timeout(Duration::from_secs(5), runner.stop(interrupt));
+    stopped.await.expect("stops");
+}
+
+#[tokio::test]
+async fn stopping_drops_a_search_or_a_start_in_progress() {
+    for (effect, entry) in [(Effect::Find, "find"), (Effect::Start(launch()), "start")] {
+        let log = Log::default();
+        let mut backend = ScriptedBackend::new(&log);
+        backend.find_gate = Some(gate());
+        backend.start_gate = Some(gate());
+        let (mut runner, _events, _kernel_events) = runner(backend);
+        runner.run(effect);
+        reached(&log, entry).await;
+        stop(&mut runner, false).await;
+        assert_eq!(
+            entries(&log),
+            [entry.to_owned(), format!("{entry} dropped")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn stopping_interrupts_without_waiting_and_shuts_the_kernel_down() {
+    let cases: [(bool, &[&str]); 2] = [
+        (true, &["start", "interrupt", "shutdown", "kernel dropped"]),
+        (false, &["start", "shutdown", "kernel dropped"]),
+    ];
+    for (interrupt, expected) in cases {
+        let log = Log::default();
+        let (kernel, _) = ScriptedKernel::new(&log, vec![]);
+        let backend = ScriptedBackend::new(&log).starts(Ok(kernel));
+        let (mut runner, events, _kernel_events) = runner(backend);
+        runner.run(Effect::Start(launch()));
+        // The session has not applied the start yet.
+        while events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        stop(&mut runner, interrupt).await;
+        assert_eq!(entries(&log), expected);
+    }
+}
+
+#[tokio::test]
+async fn stopping_lets_a_send_go_out_before_the_interrupt() {
+    let log = Log::default();
+    let (mut kernel, _) = ScriptedKernel::new(&log, vec![("m1", vec![])]);
+    let execute_gate = gate();
+    kernel.execute_gate = Some(Arc::clone(&execute_gate));
+    let backend = ScriptedBackend::new(&log).starts(Ok(kernel));
+    let (mut runner, mut events, _kernel_events) = runner(backend);
+    runner.run(Effect::Start(launch()));
+    assert!(matches!(done(&mut events).await, Msg::Started(Ok(()))));
+    runner.run(Effect::Execute {
+        code: "a".to_owned(),
+    });
+    let stopping = runner.stop(true);
+    tokio::pin!(stopping);
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut stopping).await;
+    assert!(
+        early.is_err(),
+        "stopped before the send: {:?}",
+        entries(&log)
+    );
+    execute_gate.add_permits(1);
+    let stopped = tokio::time::timeout(Duration::from_secs(5), stopping).await;
+    stopped.expect("stops");
+    assert_eq!(
+        entries(&log),
+        [
+            "start",
+            "execute",
+            "interrupt",
+            "shutdown",
+            "kernel dropped"
+        ]
+    );
 }

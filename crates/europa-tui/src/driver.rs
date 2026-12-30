@@ -197,8 +197,22 @@ impl<B: Backend> Driver<B> {
     /// Stop the kernel, returning the number of a signal that arrives before it
     /// is gone.
     pub(crate) async fn stop(&mut self, interrupt: bool) -> Option<i32> {
-        let _ = interrupt;
-        todo!()
+        let events = &mut self.events;
+        let signal = async {
+            loop {
+                match events.recv().await {
+                    Some(Event::Signal(number)) => return number,
+                    Some(_) => {}
+                    // The runner keeps a sender, so this does not happen.
+                    None => return std::future::pending().await,
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = self.runner.stop(interrupt) => None,
+            number = signal => Some(number),
+        }
     }
 }
 
