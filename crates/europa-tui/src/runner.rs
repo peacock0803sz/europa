@@ -138,6 +138,12 @@ impl<B: Backend> Runner<B> {
         }
     }
 
+    /// A sender of the kernel channel, for tests to fill it.
+    #[cfg(test)]
+    pub(crate) fn kernel_sender(&self) -> UnboundedSender<KernelEvent> {
+        self.kernel_events.clone()
+    }
+
     /// Start the work of `effect` without waiting for it.
     pub(crate) fn run(&mut self, effect: Effect) {
         let events = self.events.clone();

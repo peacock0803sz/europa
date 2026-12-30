@@ -1,13 +1,18 @@
 //! Turns of the event loop, without Python or a terminal.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use europa_core::{Discovery, IopubMsg, KernelEvent, MsgId, Notebook, PythonSource, ReplyStatus};
+use europa_core::{
+    Cell, Discovery, IopubMsg, KernelEvent, MsgId, Notebook, Output, PythonSource, ReplyStatus,
+};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
-use crate::driver::{Driver, Event};
+use crate::driver::{Driver, Event, Pace, Turn};
 use crate::session::Msg;
 use crate::tests::common;
 use crate::tests::scripted::{
@@ -141,4 +146,228 @@ async fn stopping_ends_once_the_kernel_is_gone() {
     let ended = tokio::time::timeout(Duration::from_secs(5), driver.stop(true)).await;
     assert_eq!(ended, Ok(None));
     assert!(entries(&log).contains(&"shutdown".to_owned()));
+}
+
+/// A driver whose first cell runs, with the result of its send applied.
+async fn sent(log: &Log) -> (Driver<ScriptedBackend>, UnboundedSender<Event>) {
+    let (mut driver, input) = busy(log, None).await;
+    while driver.session().sending {
+        turn(&mut driver).await;
+    }
+    (driver, input)
+}
+
+/// One turn, drawing the frame it asks for.
+async fn turn(driver: &mut Driver<ScriptedBackend>) -> Turn {
+    let turn = tokio::time::timeout(Duration::from_secs(5), driver.turn());
+    let turn = turn.await.expect("a turn in time");
+    if turn == Turn::Draw {
+        driver.drew(Instant::now());
+    }
+    turn
+}
+
+/// The text on the stdout of the first cell.
+fn output(driver: &Driver<ScriptedBackend>) -> &str {
+    let Cell::Code(cell) = &driver.session().notebook.cells[0] else {
+        panic!("no code cell");
+    };
+    match &cell.outputs[..] {
+        [] => "",
+        [Output::Stream(stream)] => stream.text.text(),
+        outputs => panic!("{outputs:?}"),
+    }
+}
+
+#[test]
+fn pace_waits_a_frame_time_after_a_frame() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let mut pace = Pace::default();
+    assert!(pace.due(start));
+    assert_eq!(pace.next(), None);
+    pace.drew(start, after(1));
+    assert!(!pace.due(after(33)));
+    assert!(pace.due(after(34)));
+    assert_eq!(pace.next(), Some(after(34)));
+}
+
+#[test]
+fn pace_leaves_twice_the_time_of_a_slow_frame() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let mut pace = Pace::default();
+    pace.drew(start, after(30));
+    assert!(!pace.due(after(89)));
+    assert!(pace.due(after(90)));
+}
+
+#[tokio::test]
+async fn keys_are_read_before_the_events_of_the_kernel() {
+    let log = Log::default();
+    let (mut driver, input) = sent(&log).await;
+    let kernel = driver.kernel_sender();
+    for n in 0..2500 {
+        kernel.send(stream("m1", &format!("{n}\n"))).expect("read");
+    }
+    press(&input, 'j');
+    assert_eq!(turn(&mut driver).await, Turn::Draw);
+    assert_eq!(output(&driver), "");
+
+    let mut applied = Vec::new();
+    let mut lines = 0;
+    while lines < 2500 {
+        turn(&mut driver).await;
+        let now = output(&driver).lines().count();
+        applied.push(now - lines);
+        lines = now;
+    }
+    assert_eq!(applied, [1000, 1000, 500]);
+    let expected: String = (0..2500).map(|n| format!("{n}\n")).collect();
+    assert_eq!(output(&driver), expected);
+}
+
+#[tokio::test]
+async fn the_first_turn_draws_without_input() {
+    let (mut driver, _input) = driver(printing(), Arc::new(ScriptedBackend::new(&Log::default())));
+    assert_eq!(turn(&mut driver).await, Turn::Draw);
+}
+
+#[tokio::test]
+async fn frames_of_output_are_a_frame_time_apart() {
+    let log = Log::default();
+    let (mut driver, input) = sent(&log).await;
+    let kernel = driver.kernel_sender();
+    let mut drawn = Vec::new();
+    for text in ["a\n", "b\n"] {
+        kernel.send(stream("m1", text)).expect("read");
+        while turn(&mut driver).await != Turn::Draw {}
+        drawn.push(Instant::now());
+    }
+    assert!(
+        drawn[1] - drawn[0] >= Duration::from_millis(33),
+        "{drawn:?}"
+    );
+    // A key does not wait for the frame time.
+    press(&input, 'j');
+    assert_eq!(turn(&mut driver).await, Turn::Draw);
+}
+
+#[tokio::test]
+async fn held_keys_do_not_keep_output_off_the_screen() {
+    let log = Log::default();
+    let (mut driver, input) = sent(&log).await;
+    let kernel = driver.kernel_sender();
+    let held = input.clone();
+    let keys = tokio::spawn(async move {
+        for _ in 0..50 {
+            press(&held, 'j');
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    kernel.send(stream("m1", "during\n")).expect("read");
+    frames_until(&mut driver, |rows| shows(rows, "during")).await;
+    assert!(
+        !keys.is_finished(),
+        "the output waited for the keys to stop"
+    );
+    keys.abort();
+}
+
+#[tokio::test]
+async fn a_change_that_missed_a_frame_is_drawn_in_the_next_one() {
+    let log = Log::default();
+    let (mut driver, input) = sent(&log).await;
+    let kernel = driver.kernel_sender();
+    kernel.send(stream("m1", "first\n")).expect("read");
+    frames_until(&mut driver, |rows| shows(rows, "first")).await;
+    press(&input, ']');
+    press(&input, 'r');
+    frames_until(&mut driver, |rows| border(rows, 2).contains(" queued ")).await;
+}
+
+/// The number of output lines the drawn first cell holds, counted from the
+/// last one, which is `n` for the line after `0` to `n - 1`.
+fn shown_lines(driver: &Driver<ScriptedBackend>) -> usize {
+    let shown = driver.session().viewer.visible.get(&0).expect("visible");
+    let last = shown.cell.lines.last().expect("a line");
+    let text: String = last.spans.iter().map(|span| span.text.as_str()).collect();
+    text.trim().parse::<usize>().map_or(0, |n| n + 1)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement for release builds"]
+async fn bench_live() {
+    const LINES: usize = 100_000;
+    const BATCH: usize = 1000;
+    let log = Log::default();
+    let (mut driver, input) = sent(&log).await;
+    let kernel = driver.kernel_sender();
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let flowing = Arc::clone(&batches);
+    let producer = std::thread::spawn(move || {
+        for start in (0..LINES).step_by(BATCH) {
+            flowing
+                .lock()
+                .expect("batches")
+                .push((start + BATCH, Instant::now()));
+            for n in start..start + BATCH {
+                kernel.send(stream("m1", &format!("{n}\n"))).expect("read");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let pressed = Arc::new(Mutex::new(VecDeque::new()));
+    let (keys, stop) = (Arc::clone(&pressed), Arc::new(AtomicBool::new(false)));
+    let stopped = Arc::clone(&stop);
+    let typist = std::thread::spawn(move || {
+        for c in ['j', 'k'].iter().cycle() {
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            keys.lock().expect("keys").push_back(Instant::now());
+            press(&input, *c);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let (mut worst_key, mut worst_output) = (Duration::ZERO, Duration::ZERO);
+    let (mut shown_batches, mut shown) = (0, 0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while shown < LINES {
+        assert!(Instant::now() < deadline, "shown {shown}");
+        let start = Instant::now();
+        if driver.turn().await != Turn::Draw {
+            continue;
+        }
+        let (screen, images) = driver.parts();
+        let _ = common::rows_with(&screen, images);
+        let end = Instant::now();
+        driver.drew(end);
+        // The keys sent before the turn began were applied in it.
+        let mut waiting = pressed.lock().expect("keys");
+        while waiting.front().is_some_and(|&at| at < start) {
+            let at = waiting.pop_front().expect("a key");
+            worst_key = worst_key.max(end - at);
+        }
+        drop(waiting);
+        shown = shown_lines(&driver);
+        for &(upto, at) in &batches.lock().expect("batches")[shown_batches..] {
+            if upto > shown {
+                break;
+            }
+            worst_output = worst_output.max(end - at);
+            shown_batches += 1;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    producer.join().expect("producer");
+    typist.join().expect("typist");
+    println!("key to frame at most {worst_key:?}, output to frame at most {worst_output:?}");
+    assert_eq!(output(&driver).lines().count(), LINES);
+    assert!(worst_key <= Duration::from_millis(100), "{worst_key:?}");
+    assert!(
+        worst_output <= Duration::from_millis(100),
+        "{worst_output:?}"
+    );
 }

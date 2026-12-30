@@ -2,6 +2,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use europa_core::{Cell, CellExecState, KernelEvent, RenderOptions, RenderedCell, SourceLanguage};
 use ratatui::crossterm::event::{self, Event as TerminalEvent};
@@ -13,6 +14,13 @@ use crate::keymap;
 use crate::runner::{Backend, Runner};
 use crate::session::{self, CellPainter, Effect, Msg, Session};
 use crate::viewer_view::Screen;
+
+/// Frames of new output are at least this far apart, about 30 a second.
+const FRAME_TIME: Duration = Duration::from_millis(33);
+
+/// The most kernel events one turn applies, about ten frames of what a kernel
+/// that prints without pause sends.
+const EVENTS_PER_TURN: usize = 1000;
 
 /// One value on the input channel.
 #[derive(Debug)]
@@ -55,19 +63,20 @@ pub(crate) struct Pace {
 impl Pace {
     /// Whether a frame may be drawn at `now`.
     pub(crate) fn due(&self, now: Instant) -> bool {
-        let _ = now;
-        todo!()
+        self.next.is_none_or(|next| now >= next)
     }
 
-    /// A frame was drawn from `started` to `ended`.
+    /// A frame was drawn from `started` to `ended`. The next one waits the
+    /// frame time, or twice what this one took when that is longer, so that
+    /// slow frames still leave time for keys.
     pub(crate) fn drew(&mut self, started: Instant, ended: Instant) {
-        let _ = (started, ended);
-        todo!()
+        let took = ended.saturating_duration_since(started);
+        self.next = Some(ended + FRAME_TIME.max(took * 2));
     }
 
     /// The earliest time of the next frame, or none when any time will do.
     pub(crate) fn next(&self) -> Option<Instant> {
-        todo!()
+        self.next
     }
 }
 
@@ -81,6 +90,9 @@ pub(crate) struct Driver<B: Backend> {
     pace: Pace,
     /// Whether something changed since the cells were last drawn.
     dirty: bool,
+    /// When the cells of the frame being drawn were drawn again, or none when
+    /// the frame holds them as they were.
+    settled: Option<Instant>,
 }
 
 impl<B: Backend> Driver<B> {
@@ -102,6 +114,7 @@ impl<B: Backend> Driver<B> {
             images,
             pace: Pace::default(),
             dirty: true,
+            settled: None,
         };
         (driver, events)
     }
@@ -109,34 +122,54 @@ impl<B: Backend> Driver<B> {
     /// Apply what arrived, or wait for it, and say what comes next.
     ///
     /// Inputs are read before the events of the kernel, so that keys are not
-    /// held back by output.
+    /// held back by output. A key or a resize asks for a frame at once, and
+    /// other changes once the frame time has passed.
     pub(crate) async fn turn(&mut self) -> Turn {
-        if !self.dirty {
-            let end = tokio::select! {
-                biased;
-                Some(event) = self.events.recv() => self.inputs(event),
-                Some(event) = self.kernel_events.recv() => self.apply(Msg::Kernel(event)),
-            };
-            if let Some(end) = end {
-                return end;
+        let mut keyed = false;
+        let mut batch = Vec::new();
+        let wake = self.pace.next().unwrap_or_else(Instant::now);
+        tokio::select! {
+            biased;
+            Some(event) = self.events.recv() => {
+                if let Some(end) = self.inputs(event, &mut keyed) {
+                    return end;
+                }
             }
+            _ = self.kernel_events.recv_many(&mut batch, EVENTS_PER_TURN) => {
+                for event in batch.drain(..) {
+                    if let Some(end) = self.apply(Msg::Kernel(event)) {
+                        return end;
+                    }
+                }
+            }
+            () = tokio::time::sleep_until(wake), if self.dirty => {}
         }
-        if !self.dirty {
-            return Turn::Wait;
+        // Checked after any branch: a kernel that never pauses would keep the
+        // timer from being reached.
+        let now = Instant::now();
+        if self.dirty && self.pace.due(now) {
+            let mut painter = ImagePainter {
+                language: self.session.notebook.source_language(),
+                images: &mut self.images,
+            };
+            self.session.settle(&mut painter);
+            self.dirty = false;
+            self.settled = Some(now);
+            Turn::Draw
+        } else if keyed {
+            Turn::Draw
+        } else {
+            Turn::Wait
         }
-        let mut painter = ImagePainter {
-            language: self.session.notebook.source_language(),
-            images: &mut self.images,
-        };
-        self.session.settle(&mut painter);
-        self.dirty = false;
-        Turn::Draw
     }
 
     /// The frame that [`Turn::Draw`] asked for ended at `ended`.
     pub(crate) fn drew(&mut self, ended: Instant) {
-        // Frames are not paced yet.
-        let _ = ended;
+        // Only frames of new output are paced. Counting the others would put
+        // the next one off for as long as a key is held down.
+        if let Some(started) = self.settled.take() {
+            self.pace.drew(started, ended);
+        }
     }
 
     /// What to draw, and the renderer to draw its images with.
@@ -145,11 +178,12 @@ impl<B: Backend> Driver<B> {
     }
 
     /// Apply `first` and every other input that has arrived, returning how
-    /// the loop ends if one of them ends it.
-    fn inputs(&mut self, first: Event) -> Option<Turn> {
+    /// the loop ends if one of them ends it. Sets `keyed` when one of them is a
+    /// key or a resize.
+    fn inputs(&mut self, first: Event, keyed: &mut bool) -> Option<Turn> {
         let mut next = Some(first);
         while let Some(event) = next {
-            if let Some(end) = self.input(event) {
+            if let Some(end) = self.input(event, keyed) {
                 return Some(end);
             }
             next = self.events.try_recv().ok();
@@ -157,10 +191,15 @@ impl<B: Backend> Driver<B> {
         None
     }
 
-    fn input(&mut self, event: Event) -> Option<Turn> {
+    fn input(&mut self, event: Event, keyed: &mut bool) -> Option<Turn> {
         let msg = match event {
-            Event::Terminal(TerminalEvent::Key(key)) => Msg::Key(keymap::key_from(key)?),
+            Event::Terminal(TerminalEvent::Key(key)) => {
+                let key = keymap::key_from(key)?;
+                *keyed = true;
+                Msg::Key(key)
+            }
             Event::Terminal(TerminalEvent::Resize(columns, rows)) => {
+                *keyed = true;
                 self.images.on_resize();
                 Msg::Resize {
                     columns,
@@ -192,6 +231,18 @@ impl<B: Backend> Driver<B> {
             }
         }
         None
+    }
+
+    /// The session, for tests to look into.
+    #[cfg(test)]
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// A sender of the kernel channel, for tests to fill it.
+    #[cfg(test)]
+    pub(crate) fn kernel_sender(&self) -> UnboundedSender<KernelEvent> {
+        self.runner.kernel_sender()
     }
 
     /// Whether ending has a running cell to interrupt.
