@@ -121,6 +121,22 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     });
     let mut failures = 0;
     let code = loop {
+        // Drawn before waiting, so that the first screen shows without input.
+        let screen = Screen {
+            viewer: &viewer,
+            notebook: &notebook,
+            kernel: "no kernel",
+            source: None,
+        };
+        match draw_frame(&mut terminal, &screen, &mut renderer) {
+            Ok(()) => failures = 0,
+            Err(()) => {
+                failures += 1;
+                if failures >= 2 {
+                    break ExitCode::from(EX_IOERR);
+                }
+            }
+        }
         let first = match receiver.recv() {
             Ok(message) => message,
             Err(_) => break ExitCode::from(EX_IOERR),
@@ -187,21 +203,6 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
         if let Some(code) = quit {
             break code;
-        }
-        let screen = Screen {
-            viewer: &viewer,
-            notebook: &notebook,
-            kernel: "no kernel",
-            source: None,
-        };
-        match draw_frame(&mut terminal, &screen, &mut renderer) {
-            Ok(()) => failures = 0,
-            Err(()) => {
-                failures += 1;
-                if failures >= 2 {
-                    break ExitCode::from(EX_IOERR);
-                }
-            }
         }
     };
     ratatui::restore();
