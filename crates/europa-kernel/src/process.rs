@@ -31,6 +31,17 @@ const STDERR_DRAIN: Duration = Duration::from_millis(500);
 /// inherited one, which removes the only `SIGKILL` protection on macOS.
 const NO_JPY_PARENT_PID: &str = "EUROPA_KERNEL_TEST_NO_JPY_PARENT_PID";
 
+/// Changes into the directory given as the first argument, then runs the
+/// kernel launcher with the rest of the arguments.
+///
+/// The interpreter starts in `/`, where discovery probes it, so that a version
+/// manager's shim picks the version that was probed rather than the one of the
+/// notebook's directory. The empty `sys.path` entry stands for the current
+/// directory, so it goes before the launcher is found: a `runpy.py` or an
+/// `ipykernel_launcher.py` beside the notebook is not run instead. IPython puts
+/// the entry back, so `import` still finds the modules beside the notebook.
+const BOOT: &str = "import os, runpy, sys; os.chdir(sys.argv.pop(1)); sys.path[:] = [p for p in sys.path if p]; runpy.run_module('ipykernel_launcher', run_name='__main__', alter_sys=True)";
+
 /// Capped tail of a child standard error stream.
 #[derive(Debug)]
 pub(crate) struct StderrTail {
@@ -78,17 +89,20 @@ pub(crate) struct Watched {
 }
 
 impl Watched {
-    /// Start `<python> -m ipykernel_launcher -f <connection_file>`.
-    pub(crate) fn spawn(python: &Path, connection_file: &Path) -> io::Result<Watched> {
+    /// Start the kernel launcher of `python` for `connection_file`, running in
+    /// `cwd`. The process starts in `/` and changes into `cwd` itself; see
+    /// [`BOOT`].
+    pub(crate) fn spawn(python: &Path, connection_file: &Path, cwd: &Path) -> io::Result<Watched> {
         spawn_command(
             python,
             &[
-                OsStr::new("-m"),
-                OsStr::new("ipykernel_launcher"),
+                OsStr::new("-c"),
+                OsStr::new(BOOT),
+                cwd.as_os_str(),
                 OsStr::new("-f"),
                 connection_file.as_os_str(),
             ],
-            None,
+            Some(Path::new("/")),
         )
     }
 

@@ -1199,3 +1199,121 @@ async fn survives_parent_sigkill_child() {
     tokio::time::sleep(Duration::from_secs(60)).await;
     drop(kernel);
 }
+
+/// Run `code` and return what it printed to standard output.
+async fn printed(kernel: &LocalKernel, events: &Receiver<KernelEvent>, code: &str) -> String {
+    let id = kernel.execute(code).await.expect("sends");
+    let got = collect_until(events, &id, Duration::from_secs(10));
+    assert!(
+        !got.iter()
+            .any(|event| matches!(event, KernelEvent::Iopub(IopubMsg::Error { .. }))),
+        "{code}: {got:?}"
+    );
+    got.into_iter()
+        .filter_map(|event| match event {
+            KernelEvent::Iopub(IopubMsg::Stream { parent, name, text })
+                if parent == id && name == "stdout" =>
+            {
+                Some(text)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_in_the_given_directory() {
+    // A space and Japanese, and files that would shadow the launcher.
+    let dir = tempfile::Builder::new()
+        .prefix("europa 作業 ")
+        .tempdir()
+        .expect("temp dir");
+    std::fs::write(dir.path().join("data.csv"), "a,b\n").expect("writes");
+    std::fs::write(dir.path().join("helper.py"), "VALUE = 42\n").expect("writes");
+    for name in ["ipykernel_launcher.py", "runpy.py"] {
+        std::fs::write(dir.path().join(name), "raise RuntimeError('shadowed')\n").expect("writes");
+    }
+    let here = std::fs::canonicalize(dir.path()).expect("resolves");
+
+    let mut args = launch();
+    args.cwd = Some(dir.path().to_path_buf());
+    let mut kernel = spawn(args).await;
+    let events = kernel.messages().expect("events");
+    let cwd = "import os\nprint(os.getcwd())";
+    let line = format!("{}\n", here.display());
+    assert_eq!(printed(&kernel, &events, cwd).await, line);
+    // `!` runs through a pseudo terminal, which ends lines with `\r\n`.
+    assert_eq!(
+        printed(&kernel, &events, "!pwd")
+            .await
+            .replace("\r\n", "\n"),
+        line
+    );
+    assert_eq!(
+        printed(&kernel, &events, "print(open('data.csv').read(), end='')").await,
+        "a,b\n"
+    );
+    assert_eq!(
+        printed(&kernel, &events, "import helper\nprint(helper.VALUE)").await,
+        "42\n"
+    );
+    kernel.restart().await.expect("restarts");
+    assert_eq!(printed(&kernel, &events, cwd).await, line);
+    kernel.shutdown().await.expect("shutdown");
+
+    // Without a directory, the kernel runs where the caller does.
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("events");
+    let current =
+        std::fs::canonicalize(std::env::current_dir().expect("current dir")).expect("resolves");
+    assert_eq!(
+        printed(&kernel, &events, cwd).await,
+        format!("{}\n", current.display())
+    );
+    kernel.shutdown().await.expect("shutdown");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn shim_keeps_the_version_of_the_root() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let shim = script(
+        dir.path(),
+        "shim",
+        &format!(
+            "if [ \"$PWD\" = / ]; then export EUROPA_SHIM=root; else export EUROPA_SHIM=other; fi\n\
+             exec '{}' \"$@\"",
+            python().display()
+        ),
+    );
+    let mut args = KernelLaunch::new(shim, "python3");
+    args.cwd = Some(dir.path().to_path_buf());
+    let mut kernel = spawn(args).await;
+    let events = kernel.messages().expect("events");
+    assert_eq!(
+        printed(
+            &kernel,
+            &events,
+            "import os\nprint(os.environ['EUROPA_SHIM'])"
+        )
+        .await,
+        "root\n"
+    );
+    kernel.shutdown().await.expect("shutdown");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn first_request_is_answered() {
+    for round in 0..30 {
+        let mut kernel = spawn(launch()).await;
+        let events = kernel.messages().expect("events");
+        let id = kernel
+            .execute("1")
+            .await
+            .unwrap_or_else(|error| panic!("round {round} sends: {error}"));
+        collect_until(&events, &id, Duration::from_secs(10));
+        kernel.shutdown().await.expect("shutdown");
+    }
+}

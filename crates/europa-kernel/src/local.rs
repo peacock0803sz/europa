@@ -254,7 +254,11 @@ pub struct LocalKernel {
 }
 
 impl LocalKernel {
-    /// Spawn `<python> -m ipykernel_launcher` and shake hands.
+    /// Spawn the kernel launcher of `launch.python` and shake hands.
+    ///
+    /// The kernel runs in `launch.cwd`, or in the directory of the caller
+    /// without one. A directory that cannot be used fails with
+    /// [`SpawnErrorKind::WorkingDirectory`] before anything starts.
     ///
     /// Retries port conflicts and handshake timeouts up to
     /// `launch.port_retries` times with fresh ports. On success the
@@ -392,13 +396,14 @@ fn lock(current: &SharedCurrent) -> std::sync::MutexGuard<'_, Option<Current>> {
 /// Each attempt stores its child in `current` right after the spawn, so an
 /// aborted restart or a dropped handle can stop it during the handshake.
 async fn start(launch: &KernelLaunch, current: &SharedCurrent) -> Result<Started, SpawnError> {
+    let cwd = working_directory(launch)?;
     let mut attempt = 0;
     loop {
         let ports = pick_ports().map_err(|error| setup_failure(launch, &error))?;
         let key = new_key();
         let conn = ConnectionFile::create(ports, key.clone(), &launch.kernel_name)
             .map_err(|error| setup_failure(launch, &error))?;
-        let mut watched = Watched::spawn(&launch.python, conn.path())
+        let mut watched = Watched::spawn(&launch.python, conn.path(), &cwd)
             .map_err(|error| start_failure(launch, &error))?;
         *lock(current) = Some(Current {
             pid: watched.pid,
@@ -454,6 +459,30 @@ async fn start(launch: &KernelLaunch, current: &SharedCurrent) -> Result<Started
             }
         }
     }
+}
+
+/// The directory the kernel runs in, checked before anything is started.
+///
+/// Without a `cwd`, the directory of the caller. A directory that cannot be
+/// used is reported here, because spawning in it would fail like a missing
+/// interpreter.
+fn working_directory(launch: &KernelLaunch) -> Result<PathBuf, SpawnError> {
+    let refuse = |dir: PathBuf, error: io::Error| SpawnError {
+        kind: SpawnErrorKind::WorkingDirectory {
+            dir,
+            message: error.to_string(),
+        },
+        python: launch.python.clone(),
+        stderr_tail: String::new(),
+    };
+    let dir = match &launch.cwd {
+        Some(dir) => std::path::absolute(dir).map_err(|error| refuse(dir.clone(), error))?,
+        None => std::env::current_dir().map_err(|error| refuse(PathBuf::from("."), error))?,
+    };
+    // One `stat` fails for a missing path, a file, and a directory that cannot
+    // be entered.
+    std::fs::metadata(dir.join(".")).map_err(|error| refuse(dir.clone(), error))?;
+    Ok(dir)
 }
 
 /// Report ports or a connection file that could not be prepared.
@@ -1238,6 +1267,66 @@ mod tests {
             },
             "",
         ));
+        assert!(!should_retry(
+            &SpawnErrorKind::WorkingDirectory {
+                dir: PathBuf::from("/nowhere"),
+                message: "gone".to_owned(),
+            },
+            "",
+        ));
+    }
+
+    /// A script standing in for an interpreter, which leaves a mark behind
+    /// when it is started.
+    fn marking_python(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        let mark = dir.join("started");
+        let python = dir.join("python");
+        std::fs::write(&python, format!("#!/bin/sh\n: > '{}'\n", mark.display())).expect("writes");
+        set_mode(&python, 0o755);
+        (python, mark)
+    }
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_working_directory_it_cannot_enter() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (python, mark) = marking_python(temp.path());
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").expect("writes");
+        let closed = temp.path().join("closed");
+        std::fs::create_dir(&closed).expect("creates");
+        let mut cases = vec![temp.path().join("missing"), file];
+        // SAFETY: `geteuid` takes nothing, cannot fail, and touches no memory.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping the permission case: root can enter any directory");
+        } else {
+            set_mode(&closed, 0o600);
+            cases.push(closed.clone());
+        }
+        for dir in cases {
+            let mut launch = KernelLaunch::new(&python, "python3");
+            launch.cwd = Some(dir.clone());
+            let Err(error) = LocalKernel::spawn(launch).await else {
+                panic!("spawned in {}", dir.display());
+            };
+            let SpawnErrorKind::WorkingDirectory {
+                dir: reported,
+                message,
+            } = &error.kind
+            else {
+                panic!("{}: {:?}", dir.display(), error.kind);
+            };
+            assert_eq!(reported, &dir);
+            assert!(!message.is_empty(), "{}", dir.display());
+        }
+        // So that the temporary directory can be removed.
+        set_mode(&closed, 0o700);
+        assert!(!mark.exists(), "a child was started");
     }
 
     #[test]
