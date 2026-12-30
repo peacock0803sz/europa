@@ -41,24 +41,38 @@ pub(crate) fn strip(text: &str) -> String {
 /// that ends in a newline or in an escape sequence adds no empty line.
 pub(crate) fn parse(body: &str) -> Vec<Vec<StyledSpan>> {
     let mut lines = Vec::new();
-    let mut runs: Vec<StyledSpan> = Vec::new();
     let mut style = Style::default();
-    let mut chars = body.chars().peekable();
+    // No escape sequence reaches past a newline, so each line can be read on
+    // its own once the style is carried over.
+    for line in body.split_inclusive('\n') {
+        let (line, ended) = match line.strip_suffix('\n') {
+            Some(line) => (line, true),
+            None => (line, false),
+        };
+        let runs = parse_line(line, &mut style);
+        if ended || !runs.is_empty() {
+            lines.push(runs);
+        }
+    }
+    lines
+}
+
+/// Read one line without a newline as runs of one style, starting with
+/// `style` and leaving in it the style the line ends in.
+pub(crate) fn parse_line(line: &str, style: &mut Style) -> Vec<StyledSpan> {
+    let mut runs: Vec<StyledSpan> = Vec::new();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\n' => lines.push(std::mem::take(&mut runs)),
-            '\u{1b}' => escape(&mut chars, &mut style),
+            '\u{1b}' => escape(&mut chars, style),
             // C1 controls such as U+009B are dropped like the other controls
             // instead of starting a sequence: UTF-8 terminals mostly ignore
             // them and kernels do not send them.
             c if c.is_control() && c != '\t' => {}
-            c => push(&mut runs, c, style),
+            c => push(&mut runs, c, *style),
         }
     }
-    if !runs.is_empty() {
-        lines.push(runs);
-    }
-    lines
+    runs
 }
 
 fn push(runs: &mut Vec<StyledSpan>, c: char, style: Style) {
