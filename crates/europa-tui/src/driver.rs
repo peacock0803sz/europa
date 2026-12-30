@@ -4,20 +4,21 @@ use std::io;
 use std::sync::Arc;
 
 use europa_core::{Cell, CellExecState, KernelEvent, RenderOptions, RenderedCell, SourceLanguage};
-use ratatui::crossterm;
+use ratatui::crossterm::event::{self, Event as TerminalEvent};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 
 use crate::image_view::ImageRenderer;
+use crate::keymap;
 use crate::runner::{Backend, Runner};
-use crate::session::{CellPainter, Msg, Session};
+use crate::session::{self, CellPainter, Effect, Msg, Session};
 use crate::viewer_view::Screen;
 
 /// One value on the input channel.
 #[derive(Debug)]
 pub(crate) enum Event {
     /// The terminal reported something.
-    Terminal(crossterm::event::Event),
+    Terminal(event::Event),
     /// The terminal can no longer be read.
     InputFailed(io::Error),
     /// A signal asks the program to end.
@@ -106,19 +107,91 @@ impl<B: Backend> Driver<B> {
     }
 
     /// Apply what arrived, or wait for it, and say what comes next.
+    ///
+    /// Inputs are read before the events of the kernel, so that keys are not
+    /// held back by output.
     pub(crate) async fn turn(&mut self) -> Turn {
-        todo!()
+        if !self.dirty {
+            let end = tokio::select! {
+                biased;
+                Some(event) = self.events.recv() => self.inputs(event),
+                Some(event) = self.kernel_events.recv() => self.apply(Msg::Kernel(event)),
+            };
+            if let Some(end) = end {
+                return end;
+            }
+        }
+        if !self.dirty {
+            return Turn::Wait;
+        }
+        let mut painter = ImagePainter {
+            language: self.session.notebook.source_language(),
+            images: &mut self.images,
+        };
+        self.session.settle(&mut painter);
+        self.dirty = false;
+        Turn::Draw
     }
 
     /// The frame that [`Turn::Draw`] asked for ended at `ended`.
     pub(crate) fn drew(&mut self, ended: Instant) {
+        // Frames are not paced yet.
         let _ = ended;
-        todo!()
     }
 
     /// What to draw, and the renderer to draw its images with.
     pub(crate) fn parts(&mut self) -> (Screen<'_>, &mut ImageRenderer) {
-        todo!()
+        (self.session.screen(), &mut self.images)
+    }
+
+    /// Apply `first` and every other input that has arrived, returning how
+    /// the loop ends if one of them ends it.
+    fn inputs(&mut self, first: Event) -> Option<Turn> {
+        let mut next = Some(first);
+        while let Some(event) = next {
+            if let Some(end) = self.input(event) {
+                return Some(end);
+            }
+            next = self.events.try_recv().ok();
+        }
+        None
+    }
+
+    fn input(&mut self, event: Event) -> Option<Turn> {
+        let msg = match event {
+            Event::Terminal(TerminalEvent::Key(key)) => Msg::Key(keymap::key_from(key)?),
+            Event::Terminal(TerminalEvent::Resize(columns, rows)) => {
+                self.images.on_resize();
+                Msg::Resize {
+                    columns,
+                    rows,
+                    cell_pixels: self.images.cell_pixels(),
+                }
+            }
+            Event::Terminal(_) => return None,
+            Event::Done(msg) => msg,
+            Event::InputFailed(_) => return Some(Turn::InputLost),
+            Event::Signal(number) => return Some(Turn::Signal(number)),
+        };
+        self.apply(msg)
+    }
+
+    /// Give `msg` to the session and start what it asks for. A quit ends the
+    /// loop at once, leaving what has not been applied.
+    fn apply(&mut self, msg: Msg) -> Option<Turn> {
+        let mut painter = ImagePainter {
+            language: self.session.notebook.source_language(),
+            images: &mut self.images,
+        };
+        let effects = session::update(&mut self.session, msg, &mut painter);
+        self.dirty = true;
+        for effect in effects {
+            match effect {
+                Effect::Quit { interrupt } => return Some(Turn::Quit { interrupt }),
+                effect => self.runner.run(effect),
+            }
+        }
+        None
     }
 
     /// Stop the kernel, returning the number of a signal that arrives before it
