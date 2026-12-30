@@ -4,11 +4,14 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use europa_core::{Discovery, KernelEvent, KernelLaunch, SpawnError};
+use europa_core::{
+    Discovery, DiscoveryEnv, DiscoveryRequest, KernelEvent, KernelLaunch, SpawnError,
+};
 use europa_kernel::{KernelClient, LocalKernel};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
+use crate::config;
 use crate::driver::Event;
 use crate::session::{Effect, FindError};
 
@@ -35,11 +38,36 @@ pub(crate) struct LocalBackend {
     pub(crate) config: Option<PathBuf>,
 }
 
+impl LocalBackend {
+    /// The backend of the notebook at the absolute path `notebook`, reading the
+    /// configuration file that the environment names.
+    pub(crate) fn new(notebook: PathBuf) -> Self {
+        let config = config::path(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
+        );
+        LocalBackend { notebook, config }
+    }
+}
+
 impl Backend for LocalBackend {
     type Kernel = LocalKernel;
 
     async fn find(&self) -> Result<Discovery, FindError> {
-        todo!()
+        // Read for every search, so that a file fixed while Europa runs counts
+        // from the next run request.
+        let python = match &self.config {
+            Some(path) => config::read(path).map_err(FindError::Config)?,
+            None => None,
+        };
+        let env = DiscoveryEnv::from_vars(std::env::vars_os());
+        let request = DiscoveryRequest::new(self.notebook.clone(), python, env);
+        europa_kernel::discover_python(&request)
+            .await
+            .map_err(|error| FindError::Discovery {
+                error,
+                config: self.config.clone(),
+            })
     }
 
     async fn start(&self, launch: KernelLaunch) -> Result<LocalKernel, SpawnError> {
