@@ -6,5 +6,6 @@ mod image_select;
 mod keymap;
 mod message;
 mod probe;
+mod session;
 mod viewer;
 mod viewer_view;

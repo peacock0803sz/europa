@@ -38,6 +38,9 @@ mod app;
 mod cell_display;
 mod cell_view;
 mod cli;
+// Read once the application runs sessions.
+#[allow(dead_code)]
+mod config;
 mod exit;
 mod image_cache;
 mod image_protocol;
@@ -47,6 +50,9 @@ mod keymap;
 #[allow(dead_code)]
 mod message;
 mod probe;
+// Used once the application runs sessions.
+#[allow(dead_code)]
+mod session;
 #[cfg(test)]
 mod tests;
 mod viewer;
