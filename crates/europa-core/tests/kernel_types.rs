@@ -228,6 +228,25 @@ fn launch_new_fills_defaults() {
     assert_eq!(launch.request_timeout, Duration::from_secs(10));
     assert_eq!(launch.shutdown_grace, Duration::from_secs(5));
     assert_eq!(launch.port_retries, 3);
+    assert_eq!(launch.cwd, None);
+}
+
+#[test]
+fn a_launch_carries_its_working_directory() {
+    let launch = KernelLaunch::new("/usr/bin/python3", "");
+    let moved = KernelLaunch {
+        cwd: Some("/proj/nb".into()),
+        ..launch.clone()
+    };
+    round_trip(&moved);
+
+    // A launch written before the field existed still loads.
+    let mut value = serde_json::to_value(&launch).expect("serializes");
+    value.as_object_mut().expect("an object").remove("cwd");
+    assert_eq!(
+        serde_json::from_value::<KernelLaunch>(value).expect("loads"),
+        launch
+    );
 }
 
 #[test]

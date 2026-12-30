@@ -28,14 +28,17 @@ pub struct KernelLaunch {
     pub shutdown_grace: Duration,
     /// How many times a port conflict is retried, after the first attempt.
     pub port_retries: u32,
+    /// Working directory of the kernel, or the one of Europa when `None`.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
 }
 
 impl KernelLaunch {
     /// Build launch arguments with defaults.
     ///
     /// Defaults are `handshake_timeout` 30 seconds, `request_timeout` 10
-    /// seconds, `shutdown_grace` 5 seconds, and `port_retries` 3 times.
-    /// An empty `kernel_name` becomes `python3`.
+    /// seconds, `shutdown_grace` 5 seconds, `port_retries` 3 times, and no
+    /// `cwd`. An empty `kernel_name` becomes `python3`.
     #[must_use]
     pub fn new(python: impl Into<PathBuf>, kernel_name: impl Into<String>) -> Self {
         let name = kernel_name.into();
@@ -50,6 +53,7 @@ impl KernelLaunch {
             request_timeout: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(5),
             port_retries: 3,
+            cwd: None,
         }
     }
 }
