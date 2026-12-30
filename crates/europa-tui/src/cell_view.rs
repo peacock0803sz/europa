@@ -29,22 +29,23 @@ pub(crate) fn draw_cell(
         .skip(scroll)
         .take(usize::from(area.height));
     for (row, line) in (0..).zip(shown) {
-        let row_area = Rect::new(area.x, area.y + row, area.width, 1);
-        // A line with no text paints nothing, not even its own style, so the
-        // fill goes on the buffer before the text.
-        if let Some(fill) = line.fill {
-            buf.set_style(
-                row_area,
-                ratatui::style::Style::new().bg(ratatui_color(fill)),
-            );
-        }
-        ratatui_line(line).render(row_area, buf);
+        draw_line(buf, Rect::new(area.x, area.y + row, area.width, 1), line);
     }
     for slot in &cell.images {
         let top = i32::try_from(slot.line).unwrap_or(i32::MAX)
             - i32::try_from(scroll).unwrap_or(i32::MAX);
         renderer.draw(buf, area, outputs, slot, top);
     }
+}
+
+/// Paint one display line into `area`, which is one row tall.
+pub(crate) fn draw_line(buf: &mut Buffer, area: Rect, line: &StyledLine) {
+    // A line with no text paints nothing, not even its own style, so the fill
+    // goes on the buffer before the text.
+    if let Some(fill) = line.fill {
+        buf.set_style(area, ratatui::style::Style::new().bg(ratatui_color(fill)));
+    }
+    ratatui_line(line).render(area, buf);
 }
 
 /// Where the images of `cell` are on the screen, for the slots that are

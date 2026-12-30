@@ -6,6 +6,7 @@ use europa_core::{Background, CellExecState, PythonSource, RenderOptions};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
+use crate::message::Message;
 use crate::tests::common;
 use crate::viewer_view::Screen;
 
@@ -624,10 +625,9 @@ fn status_phases_snapshot() {
         .iter()
         .map(|(kernel, source)| {
             status_line(&Screen {
-                viewer: &viewer,
-                notebook: &notebook,
                 kernel,
                 source: source.as_ref(),
+                ..common::screen(&viewer, &notebook)
             })
         })
         .collect();
@@ -645,10 +645,9 @@ fn status_narrow_source_snapshot() {
     let (viewer, _) = common::open(&notebook, 30, 12);
     let source = PythonSource::PathPython3;
     let line = status_line(&Screen {
-        viewer: &viewer,
-        notebook: &notebook,
         kernel: "busy",
         source: Some(&source),
+        ..common::screen(&viewer, &notebook)
     });
     assert!(!line.contains("python3"), "{line:?}");
     assert!(line.starts_with("test.ipyn"), "{line:?}");
@@ -704,4 +703,148 @@ fn selected_cell_snapshot() {
     let (mut viewer, mut recorder) = common::open(&notebook, 40, 12);
     apply(&mut viewer, &mut recorder, crate::viewer::Key::NextCell);
     insta::assert_snapshot!("selected_cell", common::frame(&viewer, &notebook));
+}
+
+/// The rows of a frame drawn from `screen`, the way a terminal shows them.
+fn rows_of(screen: &Screen<'_>) -> Vec<String> {
+    let (columns, rows) = (screen.viewer.columns, screen.viewer.rows);
+    let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
+    let mut images = halfblocks();
+    let _ = crate::viewer_view::view(screen, &mut buf, &mut images);
+    (0..rows)
+        .map(|y| {
+            let mut text = String::new();
+            let mut x = 0;
+            while x < columns {
+                let symbol = buf[(x, y)].symbol();
+                text.push_str(symbol);
+                // The cells after a wide character hold nothing of their own.
+                let width = ratatui::text::Span::raw(symbol).width().max(1);
+                x += u16::try_from(width).expect("a narrow symbol");
+            }
+            text
+        })
+        .collect()
+}
+
+fn halfblocks() -> crate::image_view::ImageRenderer {
+    common::renderer(
+        ratatui_image::picker::ProtocolType::Halfblocks,
+        crate::image_protocol::ColorDepth::TrueColor,
+        crate::image_cache::DEFAULT_LIMIT,
+    )
+}
+
+/// A message of 31 lines for a terminal of `columns` by `rows`.
+fn long_message(columns: u16, rows: u16) -> Message {
+    let text = (1..=31).map(|n| format!("message line {n}\n")).collect();
+    Message::new(text, columns, rows)
+}
+
+#[test]
+fn notice_snapshot() {
+    let notebook = common::large_notebook(3);
+    let (viewer, _) = common::open(&notebook, 40, 12);
+    let screen = Screen {
+        notice: Some("This cell has no code to run."),
+        ..common::screen(&viewer, &notebook)
+    };
+    insta::assert_snapshot!("notice", common::frame_of(&screen, &mut halfblocks()));
+}
+
+#[test]
+fn a_notice_shows_only_its_first_line() {
+    let notebook = common::large_notebook(1);
+    let (viewer, _) = common::open(&notebook, 20, 12);
+    for (notice, shown) in [
+        ("a notice that is wider than it", "! a notice that is w"),
+        ("first\nsecond", "! first             "),
+    ] {
+        let screen = Screen {
+            notice: Some(notice),
+            ..common::screen(&viewer, &notebook)
+        };
+        let rows = rows_of(&screen);
+        assert_eq!(rows[10], shown);
+        assert_eq!(rows[9].trim_end(), "x = 8", "{notice:?}");
+    }
+}
+
+#[test]
+fn message_top_snapshot() {
+    let notebook = common::large_notebook(3);
+    let (viewer, _) = common::open(&notebook, 80, 24);
+    let message = long_message(80, 24);
+    let screen = Screen {
+        message: Some(&message),
+        ..common::screen(&viewer, &notebook)
+    };
+    insta::assert_snapshot!("message_top", common::frame_of(&screen, &mut halfblocks()));
+}
+
+#[test]
+fn message_bottom_snapshot() {
+    let notebook = common::large_notebook(3);
+    let (viewer, _) = common::open(&notebook, 80, 24);
+    let mut message = long_message(80, 24);
+    for _ in 0..8 {
+        message.scroll(true, 24);
+    }
+    let screen = Screen {
+        message: Some(&message),
+        ..common::screen(&viewer, &notebook)
+    };
+    insta::assert_snapshot!(
+        "message_bottom",
+        common::frame_of(&screen, &mut halfblocks())
+    );
+}
+
+#[test]
+fn message_narrow_snapshot() {
+    let notebook = common::large_notebook(3);
+    let (viewer, _) = common::open(&notebook, 30, 12);
+    let message = long_message(30, 12);
+    let screen = Screen {
+        message: Some(&message),
+        ..common::screen(&viewer, &notebook)
+    };
+    insta::assert_snapshot!(
+        "message_narrow",
+        common::frame_of(&screen, &mut halfblocks())
+    );
+}
+
+#[test]
+fn a_message_takes_the_place_of_cells_notices_and_images() {
+    let data = base64_simd::STANDARD.encode_to_string(common::png(64, 40));
+    let image = format!(
+        "{{\"output_type\":\"display_data\",\"data\":{{\"image/png\":\"{data}\"}},\"metadata\":{{}}}}"
+    );
+    let notebook = common::notebook(&[common::code_cell("plot()\n", Some(1), &[image])]);
+    let options = RenderOptions::new(NonZeroU16::new(80).expect("non-zero"));
+    let (viewer, mut recorder) = common::open_with_images(&notebook, 80, 24, options, halfblocks());
+    let images = recorder.images.as_mut().expect("images");
+    let message = long_message(80, 24);
+    let screen = Screen {
+        notice: Some("kept for later"),
+        message: Some(&message),
+        ..common::screen(&viewer, &notebook)
+    };
+    let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+    assert!(crate::viewer_view::view(&screen, &mut buf, images).is_empty());
+    let rows = rows_of(&screen);
+    assert_eq!(rows[0].trim_end(), "message line 1");
+    assert_eq!(rows[22].trim_end(), "message line 23");
+    assert!(!rows
+        .iter()
+        .any(|row| row.contains("kept") || row.contains("plot")));
+
+    let (viewer, _) = common::open(&notebook, 80, 1);
+    let message = long_message(80, 1);
+    let screen = Screen {
+        message: Some(&message),
+        ..common::screen(&viewer, &notebook)
+    };
+    assert!(rows_of(&screen)[0].starts_with("q close  j/k scroll  /31"));
 }

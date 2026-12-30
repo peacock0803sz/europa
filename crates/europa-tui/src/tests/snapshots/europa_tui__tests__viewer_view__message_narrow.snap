@@ -1,0 +1,26 @@
+---
+source: crates/europa-tui/src/tests/viewer_view.rs
+expression: "common::frame_of(&screen, &mut halfblocks())"
+---
+Position { cell: 0, row: 0 }
+Buffer {
+    area: Rect { x: 0, y: 0, width: 30, height: 12 },
+    content: [
+        "message line 1                ",
+        "message line 2                ",
+        "message line 3                ",
+        "message line 4                ",
+        "message line 5                ",
+        "message line 6                ",
+        "message line 7                ",
+        "message line 8                ",
+        "message line 9                ",
+        "message line 10               ",
+        "message line 11               ",
+        "q clos  no kernel  cell 1  1/3",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 11, fg: Reset, bg: Reset, modifier: REVERSED,
+    ]
+}

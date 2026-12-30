@@ -461,6 +461,8 @@ pub(crate) fn screen<'a>(viewer: &'a crate::viewer::Viewer, notebook: &'a Notebo
         notebook,
         kernel: "no kernel",
         source: None,
+        notice: None,
+        message: None,
     }
 }
 

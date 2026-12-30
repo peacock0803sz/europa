@@ -127,6 +127,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             notebook: &notebook,
             kernel: "no kernel",
             source: None,
+            notice: None,
+            message: None,
         };
         match draw_frame(&mut terminal, &screen, &mut renderer) {
             Ok(()) => failures = 0,
