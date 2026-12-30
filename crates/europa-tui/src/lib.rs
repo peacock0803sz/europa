@@ -46,8 +46,6 @@ mod image_cache;
 mod image_protocol;
 mod image_view;
 mod keymap;
-// Used once the session shows messages.
-#[allow(dead_code)]
 mod message;
 mod probe;
 // Used once the application runs sessions.

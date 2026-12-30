@@ -78,8 +78,6 @@ pub(crate) struct Shown {
     pub(crate) cell: RenderedCell,
     /// Execution state the cell was drawn in. A cell whose state differs now
     /// is drawn again.
-    // Read once the session redraws cells.
-    #[allow(dead_code)]
     pub(crate) state: CellExecState,
 }
 
@@ -160,8 +158,6 @@ impl Viewer {
     /// moves up when the cells from the top line down no longer fill it. The
     /// selection stays as it is. Indices of cells that do not show are
     /// ignored.
-    // Read once the session redraws cells.
-    #[allow(dead_code)]
     pub(crate) fn refresh(&mut self, stale: &[usize], renderer: &mut dyn CellRenderer) {
         let top = self.position.cell;
         let redraw_top = stale.contains(&top) && self.visible.contains_key(&top);
