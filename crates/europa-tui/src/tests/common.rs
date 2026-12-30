@@ -1,15 +1,17 @@
-//! Helpers to draw images on a test screen.
+//! Helpers to draw images on a test screen and to drive a session.
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroUsize};
+use std::path::{Path, PathBuf};
 
 use europa_core::{
-    Cell, CellExecState, CellPixels, ImageSlot, Notebook, Output, RenderOptions, RenderedCell,
-    SourceLanguage,
+    Cell, CellExecState, CellPixels, Discovery, ImageSlot, KernelEvent, KernelStatus, MsgId,
+    Notebook, Output, PythonSource, RenderOptions, RenderedCell, ReplyStatus, SourceLanguage,
 };
 use image::DynamicImage;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::layout::Size;
 use ratatui::Terminal;
@@ -19,6 +21,7 @@ use ratatui_image::sliced::SlicedProtocol;
 
 use crate::image_protocol::ColorDepth;
 use crate::image_view::{Encoder, ImageRenderer, RatatuiEncoder};
+use crate::session::{CellPainter, Effect, Msg, Session};
 use crate::viewer_view::Screen;
 
 /// A PNG whose color follows from the coordinates.
@@ -528,4 +531,112 @@ pub(crate) fn key_with(
     modifiers: ratatui::crossterm::event::KeyModifiers,
 ) -> ratatui::crossterm::event::KeyEvent {
     ratatui::crossterm::event::KeyEvent::new(code, modifiers)
+}
+
+/// Draws cells as the application does, recording which ones it drew.
+pub(crate) struct TestPainter {
+    /// How code source is highlighted.
+    pub(crate) language: SourceLanguage,
+    /// Indices drawn so far.
+    pub(crate) calls: Vec<usize>,
+}
+
+impl CellPainter for TestPainter {
+    fn paint(
+        &mut self,
+        index: usize,
+        cell: &Cell,
+        state: CellExecState,
+        options: &RenderOptions,
+    ) -> RenderedCell {
+        self.calls.push(index);
+        crate::cell_display::cell_display(
+            cell,
+            index + 1,
+            self.language,
+            state,
+            options,
+            &mut |_, _| {},
+        )
+    }
+}
+
+impl TestPainter {
+    /// Recorded indices, emptied afterwards.
+    pub(crate) fn take_calls(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.calls)
+    }
+}
+
+/// Open `notebook` as the session of `/proj/nb/test.ipynb`.
+pub(crate) fn session(notebook: Notebook, columns: u16, rows: u16) -> (Session, TestPainter) {
+    let mut painter = TestPainter {
+        language: notebook.source_language(),
+        calls: Vec::new(),
+    };
+    let width = NonZeroU16::new(columns.max(1)).expect("non-zero");
+    let session = Session::open(
+        notebook,
+        Path::new("/proj/nb/test.ipynb"),
+        columns,
+        rows,
+        RenderOptions::new(width),
+        &mut painter,
+    );
+    (session, painter)
+}
+
+/// Press the key `code` in `session`.
+pub(crate) fn press(
+    session: &mut Session,
+    painter: &mut TestPainter,
+    code: KeyCode,
+) -> Vec<Effect> {
+    let event = KeyEvent::new(code, KeyModifiers::NONE);
+    let key = crate::keymap::key_from(event).expect("mapped");
+    crate::session::update(session, Msg::Key(key), painter)
+}
+
+/// The search finds the Python of `/proj/.venv`.
+pub(crate) fn found() -> Msg {
+    Msg::Found(Ok(Discovery {
+        python: PathBuf::from("/proj/.venv/bin/python"),
+        source: PythonSource::DotVenv,
+        skipped: Vec::new(),
+    }))
+}
+
+/// The kernel started.
+pub(crate) fn started() -> Msg {
+    Msg::Started(Ok(()))
+}
+
+/// The send gave the message id `id`.
+pub(crate) fn sent(id: &str) -> Msg {
+    Msg::Sent(Ok(MsgId::new(id)))
+}
+
+/// The reply to the request `parent`.
+pub(crate) fn reply(parent: &str, status: ReplyStatus) -> Msg {
+    Msg::Kernel(KernelEvent::ExecuteReply {
+        parent: MsgId::new(parent),
+        status,
+        execution_count: None,
+    })
+}
+
+/// The kernel is idle again after the request `parent`.
+pub(crate) fn idle(parent: &str) -> Msg {
+    Msg::Kernel(KernelEvent::Status {
+        parent: Some(MsgId::new(parent)),
+        state: KernelStatus::Idle,
+    })
+}
+
+/// Run the selected cell of a session without a kernel as far as its send,
+/// returning the effects of the start.
+pub(crate) fn until_execute(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
+    assert_eq!(press(session, painter, KeyCode::Char('r')), [Effect::Find]);
+    let _ = crate::session::update(session, found(), painter);
+    crate::session::update(session, started(), painter)
 }
