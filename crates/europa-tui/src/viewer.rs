@@ -33,8 +33,16 @@ pub(crate) enum Key {
     GPrefix,
     /// Move to the bottom.
     Bottom,
-    /// Quit the viewer.
+    /// Run the selected cell, `r`.
+    RunCell,
+    /// Run every cell that has code, `R`.
+    RunAll,
+    /// Close the message being shown, `Esc`.
+    Close,
+    /// Quit, or close the message being shown, `q`.
     Quit,
+    /// Quit even while a message is shown, `Ctrl-C`.
+    Exit,
     /// Any other key.
     Other,
 }
@@ -249,7 +257,7 @@ impl Viewer {
 /// Apply one input to the viewer without touching IO.
 pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRenderer) -> Effect {
     match input {
-        Input::Key(Key::Quit) => Effect::Quit,
+        Input::Key(Key::Quit | Key::Exit) => Effect::Quit,
         Input::Resize { .. } => {
             apply_resize(viewer, input, renderer);
             Effect::None
@@ -263,19 +271,21 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                         viewer.fill_visible(renderer);
                         return Effect::None;
                     }
-                    Key::Quit => return Effect::Quit,
+                    Key::Quit | Key::Exit => return Effect::Quit,
                     _ => {
                         viewer.pending_g = false;
                     }
                 }
             }
             match key {
-                Key::Quit => Effect::Quit,
+                Key::Quit | Key::Exit => Effect::Quit,
                 Key::GPrefix => {
                     viewer.pending_g = true;
                     Effect::None
                 }
-                Key::Other => {
+                // The session takes the keys that run cells and close
+                // messages; to the viewer they are like any other key.
+                Key::Other | Key::RunCell | Key::RunAll | Key::Close => {
                     viewer.pending_g = false;
                     Effect::None
                 }

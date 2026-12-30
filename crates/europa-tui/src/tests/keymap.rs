@@ -12,15 +12,45 @@ fn press(code: KeyCode) -> Option<Key> {
 #[test]
 fn quit_keys_end_the_viewer() {
     assert_eq!(press(KeyCode::Char('q')), Some(Key::Quit));
+    assert_eq!(press(KeyCode::Char('Q')), Some(Key::Quit));
     assert_eq!(
         key_from(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-        Some(Key::Quit)
+        Some(Key::Exit)
     );
 }
 
 #[test]
+fn run_and_close_keys_have_their_own_meaning() {
+    assert_eq!(press(KeyCode::Char('r')), Some(Key::RunCell));
+    assert_eq!(press(KeyCode::Char('R')), Some(Key::RunAll));
+    assert_eq!(
+        key_from(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT)),
+        Some(Key::RunAll)
+    );
+    assert_eq!(press(KeyCode::Esc), Some(Key::Close));
+    for (code, modifiers) in [
+        (KeyCode::Char('r'), KeyModifiers::ALT),
+        (KeyCode::Char('r'), KeyModifiers::CONTROL),
+        (KeyCode::Char('R'), KeyModifiers::ALT),
+        (KeyCode::Esc, KeyModifiers::ALT),
+    ] {
+        let event = crate::tests::common::key_with(code, modifiers);
+        assert_eq!(key_from(event), Some(Key::Other), "{code:?} {modifiers:?}");
+    }
+    let release = KeyEvent::new_with_kind(
+        KeyCode::Char('r'),
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    );
+    assert_eq!(key_from(release), None);
+    let repeat =
+        KeyEvent::new_with_kind(KeyCode::Char('r'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert_eq!(key_from(repeat), Some(Key::RunCell));
+}
+
+#[test]
 fn other_keys_do_nothing() {
-    for code in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Esc] {
+    for code in [KeyCode::Char('x'), KeyCode::Enter] {
         assert_eq!(press(code), Some(Key::Other), "{code:?}");
     }
 }
