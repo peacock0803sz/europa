@@ -41,13 +41,22 @@ mod cli;
 // Read once the application runs sessions.
 #[allow(dead_code)]
 mod config;
+// Used once the application runs sessions.
+#[allow(dead_code)]
+mod driver;
 mod exit;
 mod image_cache;
 mod image_protocol;
 mod image_view;
 mod keymap;
 mod message;
+// Used once the application runs sessions.
+#[allow(dead_code)]
+mod panic_hook;
 mod probe;
+// Used once the application runs sessions.
+#[allow(dead_code)]
+mod runner;
 // Used once the application runs sessions.
 #[allow(dead_code)]
 mod session;
