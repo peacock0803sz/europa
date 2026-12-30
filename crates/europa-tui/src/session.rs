@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use europa_core::{
     apply_iopub, begin_run, kernel_died_message, Cell, CellExecState, CellPixels, Discovery,
     DiscoveryError, ExecEvent, ExecState, KernelError, KernelEvent, KernelLaunch, MsgId, Notebook,
-    RenderOptions, RenderedCell, SourceLanguage, SpawnError, WarningReason,
+    PythonSource, Rejection, RenderOptions, RenderedCell, SourceLanguage, SpawnError,
+    WarningReason,
 };
 
 use crate::config::ConfigError;
@@ -446,6 +447,20 @@ impl Session {
     }
 }
 
+/// What to say when an environment next to the notebook was passed over,
+/// which the user likely meant to use.
+fn skipped_venv(found: &Discovery) -> Option<String> {
+    let report = found.skipped.iter().find(|report| {
+        matches!(report.source, PythonSource::DotVenv | PythonSource::Venv)
+            && matches!(report.rejection, Rejection::CannotImport { .. })
+    })?;
+    Some(format!(
+        "{} cannot import ipykernel; using {}",
+        report.source,
+        found.python.display()
+    ))
+}
+
 /// Whether a cell holds code to run.
 fn runnable(cell: &Cell) -> bool {
     matches!(cell, Cell::Code(code) if !code.source.text().trim().is_empty())
@@ -498,6 +513,9 @@ pub(crate) fn update(
             Vec::new()
         }
         Msg::Found(Ok(found)) if session.phase == Phase::Finding => {
+            if let Some(notice) = skipped_venv(&found) {
+                session.notice = Some(notice);
+            }
             session.python = Some(found);
             session.phase = Phase::Starting;
             session.launch().map(Effect::Start).into_iter().collect()

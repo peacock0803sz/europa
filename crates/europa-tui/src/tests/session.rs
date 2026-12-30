@@ -1,9 +1,10 @@
 //! Running cells, from messages to effects and state.
 
 use europa_core::{
-    kernel_died_message, Cell, CellExecState, CellPixels, DiscoveryError, IopubMsg, JsonMap,
-    KernelError, KernelEvent, KernelInfo, KernelLaunch, LanguageInfo, MsgId, Notebook, ProcessExit,
-    PythonSource, ReplyStatus, SpawnError, SpawnErrorKind, WarningReason,
+    kernel_died_message, CandidateReport, Cell, CellExecState, CellPixels, Discovery,
+    DiscoveryError, IopubMsg, JsonMap, KernelError, KernelEvent, KernelInfo, KernelLaunch,
+    LanguageInfo, MsgId, Notebook, ProcessExit, PythonSource, Rejection, ReplyStatus, SpawnError,
+    SpawnErrorKind, WarningReason,
 };
 use ratatui::crossterm::event::KeyCode;
 
@@ -803,4 +804,81 @@ fn a_message_takes_resizes_events_and_newer_messages() {
     session.message = Some(Message::new("old".to_owned(), 40, 24));
     let _ = update(&mut session, common::died(), &mut painter);
     assert!(text(&session).starts_with("The kernel died"));
+}
+
+/// A search that chose `/usr/bin/python3` after passing over the environments
+/// next to the notebook for these reasons.
+fn found_after(dot_venv: Rejection, venv: Rejection) -> Msg {
+    let report = |source, rejection| CandidateReport {
+        source,
+        python: None,
+        rejection,
+        install: None,
+    };
+    Msg::Found(Ok(Discovery {
+        python: "/usr/bin/python3".into(),
+        source: PythonSource::PathPython3,
+        skipped: vec![
+            report(PythonSource::Config, Rejection::NotSet),
+            report(PythonSource::DotVenv, dot_venv),
+            report(PythonSource::Venv, venv),
+        ],
+    }))
+}
+
+#[test]
+fn an_environment_that_cannot_import_ipykernel_is_named() {
+    let cannot = || Rejection::CannotImport {
+        exit: ProcessExit::Code(1),
+        stderr_tail: String::new(),
+    };
+    let dot_venv = ".venv cannot import ipykernel; using /usr/bin/python3";
+    let venv = "venv cannot import ipykernel; using /usr/bin/python3";
+    for (first, second, notice) in [
+        (cannot(), cannot(), Some(dot_venv)),
+        (Rejection::NotFound, cannot(), Some(venv)),
+        (Rejection::NotFound, Rejection::NotFound, None),
+    ] {
+        let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+        let _ = run(&mut session, &mut painter);
+        let _ = update(&mut session, found_after(first, second), &mut painter);
+        assert_eq!(session.screen().notice, notice);
+        press(&mut session, &mut painter, KeyCode::Char('j'));
+        assert_eq!(session.screen().notice, None);
+        assert_eq!(session.screen().source, Some(&PythonSource::PathPython3));
+    }
+}
+
+#[test]
+fn a_notice_lasts_until_the_next_key_outside_a_message() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let note = |session: &mut Session| session.notice = Some("note".to_owned());
+    note(&mut session);
+    let resize = Msg::Resize {
+        columns: 70,
+        rows: 30,
+        cell_pixels: CellPixels::DEFAULT,
+    };
+    assert_eq!(update(&mut session, resize, &mut painter), []);
+    let output = common::kernel_stream("m9", "x");
+    assert_eq!(update(&mut session, output, &mut painter), []);
+    assert_eq!(session.screen().notice, Some("note"));
+    for code in [
+        KeyCode::Char('j'),
+        KeyCode::Char('g'),
+        KeyCode::Char(']'),
+        KeyCode::Esc,
+        KeyCode::Char('x'),
+    ] {
+        note(&mut session);
+        press(&mut session, &mut painter, code);
+        assert_eq!(session.screen().notice, None, "{code:?}");
+    }
+    note(&mut session);
+    session.message = Some(Message::new("m".to_owned(), 70, 30));
+    press(&mut session, &mut painter, KeyCode::Char('j'));
+    close(&mut session, &mut painter);
+    assert_eq!(session.screen().notice, Some("note"));
+    press(&mut session, &mut painter, KeyCode::Char('j'));
+    assert_eq!(session.screen().notice, None);
 }
