@@ -2,7 +2,9 @@ mod common;
 
 use common::{error, limited, line_width, opts, outputs, stderr, stdout, styled, texts};
 use europa_core::notebook::UnknownOutput;
-use europa_core::{Color, JsonMap, JsonValue, Output, Style, StyledLine};
+use europa_core::{
+    Color, ImageSlot, JsonMap, JsonValue, Output, RenderedCell, Style, StyledLine, StyledSpan,
+};
 use europa_render::render_outputs;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -398,4 +400,135 @@ fn a_notice_wider_than_the_area_wraps_and_counts_against_the_limit() {
     assert_eq!(texts(&wrapped), ["[image/png", ": broken, ", "text/html]"]);
     let cut = render_outputs(&result, &limited(10, 2));
     assert_eq!(texts(&cut), ["... 2 line", "text/html]"]);
+}
+
+/// What the line limit `max` makes of a cell rendered without one, by the rule
+/// of the specification: keep the start and the end around one line that counts
+/// the rest, and keep an image whole or not at all.
+fn elided(full: &RenderedCell, width: u16, max: usize) -> RenderedCell {
+    let total = full.lines.len();
+    if total <= max {
+        return full.clone();
+    }
+    let mut head = (max - 1) / 2;
+    let mut tail = total - (max - 1 - (max - 1) / 2);
+    for slot in &full.images {
+        let end = slot.line + usize::from(slot.height);
+        if slot.line < head && head < end {
+            head = slot.line;
+        }
+        if slot.line < tail && tail < end {
+            tail = end;
+        }
+    }
+    let notice: String = format!("... {} lines hidden ...", tail - head)
+        .chars()
+        .take(usize::from(width))
+        .collect();
+    let mut lines = full.lines[..head].to_vec();
+    lines.push(StyledLine {
+        spans: vec![StyledSpan {
+            text: notice,
+            style: dim(),
+        }],
+        fill: None,
+    });
+    lines.extend_from_slice(&full.lines[tail..]);
+    let images = full
+        .images
+        .iter()
+        .filter_map(|slot| {
+            if slot.line + usize::from(slot.height) <= head {
+                Some(*slot)
+            } else if slot.line >= tail {
+                Some(ImageSlot {
+                    line: head + 1 + (slot.line - tail),
+                    ..*slot
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    RenderedCell { lines, images }
+}
+
+/// Outputs long enough to be cut at most limits, with what can upset counting
+/// lines: styles carried across lines, tabs, wide and combining characters,
+/// wrapped lines, carriage returns, control characters, and images.
+fn long_outputs() -> Vec<(&'static str, Vec<Output>)> {
+    let colored: String = (1..=300)
+        .map(|n| match n {
+            5 => format!("line {n} \u{1b}[1mbold from here\n"),
+            150 => format!("line {n} \u{1b}[31mred from here\n"),
+            299 => format!("\u{1b}[0mline {n}\n"),
+            _ => format!("line {n}\n"),
+        })
+        .collect();
+    let block = format!(
+        "a\tb\tc\n\
+         \u{5168}\u{89d2}\u{306e}\u{30c6}\u{30ad}\u{30b9}\u{30c8}\n\
+         e\u{301}e\u{301}e\u{301}\n\
+         {}\n\
+         \n\
+         progress 10%\rprogress 100%\n\
+         \u{7}bell\u{1b}]0;title\u{7}after\u{0}\u{1}\n",
+        "x".repeat(90)
+    );
+    let image = common::display(&format!(
+        r#"{{"image/png":"{}"}}"#,
+        common::b64(&common::png(40, 40))
+    ));
+    vec![
+        ("numbered", vec![stdout(&numbered(500))]),
+        ("styles that carry over", vec![stdout(&colored)]),
+        ("mixed text", vec![stdout(&block.repeat(20))]),
+        (
+            "no newline at the end",
+            vec![stdout(&(numbered(30) + "tail without newline"))],
+        ),
+        (
+            "only an escape at the end",
+            vec![stdout(&(numbered(30) + "\u{1b}[31m"))],
+        ),
+        (
+            "streams and data",
+            vec![
+                stdout(&numbered(40)),
+                stderr(&numbered(40)),
+                common::plain("shown\nas data"),
+                stdout("after\n"),
+            ],
+        ),
+        (
+            "an image before and after",
+            vec![image.clone(), stdout(&numbered(60)), image.clone()],
+        ),
+        (
+            "an image in the middle",
+            vec![stdout(&numbered(60)), image, stdout(&numbered(60))],
+        ),
+    ]
+}
+
+#[test]
+fn the_line_limit_keeps_exactly_what_it_would_keep_from_the_whole_output() {
+    for (name, outputs) in long_outputs() {
+        let has_image = name.starts_with("an image");
+        for width in [1, 2, 7, 20, 80] {
+            let full = render_outputs(&outputs, &limited(width, usize::MAX));
+            for max in [1, 2, 3, 10, 200] {
+                // The size of an image also follows the limit, and only a
+                // limit of one shrinks the one used here.
+                if has_image && max == 1 {
+                    continue;
+                }
+                assert_eq!(
+                    render_outputs(&outputs, &limited(width, max)),
+                    elided(&full, width, max),
+                    "{name}, width {width}, limit {max}"
+                );
+            }
+        }
+    }
 }
