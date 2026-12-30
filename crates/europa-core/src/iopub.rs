@@ -189,6 +189,58 @@ pub struct IopubApplied {
     pub changed: Vec<String>,
 }
 
+/// Record the message id of a run and drop the result of the cell's last run.
+///
+/// Call it once the request has been sent, so that a run that never started
+/// leaves the old result in place.
+///
+/// Steps:
+///
+/// 1. Check that `cell_id` is the running cell and has no message id yet.
+///    Otherwise [`ExecEvent::Sent`] would be ignored: change neither `exec`
+///    nor the notebook, and return `false`.
+/// 2. Apply [`ExecEvent::Sent`].
+/// 3. When the cell has outputs or an execution count, drop both and mark the
+///    notebook as changed through [`ExecEvent::Output`].
+///
+/// Returns whether a previous output or execution count was dropped. The
+/// `source` of the cell is never touched.
+#[must_use]
+pub fn begin_run(
+    exec: &mut ExecState,
+    notebook: &mut Notebook,
+    cell_id: &str,
+    msg_id: MsgId,
+) -> bool {
+    // Asked before the event, because `cell_for` also answers for an id that
+    // was recorded earlier, and a second send would drop the new outputs.
+    let accepted = exec
+        .running
+        .as_ref()
+        .is_some_and(|running| running.cell_id == cell_id && running.msg_id.is_none());
+    if !accepted {
+        return false;
+    }
+    let _ = exec.apply(ExecEvent::Sent {
+        cell_id: cell_id.to_owned(),
+        msg_id: msg_id.clone(),
+    });
+    let code = notebook.cells.iter_mut().find_map(|cell| match cell {
+        Cell::Code(code) if code.mem_id == cell_id => Some(code),
+        _ => None,
+    });
+    let Some(code) = code else {
+        return false;
+    };
+    if code.outputs.is_empty() && code.execution_count.is_none() {
+        return false;
+    }
+    code.outputs.clear();
+    code.execution_count = None;
+    let _ = exec.apply(ExecEvent::Output { parent: msg_id });
+    true
+}
+
 /// Apply one iopub message to the notebook.
 ///
 /// Steps:
