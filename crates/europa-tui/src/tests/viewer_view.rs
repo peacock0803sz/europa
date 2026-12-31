@@ -568,7 +568,7 @@ fn a_frame_fits_a_buffer_of_another_size_than_the_viewer() {
     let images = recorder.images.as_mut().expect("images");
     for (columns, rows) in [(60, 20), (100, 50), (80, 1), (1, 40)] {
         let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
-        let _ = crate::viewer_view::view(&common::screen(&viewer, &notebook), &mut buf, images);
+        crate::viewer_view::view(&common::screen(&viewer, &notebook), &mut buf, images);
     }
 }
 
@@ -770,12 +770,19 @@ fn message_narrow_snapshot() {
 }
 
 #[test]
+fn a_notice_does_not_fit_a_terminal_of_one_row() {
+    let notebook = common::large_notebook(1);
+    let (viewer, _) = common::open(&notebook, 80, 1);
+    let screen = Screen {
+        notice: Some("This cell has no code to run."),
+        ..common::screen(&viewer, &notebook)
+    };
+    assert!(rows_of(&screen)[0].starts_with("test.ipynb"));
+}
+
+#[test]
 fn a_message_takes_the_place_of_cells_notices_and_images() {
-    let data = base64_simd::STANDARD.encode_to_string(common::png(64, 40));
-    let image = format!(
-        "{{\"output_type\":\"display_data\",\"data\":{{\"image/png\":\"{data}\"}},\"metadata\":{{}}}}"
-    );
-    let notebook = common::notebook(&[common::code_cell("plot()\n", Some(1), &[image])]);
+    let notebook = common::notebook(&[common::code_cell("plot()\n", Some(1), &[plot()])]);
     let options = RenderOptions::new(NonZeroU16::new(80).expect("non-zero"));
     let (viewer, mut recorder) = common::open_with_images(&notebook, 80, 24, options, halfblocks());
     let images = recorder.images.as_mut().expect("images");
@@ -786,7 +793,8 @@ fn a_message_takes_the_place_of_cells_notices_and_images() {
         ..common::screen(&viewer, &notebook)
     };
     let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
-    assert!(crate::viewer_view::view(&screen, &mut buf, images).is_empty());
+    crate::viewer_view::view(&screen, &mut buf, images);
+    assert_eq!(crate::viewer_view::placements(&screen), []);
     let rows = rows_of(&screen);
     assert_eq!(rows[0].trim_end(), "message line 1");
     assert_eq!(rows[22].trim_end(), "message line 23");
@@ -801,4 +809,78 @@ fn a_message_takes_the_place_of_cells_notices_and_images() {
         ..common::screen(&viewer, &notebook)
     };
     assert!(rows_of(&screen)[0].starts_with("q close  j/k scroll  /31"));
+}
+
+/// A display data output with a PNG of 64 by 40 pixels, as JSON.
+fn plot() -> String {
+    let data = base64_simd::STANDARD.encode_to_string(common::png(64, 40));
+    format!(
+        "{{\"output_type\":\"display_data\",\"data\":{{\"image/png\":\"{data}\"}},\"metadata\":{{}}}}"
+    )
+}
+
+#[test]
+fn the_data_of_a_kitty_image_is_in_its_first_frame() {
+    let notebook = common::notebook(&[common::code_cell("plot()\n", Some(1), &[plot()])]);
+    let options = RenderOptions::new(NonZeroU16::new(80).expect("non-zero"));
+    let images = common::renderer(
+        ratatui_image::picker::ProtocolType::Kitty,
+        crate::image_protocol::ColorDepth::TrueColor,
+        crate::image_cache::DEFAULT_LIMIT,
+    );
+    let (viewer, mut recorder) = common::open_with_images(&notebook, 80, 24, options, images);
+    let images = recorder.images.as_mut().expect("images");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+    let screen = common::screen(&viewer, &notebook);
+    // The terminal keeps the image, so its data is sent once.
+    for sent in [1, 0] {
+        crate::app::draw_frame(&mut terminal, &screen, images).expect("draws");
+        let cells = &terminal.backend().buffer().content;
+        let frame: String = cells.iter().map(|cell| cell.symbol()).collect();
+        assert_eq!(frame.matches("a=T").count(), sent);
+    }
+}
+
+/// The list decides when the screen is cleared of Sixel and iTerm2 images, so
+/// it has to name the cells that the drawing gives to them.
+#[test]
+fn placements_are_the_cells_that_images_are_drawn_in() {
+    let lines = common::stream("stdout", &"line\n".repeat(4));
+    let cell = |source| common::code_cell(source, Some(1), &[lines.clone(), plot()]);
+    let notebook = common::notebook(&[cell("a"), cell("b")]);
+    let options = RenderOptions::new(NonZeroU16::new(80).expect("non-zero"));
+    let (mut viewer, mut recorder) =
+        common::open_with_images(&notebook, 80, 18, options, halfblocks());
+    for _ in 0..8 {
+        for notice in [None, Some("a notice")] {
+            let screen = Screen {
+                notice,
+                ..common::screen(&viewer, &notebook)
+            };
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 18));
+            let images = recorder.images.as_mut().expect("images");
+            crate::viewer_view::view(&screen, &mut buf, images);
+            let drawn: Vec<(u16, u16)> = buf
+                .area
+                .positions()
+                .filter(|&at| matches!(buf[at].bg, ratatui::style::Color::Rgb(..)))
+                .map(|at| (at.x, at.y))
+                .collect();
+            let placements = crate::viewer_view::placements(&screen);
+            let named: Vec<(u16, u16)> = placements
+                .iter()
+                .flat_map(|placed| {
+                    let area = Rect::new(placed.x, placed.y, placed.width, placed.height);
+                    area.positions().map(|at| (at.x, at.y))
+                })
+                .collect();
+            assert_eq!(named, drawn, "{:?}, {notice:?}", viewer.position);
+        }
+        let _ = crate::viewer::update(
+            &mut viewer,
+            common::key(ratatui::crossterm::event::KeyCode::Down),
+            &mut recorder,
+        );
+    }
 }

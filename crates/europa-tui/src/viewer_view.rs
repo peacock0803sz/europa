@@ -3,7 +3,7 @@
 use std::num::NonZeroU16;
 use std::path::Path;
 
-use europa_core::{Notebook, PythonSource, SourceLanguage};
+use europa_core::{Notebook, PythonSource, RenderedCell, SourceLanguage};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -56,14 +56,27 @@ pub(crate) struct Screen<'a> {
     pub(crate) message: Option<&'a Message>,
 }
 
-/// Draw the visible cells, or the message in their place, and the status line.
+/// Where the images of the next frame go, which is nowhere while a message is
+/// shown.
 ///
-/// Returns where the images went, which is nowhere while a message is shown.
-pub(crate) fn view(
-    screen: &Screen<'_>,
-    buf: &mut Buffer,
-    renderer: &mut ImageRenderer,
-) -> Vec<Placement> {
+/// Found without drawing. The data of a Kitty image is only in the first frame
+/// that it is drawn in, and a frame drawn to be thrown away would lose it.
+pub(crate) fn placements(screen: &Screen<'_>) -> Vec<Placement> {
+    if screen.message.is_some() {
+        return Vec::new();
+    }
+    let viewer = screen.viewer;
+    let area = cells_area(screen, viewer.columns, viewer.rows);
+    cells_in(viewer, area)
+        .iter()
+        .flat_map(|placed| {
+            crate::cell_view::visible_placements(placed.area, placed.cell, placed.scroll)
+        })
+        .collect()
+}
+
+/// Draw the visible cells, or the message in their place, and the status line.
+pub(crate) fn view(screen: &Screen<'_>, buf: &mut Buffer, renderer: &mut ImageRenderer) {
     let viewer = screen.viewer;
     // A terminal that has shrunk hands over a smaller buffer before its resize
     // event arrives, when output redraws the screen in between, and writing
@@ -71,25 +84,67 @@ pub(crate) fn view(
     let columns = viewer.columns.min(buf.area.width);
     let rows = viewer.rows.min(buf.area.height);
     if rows == 0 || columns == 0 {
-        return Vec::new();
+        return;
     }
     let height = rows - 1;
-    let placements = if let Some(message) = screen.message {
+    if let Some(message) = screen.message {
         draw_message(message, Rect::new(0, 0, columns, height), buf);
-        Vec::new()
     } else {
-        // A notice takes the line above the status line. Only the cells that
-        // are drawn lose it: the position and what is visible stay as they are.
-        let notice = screen.notice.filter(|_| height > 0);
-        let cells = height - u16::from(notice.is_some());
-        let placements = draw_cells(screen, Rect::new(0, 0, columns, cells), buf, renderer);
-        if let Some(notice) = notice {
-            draw_notice_line(notice, Rect::new(0, height - 1, columns, 1), buf);
+        let area = cells_area(screen, columns, rows);
+        draw_cells(screen, area, buf, renderer);
+        if let Some(notice) = screen.notice.filter(|_| height > 0) {
+            draw_notice_line(notice, Rect::new(0, area.bottom(), columns, 1), buf);
         }
-        placements
-    };
+    }
     draw_status(screen, Rect::new(0, rows - 1, columns, 1), buf);
-    placements
+}
+
+/// The part of a frame of `columns` by `rows` that the cells take.
+///
+/// The status line takes the last line, and a notice the one above it. Only
+/// the cells that are drawn lose that one: the position and what is visible
+/// stay as they are.
+fn cells_area(screen: &Screen<'_>, columns: u16, rows: u16) -> Rect {
+    let height = rows.saturating_sub(1);
+    let notice = u16::from(height > 0 && screen.notice.is_some());
+    Rect::new(0, 0, columns, height - notice)
+}
+
+/// A visible cell and its place in a frame.
+struct Placed<'a> {
+    /// Index of the cell in the notebook.
+    index: usize,
+    cell: &'a RenderedCell,
+    /// The lines of the frame it takes.
+    area: Rect,
+    /// The first line of the cell that shows.
+    scroll: usize,
+}
+
+/// The visible cells that fit in `area`, from the top down.
+fn cells_in(viewer: &Viewer, area: Rect) -> Vec<Placed<'_>> {
+    let mut cells = Vec::new();
+    let mut top = area.top();
+    // Only the first cell can start above the area.
+    let mut scroll = viewer.position.row;
+    for (&index, shown) in &viewer.visible {
+        let cell = &shown.cell;
+        let lines = cell.lines.len().saturating_sub(scroll);
+        // No more than the lines that are left, so it fits in a `u16`.
+        let lines = lines.min(usize::from(area.bottom() - top)) as u16;
+        if lines > 0 {
+            let area = Rect::new(area.x, top, area.width, lines);
+            cells.push(Placed {
+                index,
+                cell,
+                area,
+                scroll,
+            });
+        }
+        top += lines;
+        scroll = 0;
+    }
+    cells
 }
 
 /// Draw the lines of `message` from its top into `area`.
@@ -119,54 +174,32 @@ fn draw_notice_line(notice: &str, line: Rect, buf: &mut Buffer) {
 
 /// Draw the visible cells of the notebook into `area`, and mark the selected
 /// one.
-fn draw_cells(
-    screen: &Screen<'_>,
-    area: Rect,
-    buf: &mut Buffer,
-    renderer: &mut ImageRenderer,
-) -> Vec<Placement> {
+fn draw_cells(screen: &Screen<'_>, area: Rect, buf: &mut Buffer, renderer: &mut ImageRenderer) {
     let Screen {
         viewer, notebook, ..
     } = *screen;
-    let height = area.height;
-    let columns = area.width;
-    let mut placements = Vec::new();
-    let mut used: u16 = 0;
-    let mut ordered: Vec<usize> = viewer.visible.keys().copied().collect();
-    ordered.sort_unstable();
-    for (order, index) in ordered.iter().enumerate() {
-        let Some(cell) = viewer.visible.get(index).map(|shown| &shown.cell) else {
-            continue;
-        };
-        let scroll = if order == 0 { viewer.position.row } else { 0 };
-        let remaining = height.saturating_sub(used);
-        if remaining == 0 {
-            break;
-        }
-        let cell_lines = cell.lines.len();
-        let shown = (cell_lines.saturating_sub(scroll) as u16).min(remaining);
-        if shown == 0 {
-            continue;
-        }
-        let area = Rect::new(0, used, columns, shown);
-        let outputs: &[europa_core::Output] = match notebook.cells.get(*index) {
+    for placed in cells_in(viewer, area) {
+        let Placed {
+            index,
+            cell,
+            area,
+            scroll,
+        } = placed;
+        let outputs: &[europa_core::Output] = match notebook.cells.get(index) {
             Some(europa_core::Cell::Code(code)) => &code.outputs,
             _ => &[],
         };
-        placements.extend(crate::cell_view::visible_placements(area, cell, scroll));
         crate::cell_view::draw_cell(buf, area, cell, outputs, scroll, renderer);
         // The mark goes over the border line when the frame is drawn, so that
         // moving the selection draws no cell again.
-        if *index == viewer.selected && scroll == 0 {
+        if index == viewer.selected && scroll == 0 {
             buf.set_stringn(area.x, area.y, ">>", usize::from(area.width), Style::new());
         }
-        used += shown;
     }
-    if viewer.cell_count == 0 && height >= 1 {
+    if viewer.cell_count == 0 && area.height >= 1 {
         let style = Style::new().add_modifier(Modifier::DIM);
-        buf.set_stringn(0, 0, "[no cells]", usize::from(columns), style);
+        buf.set_stringn(0, 0, "[no cells]", usize::from(area.width), style);
     }
-    placements
 }
 
 /// Columns kept blank between the file name and the text on the right.

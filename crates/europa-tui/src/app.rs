@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use europa_core::{ImageProtocolChoice, RenderOptions};
 use ratatui::crossterm::event;
-use ratatui::DefaultTerminal;
+use ratatui::{DefaultTerminal, Terminal};
 use signal_hook::iterator::Signals;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
@@ -17,7 +17,7 @@ use crate::exit::{EX_DATAERR, EX_IOERR, EX_NOINPUT};
 use crate::image_view::{clear_screen, ImageRenderer};
 use crate::runner::{Backend, LocalBackend};
 use crate::session::Session;
-use crate::viewer_view::{view, Screen};
+use crate::viewer_view::{placements, view, Screen};
 
 /// Run the viewer for `args`, returning the exit code.
 pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
@@ -175,7 +175,7 @@ async fn run_loop<B: Backend>(terminal: &mut DefaultTerminal, driver: &mut Drive
                 let (screen, images) = driver.parts();
                 match draw_frame(terminal, &screen, images) {
                     Ok(()) => failures = 0,
-                    Err(()) => failures += 1,
+                    Err(_) => failures += 1,
                 }
                 // A terminal that cannot be written ends the program like one
                 // that cannot be read.
@@ -190,30 +190,23 @@ async fn run_loop<B: Backend>(terminal: &mut DefaultTerminal, driver: &mut Drive
     }
 }
 
-fn draw_frame(
-    terminal: &mut DefaultTerminal,
+/// Draw a frame, and once more with half-blocks for its images when writing it
+/// fails.
+pub(crate) fn draw_frame<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
     screen: &Screen<'_>,
     renderer: &mut ImageRenderer,
-) -> Result<(), ()> {
-    let area = ratatui::layout::Rect::new(0, 0, screen.viewer.columns, screen.viewer.rows);
-    let mut scratch = ratatui::buffer::Buffer::empty(area);
-    let placements = view(screen, &mut scratch, renderer);
-    if renderer.placements_changed(&placements) {
-        clear_screen(terminal).map_err(|_| ())?;
+) -> Result<(), B::Error> {
+    if renderer.placements_changed(&placements(screen)) {
+        clear_screen(terminal)?;
     }
-    match terminal.draw(|frame| {
-        view(screen, frame.buffer_mut(), renderer);
-    }) {
-        Ok(_) => Ok(()),
-        Err(_) => {
-            renderer.fall_back_visible();
-            clear_screen(terminal).map_err(|_| ())?;
-            terminal
-                .draw(|frame| {
-                    view(screen, frame.buffer_mut(), renderer);
-                })
-                .map_err(|_| ())?;
-            Ok(())
-        }
+    let failed = terminal
+        .draw(|frame| view(screen, frame.buffer_mut(), renderer))
+        .is_err();
+    if failed {
+        renderer.fall_back_visible();
+        clear_screen(terminal)?;
+        terminal.draw(|frame| view(screen, frame.buffer_mut(), renderer))?;
     }
+    Ok(())
 }

@@ -660,7 +660,7 @@ pub(crate) fn rows_of(screen: &Screen<'_>) -> Vec<String> {
 pub(crate) fn rows_with(screen: &Screen<'_>, images: &mut ImageRenderer) -> Vec<String> {
     let (columns, rows) = (screen.viewer.columns, screen.viewer.rows);
     let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
-    let _ = crate::viewer_view::view(screen, &mut buf, images);
+    crate::viewer_view::view(screen, &mut buf, images);
     (0..rows)
         .map(|y| {
             let mut text = String::new();
