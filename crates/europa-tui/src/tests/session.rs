@@ -319,6 +319,27 @@ fn events_that_arrive_before_the_send_result_are_applied_after_it() {
 }
 
 #[test]
+fn output_that_the_reply_overtook_stays_out_of_a_rerun() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = update(&mut session, common::sent("m1"), &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let done = common::reply("m1", ReplyStatus::Ok);
+    assert_eq!(update(&mut session, done, &mut painter), [execute("a")]);
+    for msg in [
+        common::kernel_stream("m1", "previous\n"),
+        common::idle("m1"),
+        common::sent("m2"),
+    ] {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+    }
+    assert_eq!(result(&session, 0), (0, None));
+    let output = common::kernel_stream("m2", "new\n");
+    let _ = update(&mut session, output, &mut painter);
+    assert_eq!(result(&session, 0), (1, None));
+}
+
+#[test]
 fn live_output_snapshot() {
     let notebook = code(&["for i in range(5):\n    print(i)", "x"]);
     let (mut session, mut painter) = common::session(notebook, 80, 12);

@@ -199,7 +199,8 @@ pub struct IopubApplied {
 /// 1. Check that `cell_id` is the running cell and has no message id yet.
 ///    Otherwise [`ExecEvent::Sent`] would be ignored: change neither `exec`
 ///    nor the notebook, and return `false`.
-/// 2. Apply [`ExecEvent::Sent`].
+/// 2. Apply [`ExecEvent::Sent`]. Output that the last run of the cell still
+///    sends changes nothing from then on.
 /// 3. When the cell has outputs or an execution count, drop both and mark the
 ///    notebook as changed through [`ExecEvent::Output`].
 ///

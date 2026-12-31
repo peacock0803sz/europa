@@ -122,6 +122,39 @@ fn output_of_the_new_run_starts_an_empty_list() {
 }
 
 #[test]
+fn output_that_the_previous_run_still_sends_is_dropped() {
+    let mut notebook = notebook();
+    let mut exec = enqueued("c1");
+    let _ = exec.apply(ExecEvent::Sent {
+        cell_id: "c1".to_owned(),
+        msg_id: MsgId::new("m1"),
+    });
+    let wait = IopubMsg::ClearOutput {
+        parent: MsgId::new("m1"),
+        wait: true,
+    };
+    let _ = apply_iopub(&mut exec, &mut notebook, &wait);
+    // Asked for again while it runs, the cell runs again as soon as the reply
+    // arrives, which can be before the last output does.
+    let _ = exec.apply(ExecEvent::Enqueue {
+        cell_id: "c1".to_owned(),
+    });
+    let _ = exec.apply(ExecEvent::Reply {
+        parent: MsgId::new("m1"),
+        status: ReplyStatus::Ok,
+    });
+    assert!(begin_run(&mut exec, &mut notebook, "c1", MsgId::new("m2")));
+    assert!(!exec.is_clear_pending(&MsgId::new("m1")));
+    let late = stream("m1", "previous\n");
+    assert!(apply_iopub(&mut exec, &mut notebook, &late).is_none());
+    let _ = apply_iopub(&mut exec, &mut notebook, &stream("m2", "new\n"));
+    assert_eq!(
+        code(&notebook, 0).outputs,
+        [Output::new_stream("stdout", "new\n")]
+    );
+}
+
+#[test]
 fn a_display_id_of_the_previous_run_no_longer_updates() {
     let mut notebook = notebook();
     let mut exec = enqueued("c1");

@@ -15,10 +15,11 @@
 //! Cell status is derived from queue, running slot, and results rather than
 //! stored per cell. A correlation entry is kept until both `execute_reply` and
 //! `status: idle` have been observed for its message id, in either order, so
-//! late outputs still map to their original cell. [`ExecEvent::Reset`] and
-//! [`ExecEvent::RemoveCell`] drop entries early, so outputs arriving after
-//! them are not mapped. Send failures and lost kernels are recovered by the
-//! caller with [`ExecEvent::Reset`].
+//! late outputs still map to their original cell. [`ExecEvent::Reset`],
+//! [`ExecEvent::RemoveCell`] and the [`ExecEvent::Sent`] of the cell's next run
+//! drop entries early, so outputs arriving after them are not mapped. Send
+//! failures and lost kernels are recovered by the caller with
+//! [`ExecEvent::Reset`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -132,6 +133,8 @@ pub(crate) struct Running {
 /// 4. If the queue is non-empty, a cell is running.
 /// 5. Every pending clear is keyed by a message id that has a correlation
 ///    entry.
+/// 6. The correlation map has at most one entry for each cell, that of its last
+///    run.
 ///
 /// ```
 /// use europa_core::{CellExecState, ExecEvent, ExecState, MsgId, ReplyStatus};
@@ -225,6 +228,12 @@ impl<'de> serde::Deserialize<'de> for ExecState {
                 "invariant 5 violated: pending_clear must only hold correlated message ids",
             ));
         }
+        let mut linked = std::collections::BTreeSet::new();
+        if fields.correlation.values().any(|cell| !linked.insert(cell)) {
+            return Err(serde::de::Error::custom(
+                "invariant 6 violated: correlation must hold one message id per cell",
+            ));
+        }
         Ok(Self {
             queue: fields.queue,
             running: fields.running,
@@ -253,6 +262,10 @@ pub enum ExecEvent {
         cell_id: String,
     },
     /// `Execute` was handled and `execute_request` returned this message id.
+    ///
+    /// Drops the correlation entry of the cell's last run and its pending
+    /// clear. The reply of that run can have overtaken its last output, which
+    /// would otherwise be added to the result of this run.
     ///
     /// Ignored when `cell_id` is not the running cell or the running cell
     /// already has a message id.
@@ -402,6 +415,9 @@ impl ExecState {
                 if let Some(running) = self.running.as_mut() {
                     running.msg_id = Some(msg_id.clone());
                 }
+                // What the last run of the cell still sends belongs to the
+                // result that this run replaces.
+                self.forget_runs(&cell_id);
                 self.correlation.insert(msg_id, cell_id);
                 Applied::default()
             }
@@ -445,9 +461,7 @@ impl ExecState {
             ExecEvent::RemoveCell { cell_id } => {
                 self.queue.retain(|queued| *queued != cell_id);
                 self.results.remove(&cell_id);
-                self.correlation.retain(|_, linked| *linked != cell_id);
-                self.pending_clear
-                    .retain(|parent| self.correlation.contains_key(parent));
+                self.forget_runs(&cell_id);
                 let was_running = self
                     .running
                     .as_ref()
@@ -546,6 +560,15 @@ impl ExecState {
             Some(Outcome::Error) => CellExecState::Error,
             None => CellExecState::Idle,
         }
+    }
+
+    /// Drop the correlation entries of the runs of `cell_id`, along with the
+    /// pending clears of those entries, so that what they still send changes
+    /// nothing.
+    fn forget_runs(&mut self, cell_id: &str) {
+        self.correlation.retain(|_, linked| linked != cell_id);
+        self.pending_clear
+            .retain(|parent| self.correlation.contains_key(parent));
     }
 
     /// Iterate the waiting queue from front to back.
@@ -740,6 +763,9 @@ mod tests {
         // Invariant 5: pending clear without a correlation entry.
         let orphan_clear = r#"{"queue":[],"running":null,"results":{},"correlation":{},"dirty":false,"pending_clear":["m1"]}"#;
         assert_violates(orphan_clear, 5);
+        // Invariant 6: entries of two runs of one cell.
+        let two_runs = r#"{"queue":[],"running":null,"results":{},"correlation":{"m1":"c1","m2":"c1"},"dirty":false}"#;
+        assert_violates(two_runs, 6);
     }
 
     #[test]
