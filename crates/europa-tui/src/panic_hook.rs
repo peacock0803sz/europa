@@ -1,5 +1,7 @@
 //! What a panic leaves behind.
 
+use ratatui::crossterm::{cursor, execute};
+
 /// Kill the kernels when a thread panics, and end the program when the thread
 /// is not the one that called this.
 ///
@@ -13,6 +15,9 @@ pub(crate) fn install() {
         europa_kernel::kill_all_kernels();
         previous(info);
         if std::thread::current().id() != installed {
+            // Restoring the terminal leaves the cursor hidden. Dropping the
+            // terminal shows it again, which exiting from here skips.
+            let _ = execute!(std::io::stdout(), cursor::Show);
             std::process::exit(101);
         }
     }));
