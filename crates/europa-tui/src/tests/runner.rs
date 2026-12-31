@@ -1,5 +1,6 @@
 //! Performing effects, without Python.
 
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +41,32 @@ async fn every_search_reads_the_configuration_again() {
         config: Some(config),
     });
     assert_eq!(backend.find().await, expected);
+}
+
+#[tokio::test]
+async fn a_search_starts_at_the_notebook() {
+    // The search resolves links, and the temporary directory can be behind one.
+    let dir = std::fs::canonicalize(case_dir("find-venv")).expect("resolves");
+    let bin = dir.join(".venv/bin");
+    std::fs::create_dir_all(&bin).expect("create");
+    let python = bin.join("python");
+    std::fs::write(&python, "#!/bin/sh\n").expect("write");
+    let executable = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(&python, executable).expect("chmod");
+    let backend = LocalBackend {
+        notebook: dir.join("nb.ipynb"),
+        config: None,
+    };
+    let mut found = backend.find().await;
+    // A `fork` of another test can still hold the script open for writing.
+    if !matches!(&found, Ok(found) if found.source == PythonSource::DotVenv) {
+        found = backend.find().await;
+    }
+    let found = found.expect("finds the environment");
+    assert_eq!(
+        (found.source, found.python),
+        (PythonSource::DotVenv, python)
+    );
 }
 
 fn discovery() -> Discovery {
@@ -116,7 +143,7 @@ async fn each_effect_reports_back_once() {
     };
     assert_eq!(id, MsgId::new("m1"));
     assert!(events.try_recv().is_err(), "each effect reports once");
-    assert_eq!(entries(&log), ["find", "start", "execute"]);
+    assert_eq!(entries(&log), ["find", "start", "execute a"]);
 }
 
 #[tokio::test]
@@ -139,6 +166,24 @@ async fn the_events_of_the_kernel_arrive_in_order() {
     for text in ["one", "two", "three"] {
         assert_eq!(next(&mut kernel_events).await, stream("m1", text));
     }
+}
+
+/// Handing over the events is part of putting the kernel in place, so a start
+/// reported too early leads to a send that finds no kernel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_is_reported_once_the_kernel_is_in_place() {
+    let log = Log::default();
+    let (mut kernel, _) = ScriptedKernel::new(&log, vec![("m1", vec![])]);
+    kernel.messages_take = Duration::from_millis(50);
+    let backend = ScriptedBackend::new(&log).starts(Ok(kernel));
+    let (mut runner, mut events, _kernel_events) = runner(backend);
+    runner.run(Effect::Start(launch()));
+    assert!(matches!(done(&mut events).await, Msg::Started(Ok(()))));
+    runner.run(Effect::Execute {
+        code: "a".to_owned(),
+    });
+    let sent = done(&mut events).await;
+    assert!(matches!(sent, Msg::Sent(Ok(_))), "{sent:?}");
 }
 
 #[tokio::test]
@@ -244,7 +289,7 @@ async fn stopping_lets_a_send_go_out_before_the_interrupt() {
         entries(&log),
         [
             "start",
-            "execute",
+            "execute a",
             "interrupt",
             "shutdown",
             "kernel dropped"

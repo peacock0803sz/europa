@@ -104,6 +104,15 @@ async fn a_run_reaches_the_frame_as_it_happens() {
             && status(rows).contains("idle (.venv)")
     })
     .await;
+    assert_eq!(
+        entries(&log),
+        [
+            "find",
+            "start",
+            "execute print('one')\nprint('two')",
+            "execute print('three')",
+        ]
+    );
 }
 
 /// A driver with a running cell on a kernel that answers no interrupt.
@@ -119,7 +128,7 @@ async fn busy(
     let (mut driver, input) = driver(printing(), Arc::new(backend));
     press(&input, 'r');
     frames_until(&mut driver, |rows| status(rows).contains("busy")).await;
-    reached(log, "execute").await;
+    reached(log, "execute print('one')\nprint('two')").await;
     (driver, input)
 }
 

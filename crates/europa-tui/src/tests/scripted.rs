@@ -139,6 +139,9 @@ pub(crate) struct ScriptedKernel {
     pub(crate) execute_gate: Option<Arc<Semaphore>>,
     /// Held before the shutdown ends.
     pub(crate) shutdown_gate: Option<Arc<Semaphore>>,
+    /// How long handing over the events takes, while the kernel is put in
+    /// place.
+    pub(crate) messages_take: Duration,
 }
 
 impl ScriptedKernel {
@@ -159,6 +162,7 @@ impl ScriptedKernel {
             receiver: Mutex::new(Some(receiver)),
             execute_gate: None,
             shutdown_gate: None,
+            messages_take: Duration::ZERO,
         };
         (kernel, sender)
     }
@@ -175,9 +179,9 @@ impl KernelClient for ScriptedKernel {
         Err(KernelError::Closed)
     }
 
-    async fn execute(&self, _: &str) -> Result<MsgId, KernelError> {
+    async fn execute(&self, code: &str) -> Result<MsgId, KernelError> {
         pass(&self.execute_gate).await;
-        record(&self.log, "execute");
+        record(&self.log, &format!("execute {code}"));
         let next = self.scripts.lock().expect("scripts").pop_front();
         let (id, events) = next.expect("a scripted run");
         for event in events {
@@ -204,6 +208,7 @@ impl KernelClient for ScriptedKernel {
     }
 
     fn messages(&mut self) -> Option<mpsc::Receiver<KernelEvent>> {
+        std::thread::sleep(self.messages_take);
         self.receiver.get_mut().expect("receiver").take()
     }
 }

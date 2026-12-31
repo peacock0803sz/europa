@@ -70,15 +70,17 @@ fn open(dir: &Path, notebook: Notebook) -> (Driver<LocalBackend>, PathBuf) {
 async fn real_kernel_runs_two_cells() {
     let dir = case_dir("real-two-cells");
     let slow = "import time\nfor i in range(3):\n    print(i, flush=True)\n    time.sleep(0.5)";
+    // The cells run in the directory of the notebook.
+    let second = "import os\nprint(\"second\", os.path.exists(\"live.ipynb\"))";
     let notebook = common::notebook(&[
         common::code_cell(slow, None, &[]),
-        common::code_cell("print(\"second\")", None, &[]),
+        common::code_cell(second, None, &[]),
     ]);
     let (mut driver, path) = open(&dir, notebook);
     let before = contents(&dir, &path);
 
     let frames = frames_until(&mut driver, |rows| {
-        shows(rows, "second")
+        shows(rows, "second True")
             && border(rows, 1).contains(" done ")
             && border(rows, 2).contains(" done ")
     })
