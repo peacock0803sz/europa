@@ -118,6 +118,9 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     watch(input, signals);
     let end = runtime.block_on(run_loop(&mut terminal, &mut driver));
     ratatui::restore();
+    // Restoring leaves the cursor hidden until the terminal is dropped, and the
+    // kernel can take seconds to end.
+    let _ = terminal.show_cursor();
     let (interrupt, code) = match end {
         Turn::Quit { interrupt } => (interrupt, ExitCode::SUCCESS),
         // The signal thread has killed the kernels, so nothing is waited for.
