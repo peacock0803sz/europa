@@ -5,6 +5,7 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use europa_core::{Background, CellExecState, PythonSource, RenderOptions};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 
 use crate::message::Message;
 use crate::tests::common::{self, halfblocks, rows_of};
@@ -686,6 +687,36 @@ fn selected_cell_snapshot() {
     let (mut viewer, mut recorder) = common::open(&notebook, 40, 12);
     apply(&mut viewer, &mut recorder, crate::viewer::Key::NextCell);
     insta::assert_snapshot!("selected_cell", common::frame(&viewer, &notebook));
+}
+
+/// The lines above the status line that are reversed, and whether all of the
+/// columns of each are.
+fn reversed_rows(screen: &Screen<'_>) -> Vec<(u16, bool)> {
+    let (columns, rows) = (screen.viewer.columns, screen.viewer.rows);
+    let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
+    crate::viewer_view::view(screen, &mut buf, &mut halfblocks());
+    let reversed = |x, y| buf[(x, y)].modifier.contains(Modifier::REVERSED);
+    (0..rows - 1)
+        .filter(|&y| (0..columns).any(|x| reversed(x, y)))
+        .map(|y| (y, (0..columns).all(|x| reversed(x, y))))
+        .collect()
+}
+
+#[test]
+fn only_the_border_of_the_selected_cell_is_reversed() {
+    let notebook = common::notebook(&[
+        common::code_cell("x = 1\n", Some(1), &[]),
+        common::markdown_cell("# T\n"),
+        common::raw_cell("r\n"),
+    ]);
+    let (mut viewer, mut recorder) = common::open(&notebook, 40, 12);
+    for border in [0, 2, 4] {
+        assert_eq!(
+            reversed_rows(&common::screen(&viewer, &notebook)),
+            [(border, true)]
+        );
+        apply(&mut viewer, &mut recorder, crate::viewer::Key::NextCell);
+    }
 }
 
 /// A message of 31 lines for a terminal of `columns` by `rows`.

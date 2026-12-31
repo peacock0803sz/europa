@@ -191,9 +191,12 @@ fn draw_cells(screen: &Screen<'_>, area: Rect, buf: &mut Buffer, renderer: &mut 
         };
         crate::cell_view::draw_cell(buf, area, cell, outputs, scroll, renderer);
         // The mark goes over the border line when the frame is drawn, so that
-        // moving the selection draws no cell again.
+        // moving the selection draws no cell again. The border is reversed
+        // besides, which stands out in the colors of any terminal.
         if index == viewer.selected && scroll == 0 {
             buf.set_stringn(area.x, area.y, ">>", usize::from(area.width), Style::new());
+            let border = Rect { height: 1, ..area };
+            buf.set_style(border, Style::new().add_modifier(Modifier::REVERSED));
         }
     }
     if viewer.cell_count == 0 && area.height >= 1 {

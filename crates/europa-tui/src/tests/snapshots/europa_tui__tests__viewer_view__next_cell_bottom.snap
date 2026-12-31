@@ -49,7 +49,7 @@ Buffer {
     ],
     styles: [
         x: 0, y: 0, fg: Reset, bg: Reset, modifier: NONE,
-        x: 0, y: 7, fg: Reset, bg: Reset, modifier: BOLD,
+        x: 0, y: 7, fg: Reset, bg: Reset, modifier: BOLD | REVERSED,
         x: 0, y: 8, fg: Reset, bg: Reset, modifier: NONE,
         x: 4, y: 8, fg: Indexed(6), bg: Reset, modifier: NONE,
         x: 5, y: 8, fg: Reset, bg: Reset, modifier: NONE,
