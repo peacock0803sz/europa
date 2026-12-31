@@ -12,7 +12,7 @@
 //!   correlation entry and never leaks into a later run of the same cell.
 //! - A clear fires only when the same run next adds an output. A run that ends
 //!   while a clear is still pending keeps its outputs: the clear is dropped
-//!   with the correlation entry and never fires.
+//!   then and never fires.
 //! - `\r` rebuilds only the last line. A trailing `\r` stays in the text until
 //!   the next chunk shows whether it ends the line or overwrites it, which
 //!   keeps the result independent of how the text is chunked.
@@ -31,9 +31,9 @@
 //!   do.
 //! - A message whose parent has no correlation entry changes nothing, not even
 //!   outputs in other cells, because without the entry nothing ties it to a
-//!   run of this notebook. A run whose reply and idle status have both arrived
-//!   has no entry either, so, unlike in Jupyter, updates that a background
-//!   thread sends after that are dropped.
+//!   run of this notebook. The entry outlives the run, so, as in Jupyter, what
+//!   a thread or a child process sends after that still counts, until the cell
+//!   runs again.
 //! - Outputs bound to a display id before an [`ExecEvent::Reset`] are not
 //!   replaced afterwards. JupyterLab also forgets display ids on a restart,
 //!   but keeps them across an interrupt, since the kernel and its display

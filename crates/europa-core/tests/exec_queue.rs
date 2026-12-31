@@ -308,7 +308,7 @@ fn deleting_cells_clears_queue_results_and_links() {
     assert_eq!(apply(&mut state, remove("c1")), Applied::default());
     assert_eq!(state.state("c1"), CellExecState::Idle);
 
-    // Deleting a finished cell also drops its idle-wait link.
+    // Deleting a finished cell also drops the link of its run.
     let mut state = ExecState::default();
     let _ = apply(&mut state, enqueue("c1"));
     let _ = apply(&mut state, sent("c1", "m1"));

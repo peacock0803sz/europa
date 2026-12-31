@@ -134,7 +134,7 @@ pub fn start(exec: &mut ExecState, cell: &str, msg: &str) {
     });
 }
 
-/// End the run of `msg` the way a kernel does, which drops its correlation.
+/// End the run of `msg` the way a kernel does.
 pub fn finish(exec: &mut ExecState, msg: &str) {
     let _ = exec.apply(ExecEvent::Reply {
         parent: MsgId::new(msg),

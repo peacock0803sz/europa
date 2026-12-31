@@ -340,6 +340,25 @@ fn output_that_the_reply_overtook_stays_out_of_a_rerun() {
 }
 
 #[test]
+fn output_that_arrives_after_a_cell_ended_is_drawn() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    for msg in [
+        common::sent("m1"),
+        common::reply("m1", ReplyStatus::Ok),
+        common::idle("m1"),
+    ] {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+    }
+    let _ = settled(&mut session, &mut painter);
+    let late = common::kernel_stream("m1", "late\n");
+    assert_eq!(update(&mut session, late, &mut painter), []);
+    assert_eq!(result(&session, 0), (1, None));
+    assert_eq!(state(&session, 0), CellExecState::Done);
+    assert_eq!(settled(&mut session, &mut painter), [0]);
+}
+
+#[test]
 fn live_output_snapshot() {
     let notebook = code(&["for i in range(5):\n    print(i)", "x"]);
     let (mut session, mut painter) = common::session(notebook, 80, 12);

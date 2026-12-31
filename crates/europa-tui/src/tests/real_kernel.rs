@@ -95,6 +95,24 @@ async fn real_kernel_runs_two_cells() {
     assert_eq!(contents(&dir, &path), before);
 }
 
+/// What a child process writes goes through a thread of ipykernel, which can
+/// send it after the cell has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Python with ipykernel"]
+async fn real_kernel_output_after_the_cell_ended_is_shown() {
+    let dir = case_dir("real-late-output");
+    let child = "import subprocess\nsubprocess.Popen(['sh', '-c', 'echo first; sleep 0.5; echo second'])\nNone";
+    let notebook = common::notebook(&[
+        common::code_cell(child, None, &[]),
+        common::code_cell("1 + 1", None, &[]),
+    ]);
+    let (mut driver, _) = open(&dir, notebook);
+    let frames = frames_until(&mut driver, |rows| shows(rows, "second")).await;
+    let last = frames.last().expect("a frame");
+    assert!(shows(last, "first"), "{last:?}");
+    assert!(border(last, 1).contains(" done "), "{last:?}");
+}
+
 /// Set for the child of [`real_kernel_is_gone_after_a_panic`], to the place
 /// it panics at.
 const PANIC_PROBE: &str = "EUROPA_TUI_PANIC_PROBE";

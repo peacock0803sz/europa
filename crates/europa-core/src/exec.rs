@@ -7,18 +7,20 @@
 //! [`ExecEvent::Sent`]. This keeps the creation of message ids and IO outside
 //! the transition, so the same event sequence always yields the same state.
 //! Pending clears are the exception: [`crate::apply_iopub`] records and ends
-//! them, and events only drop them together with their correlation entries.
+//! them, and events only drop them, when their run ends or together with their
+//! correlation entries.
 //!
 //! A failed or aborted run takes the rest of the queue with it: nothing is
 //! promoted, and the cancelled cells are reported in [`Applied::cancelled`].
 //!
 //! Cell status is derived from queue, running slot, and results rather than
-//! stored per cell. A correlation entry is kept until both `execute_reply` and
-//! `status: idle` have been observed for its message id, in either order, so
-//! late outputs still map to their original cell. [`ExecEvent::Reset`],
-//! [`ExecEvent::RemoveCell`] and the [`ExecEvent::Sent`] of the cell's next run
-//! drop entries early, so outputs arriving after them are not mapped. Send
-//! failures and lost kernels are recovered by the caller with
+//! stored per cell. A correlation entry outlives its run, because output can
+//! arrive after both `execute_reply` and `status: idle`: ipykernel sends what
+//! child processes and C code write from a thread of its own, and a thread of
+//! the cell can print at any time. Such output still maps to its original cell.
+//! [`ExecEvent::Reset`], [`ExecEvent::RemoveCell`] and the [`ExecEvent::Sent`]
+//! of the cell's next run drop the entry, so outputs arriving after them are
+//! not mapped. Send failures and lost kernels are recovered by the caller with
 //! [`ExecEvent::Reset`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -285,8 +287,8 @@ pub enum ExecEvent {
     /// Ignored when `parent` is not the running cell's message id;
     /// [`Applied::cell`] is then `None`, so callers can log the unknown id.
     ///
-    /// When it drops the correlation entry, it drops the pending clear for the
-    /// same id too.
+    /// Keeps the correlation entry. When `status: idle` came first, the run
+    /// ends here and its pending clear is dropped.
     Reply {
         /// Parent message id of the reply.
         parent: MsgId,
@@ -310,10 +312,9 @@ pub enum ExecEvent {
     },
     /// `status: idle` arrived on iopub.
     ///
-    /// For the running cell's message id this only marks idle as seen and
-    /// keeps the correlation entry until `Reply`; for a finished cell it drops
-    /// the entry and its pending clear. Ignored when `parent` has no
-    /// correlation entry.
+    /// For the running cell's message id this only marks idle as seen; for a
+    /// finished cell the run ends here and its pending clear is dropped. Keeps
+    /// the correlation entry either way. Ignored when `parent` has none.
     Idle {
         /// Parent message id of the idle status.
         parent: MsgId,
@@ -448,7 +449,6 @@ impl ExecState {
                 // cell that was also waiting for a rerun keeps its error.
                 self.results.insert(running.cell_id.clone(), outcome);
                 if running.idle_seen {
-                    self.correlation.remove(&parent);
                     self.pending_clear.remove(&parent);
                 }
                 Applied {
@@ -499,7 +499,6 @@ impl ExecState {
                     }
                     return Applied::default();
                 }
-                self.correlation.remove(&parent);
                 self.pending_clear.remove(&parent);
                 Applied::default()
             }
@@ -593,7 +592,7 @@ impl ExecState {
     /// Whether the run with this parent id received `clear_output(wait=true)`
     /// and has not cleared its outputs yet.
     ///
-    /// The pending state also ends, without clearing, when the run's
+    /// The pending state also ends, without clearing, when the run ends or its
     /// correlation entry is dropped.
     #[must_use]
     pub fn is_clear_pending(&self, parent: &MsgId) -> bool {
