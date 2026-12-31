@@ -231,9 +231,12 @@ async fn keys_are_read_before_the_events_of_the_kernel() {
     for n in 0..2500 {
         kernel.send(stream("m1", &format!("{n}\n"))).expect("read");
     }
-    press(&input, 'j');
-    assert_eq!(turn(&mut driver).await, Turn::Draw);
-    assert_eq!(output(&driver), "");
+    // Often enough that reading the channels in a random order shows.
+    for _ in 0..20 {
+        press(&input, 'j');
+        assert_eq!(turn(&mut driver).await, Turn::Draw);
+        assert_eq!(output(&driver), "");
+    }
 
     let mut applied = Vec::new();
     let mut lines = 0;
