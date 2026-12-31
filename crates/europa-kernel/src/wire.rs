@@ -128,10 +128,8 @@ pub(crate) fn decode(frames: &[Vec<u8>], key: &[u8]) -> Result<WireMessage, Deco
                 .map_err(|error| DecodeError::Malformed(error.to_string()))?,
         )
     };
-    let metadata: serde_json::Value = serde_json::from_slice(metadata_bytes)
-        .map_err(|error| DecodeError::Malformed(error.to_string()))?;
-    let content: serde_json::Value = serde_json::from_slice(content_bytes)
-        .map_err(|error| DecodeError::Malformed(error.to_string()))?;
+    let metadata = read_json(metadata_bytes)?;
+    let content = read_json(content_bytes)?;
     Ok(WireMessage {
         identities: frames[..marker].to_vec(),
         header,
@@ -140,6 +138,16 @@ pub(crate) fn decode(frames: &[Vec<u8>], key: &[u8]) -> Result<WireMessage, Deco
         content,
         buffers,
     })
+}
+
+/// Parse JSON, reading bytes that are not UTF-8 as `U+FFFD`.
+///
+/// ipykernel writes a surrogate escape in a Python string, such as the name
+/// of a file that is not UTF-8, as the byte it stands for. Refusing the
+/// message would lose the output, or the reply that ends the cell.
+fn read_json(bytes: &[u8]) -> Result<serde_json::Value, DecodeError> {
+    serde_json::from_str(&String::from_utf8_lossy(bytes))
+        .map_err(|error| DecodeError::Malformed(error.to_string()))
 }
 
 /// Decode lowercase or uppercase hex into bytes.
@@ -324,6 +332,25 @@ mod tests {
         let byte = frames[content_at][0];
         frames[content_at][0] = byte.wrapping_add(1);
         assert_eq!(decode(&frames, key), Err(DecodeError::BadSignature));
+    }
+
+    #[test]
+    fn replaces_bytes_that_are_not_utf8() {
+        let key = b"secret";
+        let mut frames = encode(&sample(), key);
+        let signature_at = sample().identities.len() + 1;
+        // What ipykernel sends for `raise ValueError('\udcff')`.
+        frames[signature_at + 4] = b"{\"status\": \"error\", \"evalue\": \"\xff\"}".to_vec();
+        let parts: Vec<&[u8]> = frames[signature_at + 1..signature_at + 5]
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        frames[signature_at] = sign(key, &parts).into_bytes();
+        let message = decode(&frames, key).expect("reads");
+        assert_eq!(
+            message.content,
+            serde_json::json!({"status": "error", "evalue": "\u{fffd}"})
+        );
     }
 
     #[test]
