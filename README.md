@@ -34,9 +34,11 @@ a notebook that cannot be parsed, 66 for a file that cannot be read, 74 for
 a terminal that cannot be used, 101 for a panic, 129 for SIGHUP, 130 for
 SIGINT and 143 for SIGTERM.
 
-One cell is selected, and its border line starts with `>>`. The status line
-shows the file name, the state of the kernel and where its Python came from,
-the number of the selected cell and the range of cells on screen.
+One cell is selected. Its border line is in reversed colors and starts with
+`>>`, and stays on the first line of the screen while the cell scrolls under
+it. The status line shows the file name, the state of the kernel and where its
+Python came from, the number of the selected cell and the range of cells on
+screen.
 
 | Keys | Action |
 |------|--------|
