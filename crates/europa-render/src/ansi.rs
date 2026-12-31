@@ -61,18 +61,47 @@ pub(crate) fn parse(body: &str) -> Vec<Vec<StyledSpan>> {
 /// `style` and leaving in it the style the line ends in.
 pub(crate) fn parse_line(line: &str, style: &mut Style) -> Vec<StyledSpan> {
     let mut runs: Vec<StyledSpan> = Vec::new();
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => escape(&mut chars, style),
-            // C1 controls such as U+009B are dropped like the other controls
-            // instead of starting a sequence: UTF-8 terminals mostly ignore
-            // them and kernels do not send them.
-            c if c.is_control() && c != '\t' => {}
-            c => push(&mut runs, c, *style),
+    let mut visible = Visible::new(line, *style);
+    for (c, style) in visible.by_ref() {
+        push(&mut runs, c, style);
+    }
+    *style = visible.style;
+    runs
+}
+
+/// The visible characters of one line without a newline, each with its style.
+pub(crate) struct Visible<'a> {
+    chars: Input<'a>,
+    /// The style after the characters read so far. Once all are read, it is
+    /// the one the line ends in.
+    pub(crate) style: Style,
+}
+
+impl<'a> Visible<'a> {
+    /// Read `line`, which starts in `style`.
+    pub(crate) fn new(line: &'a str, style: Style) -> Self {
+        Self {
+            chars: line.chars().peekable(),
+            style,
         }
     }
-    runs
+}
+
+impl Iterator for Visible<'_> {
+    type Item = (char, Style);
+
+    fn next(&mut self) -> Option<(char, Style)> {
+        loop {
+            match self.chars.next()? {
+                '\u{1b}' => escape(&mut self.chars, &mut self.style),
+                // C1 controls such as U+009B are dropped like the other
+                // controls instead of starting a sequence: UTF-8 terminals
+                // mostly ignore them and kernels do not send them.
+                c if c.is_control() && c != '\t' => {}
+                c => return Some((c, self.style)),
+            }
+        }
+    }
 }
 
 fn push(runs: &mut Vec<StyledSpan>, c: char, style: Style) {

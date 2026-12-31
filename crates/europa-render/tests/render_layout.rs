@@ -475,6 +475,19 @@ fn long_outputs() -> Vec<(&'static str, Vec<Output>)> {
          \u{7}bell\u{1b}]0;title\u{7}after\u{0}\u{1}\n",
         "x".repeat(90)
     );
+    // Counted without the segmentation, except the lines whose characters join.
+    let wide: String = (1..=300)
+        .map(|n| match n % 5 {
+            0 => format!("\u{1b}[3{}m{n}\n", n % 8),
+            1 => format!(
+                "{n}\t{}\u{1b}[1m{n}\n",
+                "\u{5b66}\u{7fd2}\u{4e2d}".repeat(20)
+            ),
+            2 => format!("\u{2588}\u{2588} {n} \u{1f680}\n"),
+            3 => format!("{n} \u{304b}\u{3099}\u{2764}\u{fe0f}\u{1b}[0m\n"),
+            _ => format!("\u{1b}[32mINFO\u{1b}[0m {}\n", "message ".repeat(12)),
+        })
+        .collect();
     let image = common::display(&format!(
         r#"{{"image/png":"{}"}}"#,
         common::b64(&common::png(40, 40))
@@ -483,6 +496,7 @@ fn long_outputs() -> Vec<(&'static str, Vec<Output>)> {
         ("numbered", vec![stdout(&numbered(500))]),
         ("styles that carry over", vec![stdout(&colored)]),
         ("mixed text", vec![stdout(&block.repeat(20))]),
+        ("wide and colored", vec![stdout(&wide)]),
         (
             "no newline at the end",
             vec![stdout(&(numbered(30) + "tail without newline"))],
@@ -533,26 +547,47 @@ fn the_line_limit_keeps_exactly_what_it_would_keep_from_the_whole_output() {
     }
 }
 
-/// Prints how long the longest output of the specification takes, and checks
-/// the limit on a release build. Run it with
+/// Prints how long the longest output of the specification takes, for the
+/// kinds of lines that programs print most, and checks the limits on a release
+/// build. Run it with
 /// `cargo test --release -p europa-render --test render_layout -- --ignored bench_long_stream --nocapture`.
 #[test]
 #[ignore]
 fn bench_long_stream() {
-    let outputs = [stdout(&numbered(100_000))];
-    let mut best = std::time::Duration::MAX;
-    // The first round warms up and does not count.
-    for round in 0..6 {
-        let start = std::time::Instant::now();
-        let cell = render_outputs(&outputs, &opts(80));
-        let took = start.elapsed();
-        assert_eq!(cell.lines.len(), 200);
-        if round > 0 {
-            best = best.min(took);
+    let japanese = "\u{30e2}\u{30c7}\u{30eb}\u{3092}\u{5b66}\u{7fd2}\u{4e2d}\u{3067}\u{3059}";
+    // The time each may take, in milliseconds.
+    let lines: [(&str, u64, String); 6] = [
+        ("plain", 20, "line".to_owned()),
+        ("colored", 50, "\u{1b}[32mINFO\u{1b}[0m step".to_owned()),
+        ("tabs", 50, "a\tb\tc".to_owned()),
+        ("Japanese", 50, japanese.to_owned()),
+        ("wrapped Japanese", 100, japanese.repeat(6)),
+        (
+            "wrapped and colored",
+            100,
+            format!("\u{1b}[32mINFO\u{1b}[0m {}", "message ".repeat(12)),
+        ),
+    ];
+    for (name, limit, line) in lines {
+        let body: String = (0..100_000).map(|n| format!("{line} {n}\n")).collect();
+        let outputs = [stdout(&body)];
+        let mut best = std::time::Duration::MAX;
+        // The first round warms up and does not count.
+        for round in 0..6 {
+            let start = std::time::Instant::now();
+            let cell = render_outputs(&outputs, &opts(80));
+            let took = start.elapsed();
+            assert_eq!(cell.lines.len(), 200);
+            if round > 0 {
+                best = best.min(took);
+            }
         }
-    }
-    println!("100000 lines: {best:?}");
-    if !cfg!(debug_assertions) {
-        assert!(best <= std::time::Duration::from_millis(20), "{best:?}");
+        println!("100000 lines, {name}: {best:?}");
+        if !cfg!(debug_assertions) {
+            assert!(
+                best <= std::time::Duration::from_millis(limit),
+                "{name}: {best:?}"
+            );
+        }
     }
 }

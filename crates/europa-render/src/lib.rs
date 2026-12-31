@@ -261,8 +261,8 @@ pub fn decode_image(outputs: &[Output], slot: &ImageSlot) -> Option<DecodedImage
 ///
 /// Lines are counted as they arrive instead of being all held, so the lines
 /// it keeps stay in proportion to the limit however long the output is. The
-/// lines of a body that neither end can show are counted without being built;
-/// those of other units are all built before they reach it.
+/// lines of a body that neither end can show are counted, for most text without
+/// being built; those of other units are all built before they reach it.
 struct Collector {
     max: usize,
     width: NonZeroU16,
@@ -341,14 +341,18 @@ impl Collector {
         }
     }
 
-    /// The number of display lines that `line` wraps into, without building
-    /// them when each of its characters takes one column.
+    /// The number of display lines that `line` wraps into. They are only built
+    /// when [`wrap::count`] has no answer.
     fn count_rows(&self, line: &str, style: &mut Style) -> usize {
         if line.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
-            line.len().div_ceil(usize::from(self.width.get())).max(1)
-        } else {
-            wrap::wrap(&ansi::parse_line(line, style), self.width).len()
+            return line.len().div_ceil(usize::from(self.width.get())).max(1);
         }
+        let mut visible = ansi::Visible::new(line, *style);
+        if let Some(rows) = wrap::count(visible.by_ref().map(|(c, _)| c), self.width) {
+            *style = visible.style;
+            return rows;
+        }
+        wrap::wrap(&ansi::parse_line(line, style), self.width).len()
     }
 
     /// Keeps room for an image: empty lines for a terminal to draw over.

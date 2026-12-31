@@ -287,17 +287,33 @@ async fn a_change_that_missed_a_frame_is_drawn_in_the_next_one() {
 }
 
 /// The number of output lines the drawn first cell holds, counted from the
-/// last one, which is `n` for the line after `0` to `n - 1`.
+/// last one, which ends in `n` for the line after `0` to `n - 1`.
 fn shown_lines(driver: &Driver<ScriptedBackend>) -> usize {
     let shown = driver.session().viewer.visible.get(&0).expect("visible");
     let last = shown.cell.lines.last().expect("a line");
     let text: String = last.spans.iter().map(|span| span.text.as_str()).collect();
-    text.trim().parse::<usize>().map_or(0, |n| n + 1)
+    let number = text.trim().rsplit(' ').next().unwrap_or_default();
+    number.parse::<usize>().map_or(0, |n| n + 1)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for release builds"]
 async fn bench_live() {
+    for (name, prefix) in [
+        ("plain", ""),
+        ("colored", "\u{1b}[32mINFO\u{1b}[0m step "),
+        ("Japanese", "\u{5b66}\u{7fd2}\u{4e2d}\u{3067}\u{3059} "),
+    ] {
+        let (key, output) = measure_live(prefix).await;
+        println!("{name}: key to frame at most {key:?}, output to frame at most {output:?}");
+        assert!(key <= Duration::from_millis(100), "{name}: {key:?}");
+        assert!(output <= Duration::from_millis(100), "{name}: {output:?}");
+    }
+}
+
+/// The longest times from a key to its frame and from an output to its frame
+/// while a cell writes lines of `prefix` and a number without pause.
+async fn measure_live(prefix: &'static str) -> (Duration, Duration) {
     const LINES: usize = 100_000;
     const BATCH: usize = 1000;
     let log = Log::default();
@@ -312,7 +328,9 @@ async fn bench_live() {
                 .expect("batches")
                 .push((start + BATCH, Instant::now()));
             for n in start..start + BATCH {
-                kernel.send(stream("m1", &format!("{n}\n"))).expect("read");
+                kernel
+                    .send(stream("m1", &format!("{prefix}{n}\n")))
+                    .expect("read");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -363,13 +381,8 @@ async fn bench_live() {
     stop.store(true, Ordering::Relaxed);
     producer.join().expect("producer");
     typist.join().expect("typist");
-    println!("key to frame at most {worst_key:?}, output to frame at most {worst_output:?}");
     assert_eq!(output(&driver).lines().count(), LINES);
-    assert!(worst_key <= Duration::from_millis(100), "{worst_key:?}");
-    assert!(
-        worst_output <= Duration::from_millis(100),
-        "{worst_output:?}"
-    );
+    (worst_key, worst_output)
 }
 
 #[tokio::test]
