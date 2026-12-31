@@ -9,6 +9,8 @@ use europa_core::{Style, StyledSpan};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::ansi::Visible;
+
 /// Columns between tab stops.
 const TAB_STOP: usize = 8;
 
@@ -50,28 +52,36 @@ pub(crate) fn wrap(runs: &[StyledSpan], width: NonZeroU16) -> Vec<Vec<StyledSpan
     lines.finish()
 }
 
-/// The number of display lines that [`wrap`] breaks a logical line of these
-/// characters into, found without building them.
+/// The number of display lines that [`wrap`] breaks a logical line into, found
+/// by reading it to its end without building them.
 ///
 /// `None` when one of the characters is not known to be a cluster of its own.
 /// It may join the ones beside it, which only the segmentation in [`wrap`]
 /// tells.
-pub(crate) fn count(chars: impl Iterator<Item = char>, width: NonZeroU16) -> Option<usize> {
+pub(crate) fn count(line: &mut Visible<'_>, width: NonZeroU16) -> Option<usize> {
     let mut room = Room::new(width);
     let mut lines = 1;
     let mut column = 0;
-    for c in chars {
-        if c == '\t' {
-            let spaces = TAB_STOP - column % TAB_STOP;
-            for _ in 0..spaces {
-                lines += usize::from(room.take(1));
+    while let Some((c, _)) = line.next() {
+        let columns = match c {
+            // Most text is ASCII, of which a whole stretch takes one step.
+            ' '..='~' => {
+                let ascii = 1 + line.skip_ascii();
+                lines += room.take_each(ascii);
+                ascii
             }
-            column += spaces;
-        } else {
-            let columns = columns_alone(c)?;
-            lines += usize::from(room.take(columns));
-            column += columns;
-        }
+            '\t' => {
+                let spaces = TAB_STOP - column % TAB_STOP;
+                lines += room.take_each(spaces);
+                spaces
+            }
+            c => {
+                let columns = columns_alone(c)?;
+                lines += usize::from(room.take(columns));
+                columns
+            }
+        };
+        column += columns;
     }
     Some(lines)
 }
@@ -151,6 +161,20 @@ impl Room {
         self.used += columns;
         starts_line
     }
+
+    /// Take `count` clusters of one column each, and return how many display
+    /// lines they start.
+    fn take_each(&mut self, count: usize) -> usize {
+        let free = self.width.saturating_sub(self.used);
+        if count <= free {
+            self.used += count;
+            return 0;
+        }
+        let rest = count - free;
+        let lines = rest.div_ceil(self.width);
+        self.used = rest - (lines - 1) * self.width;
+        lines
+    }
 }
 
 struct Lines {
@@ -227,7 +251,8 @@ mod tests {
                 for width in 1..=10 {
                     let width = NonZeroU16::new(width).expect("non-zero");
                     let built = wrap(std::slice::from_ref(&run), width).len();
-                    assert_eq!(count(line.chars(), width), Some(built), "{line:?} {width}");
+                    let counted = count(&mut Visible::new(line, Style::default()), width);
+                    assert_eq!(counted, Some(built), "{line:?} {width}");
                 }
             }
             let longer = |line: &String| alphabet.map(|c| format!("{line}{c}"));
@@ -246,7 +271,8 @@ mod tests {
             "\u{1f44b}\u{1f3fd}",
             "\u{1f1ef}\u{1f1f5}",
         ] {
-            assert_eq!(count(line.chars(), width), None, "{line:?}");
+            let counted = count(&mut Visible::new(line, Style::default()), width);
+            assert_eq!(counted, None, "{line:?}");
         }
     }
 }

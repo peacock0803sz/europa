@@ -344,11 +344,8 @@ impl Collector {
     /// The number of display lines that `line` wraps into. They are only built
     /// when [`wrap::count`] has no answer.
     fn count_rows(&self, line: &str, style: &mut Style) -> usize {
-        if line.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
-            return line.len().div_ceil(usize::from(self.width.get())).max(1);
-        }
         let mut visible = ansi::Visible::new(line, *style);
-        if let Some(rows) = wrap::count(visible.by_ref().map(|(c, _)| c), self.width) {
+        if let Some(rows) = wrap::count(&mut visible, self.width) {
             *style = visible.style;
             return rows;
         }
