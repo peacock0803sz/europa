@@ -164,7 +164,12 @@ pub(crate) fn signal_group(pid: u32, signal: i32) {
 
 /// Start a command on a watcher thread, for tests, probes, and kernels.
 ///
-/// The command starts in `cwd`, or in the current directory without one.
+/// The command starts in `cwd`, or in the current directory without one, and in
+/// a session of its own, whose process group has the pid of the child. In the
+/// session of Europa, a program that a cell starts could open the terminal that
+/// Europa draws on: `git` asking for a password would write over the screen and
+/// be stopped for reading, together with the kernel, and an interactive shell
+/// would take the terminal away.
 ///
 /// Spawning and `wait` run on the same watcher thread, which lives until
 /// the child ends, so a Linux death signal fires only when Europa itself
@@ -202,11 +207,20 @@ pub(crate) fn spawn_command(
         command.stdin(Stdio::null());
         command.stdout(Stdio::null());
         command.stderr(Stdio::piped());
-        command.process_group(0);
         if std::env::var_os(NO_JPY_PARENT_PID).is_some() {
             command.env_remove("JPY_PARENT_PID");
         } else {
             command.env("JPY_PARENT_PID", parent_pid.to_string());
+        }
+        // SAFETY: runs after `fork` in the child. It only calls the raw system
+        // call wrapper `setsid` and allocates nothing.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
         #[cfg(target_os = "linux")]
         // SAFETY: runs after `fork` in the child. It only calls the raw
@@ -361,6 +375,20 @@ mod tests {
             watched.wait_exit(Duration::from_secs(5)).await,
             Some(ProcessExit::Signal(9))
         );
+    }
+
+    #[tokio::test]
+    async fn a_child_is_in_a_session_of_its_own() {
+        let watched = spawn_command(
+            Path::new("/bin/sh"),
+            &[OsStr::new("-c"), OsStr::new("sleep 30")],
+            None,
+        )
+        .expect("spawns");
+        // SAFETY: `getsid` only asks for a session and touches no memory.
+        let (own, child) = unsafe { (libc::getsid(0), libc::getsid(watched.pid as i32)) };
+        // A system may answer -1 for a process of another session.
+        assert_ne!(child, own);
     }
 
     /// Wait up to five seconds for `pid` to vanish.
