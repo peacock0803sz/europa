@@ -17,8 +17,8 @@ cargo install --git https://github.com/peacock0803sz/europa europa-tui
 
 Building needs a C compiler (gcc or clang), because the syntax highlighting
 links the C code of tree-sitter and its Python grammar statically into the
-binary. Nothing besides the binary is needed at run time. The devShell of
-`nix develop` includes a C compiler.
+binary. The devShell of `nix develop` includes one. Viewing a notebook needs
+nothing besides the binary; running its cells needs a Python with `ipykernel`.
 
 ## Usage
 
@@ -73,8 +73,8 @@ environment of the kernel, such as a `.venv`. Use `%pip` instead.
 
 A message that does not fit on one line, such as a failed search, takes the
 place of the cells. `j` and `k` scroll it, and `q` or `Esc` closes it.
-`Ctrl-C` quits even then. Quitting during a run interrupts the cell and waits
-for the kernel to exit.
+`Ctrl-C` quits even then. Quitting during a run interrupts the cell and gives
+the kernel 5 seconds to exit before it is killed.
 
 At startup the terminal is asked for its background color in the same
 single query as the graphics protocol. When it answers, light or dark
@@ -128,8 +128,10 @@ python = "/home/me/proj/.venv/bin/python"
 ```
 
 The file is read again for every search, so a mistake in it can be fixed while
-Europa runs. A file that cannot be used stops the search and says why. `~` and
-variables in the path are not expanded.
+Europa runs. Once a search has found a Python, that one is used until Europa
+ends, and a later change to the file only counts the next time Europa starts.
+A file that cannot be used stops the search and says why. `~` and variables in
+the path are not expanded.
 
 ## Images
 
