@@ -389,7 +389,10 @@ async fn measure_live(prefix: &'static str) -> (Duration, Duration) {
 async fn a_lost_input_a_signal_and_q_end_the_loop() {
     let quit = Turn::Quit { interrupt: false };
     for (end, expected) in [
-        (Event::InputFailed, Turn::InputLost),
+        (
+            Event::InputFailed(std::io::Error::other("gone")),
+            Turn::InputLost("gone".to_owned()),
+        ),
         (Event::Signal(15), Turn::Signal(15)),
     ] {
         let backend = Arc::new(ScriptedBackend::new(&Log::default()));

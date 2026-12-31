@@ -27,7 +27,7 @@ pub(crate) enum Event {
     /// The terminal reported something.
     Terminal(event::Event),
     /// The terminal can no longer be read.
-    InputFailed,
+    InputFailed(std::io::Error),
     /// A signal asks the program to end.
     Signal(i32),
     /// An effect ended.
@@ -35,7 +35,7 @@ pub(crate) enum Event {
 }
 
 /// What the loop does after a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Turn {
     /// Draw a frame, and report its end with [`Driver::drew`].
     Draw,
@@ -48,8 +48,8 @@ pub(crate) enum Turn {
     },
     /// A signal ends the program.
     Signal(i32),
-    /// The input can no longer be read.
-    InputLost,
+    /// The terminal can no longer be used, for this reason.
+    InputLost(String),
 }
 
 /// When the next frame of new output may be drawn.
@@ -208,7 +208,7 @@ impl<B: Backend> Driver<B> {
             }
             Event::Terminal(_) => return None,
             Event::Done(msg) => msg,
-            Event::InputFailed => return Some(Turn::InputLost),
+            Event::InputFailed(error) => return Some(Turn::InputLost(error.to_string())),
             Event::Signal(number) => return Some(Turn::Signal(number)),
         };
         self.apply(msg)

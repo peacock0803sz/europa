@@ -1,7 +1,7 @@
 //! Startup, the threads that read the terminal and the signals, and drawing.
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -83,18 +83,18 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     crate::panic_hook::install();
     let mut terminal = match ratatui::try_init() {
         Ok(terminal) => terminal,
-        Err(_) => {
-            ratatui::restore();
-            return ExitCode::from(EX_IOERR);
+        Err(error) => {
+            let _ = ratatui::try_restore();
+            return unusable(&error);
         }
     };
     // Asks the terminal before the input thread starts reading from it.
     let mut images = ImageRenderer::new(ImageProtocolChoice::Auto);
     let size = match terminal.size() {
         Ok(size) => size,
-        Err(_) => {
-            ratatui::restore();
-            return ExitCode::from(EX_IOERR);
+        Err(error) => {
+            let _ = ratatui::try_restore();
+            return unusable(&error);
         }
     };
     let mut options =
@@ -130,12 +130,25 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Turn::Quit { interrupt } => (interrupt, ExitCode::SUCCESS),
         // The signal thread has killed the kernels, so nothing is waited for.
         Turn::Signal(number) => return signalled(number),
-        _ => (driver.interrupts(), ExitCode::from(EX_IOERR)),
+        Turn::InputLost(reason) => (driver.interrupts(), unusable(&reason)),
+        // The loop goes on after these.
+        Turn::Draw | Turn::Wait => (driver.interrupts(), ExitCode::from(EX_IOERR)),
     };
     match runtime.block_on(driver.stop(interrupt)) {
         Some(number) => signalled(number),
         None => code,
     }
+}
+
+/// Say on standard error why the terminal cannot be used, and return the exit
+/// code for that. The terminal has to be restored before.
+fn unusable(reason: &dyn std::fmt::Display) -> ExitCode {
+    // `eprintln!` panics when standard error is the terminal that is gone.
+    let _ = writeln!(
+        std::io::stderr(),
+        "europa: cannot use the terminal: {reason}"
+    );
+    ExitCode::from(EX_IOERR)
 }
 
 /// The exit code of a program that the signal `number` ended.
@@ -154,8 +167,8 @@ fn watch(input: UnboundedSender<Event>, mut signals: Signals) {
                     break;
                 }
             }
-            Err(_) => {
-                let _ = keys.send(Event::InputFailed);
+            Err(error) => {
+                let _ = keys.send(Event::InputFailed(error));
                 break;
             }
         }
@@ -173,19 +186,17 @@ fn watch(input: UnboundedSender<Event>, mut signals: Signals) {
 
 /// Turn the loop and draw its frames until one of its turns ends it.
 async fn run_loop<B: Backend>(terminal: &mut DefaultTerminal, driver: &mut Driver<B>) -> Turn {
-    let mut failures = 0;
+    let mut failed = false;
     loop {
         match driver.turn().await {
             Turn::Draw => {
                 let (screen, images) = driver.parts();
                 match draw_frame(terminal, &screen, images) {
-                    Ok(()) => failures = 0,
-                    Err(_) => failures += 1,
-                }
-                // A terminal that cannot be written ends the program like one
-                // that cannot be read.
-                if failures >= 2 {
-                    return Turn::InputLost;
+                    Ok(()) => failed = false,
+                    // The second time in a row. A terminal that cannot be written
+                    // ends the program like one that cannot be read.
+                    Err(error) if failed => return Turn::InputLost(error.to_string()),
+                    Err(_) => failed = true,
                 }
                 driver.drew(Instant::now());
             }
