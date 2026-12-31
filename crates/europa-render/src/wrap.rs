@@ -220,6 +220,7 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ansi::parse_line;
 
     #[test]
     fn characters_counted_alone_join_with_nothing() {
@@ -240,22 +241,28 @@ mod tests {
 
     #[test]
     fn counting_agrees_with_wrapping() {
-        let alphabet = ['a', '\u{3042}', '\t', '\u{e9}', '\u{1f680}'];
+        // The last two take no columns.
+        let alphabet = [
+            "a",
+            "\u{3042}",
+            "\t",
+            "\u{e9}",
+            "\u{1f680}",
+            "\u{8}",
+            "\u{1b}[1m",
+        ];
         let mut lines = vec![String::new()];
-        for _ in 0..=5 {
+        for _ in 0..=4 {
             for line in &lines {
-                let run = StyledSpan {
-                    text: line.clone(),
-                    style: Style::default(),
-                };
+                let runs = parse_line(line, &mut Style::default());
                 for width in 1..=10 {
                     let width = NonZeroU16::new(width).expect("non-zero");
-                    let built = wrap(std::slice::from_ref(&run), width).len();
+                    let built = wrap(&runs, width).len();
                     let counted = count(&mut Visible::new(line, Style::default()), width);
                     assert_eq!(counted, Some(built), "{line:?} {width}");
                 }
             }
-            let longer = |line: &String| alphabet.map(|c| format!("{line}{c}"));
+            let longer = |line: &String| alphabet.map(|next| format!("{line}{next}"));
             lines = lines.iter().flat_map(longer).collect();
         }
     }
