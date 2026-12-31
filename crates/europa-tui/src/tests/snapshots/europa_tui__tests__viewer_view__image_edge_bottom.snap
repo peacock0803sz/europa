@@ -6,7 +6,7 @@ Position { cell: 0, row: 6 }
 Buffer {
     area: Rect { x: 0, y: 0, width: 40, height: 12 },
     content: [
-        "▀▀▀▀▀▀▀                                 ",
+        ">> 1 code [1] ==========================",
         "▄▄▄▄▄▄▄                                 ",
         "▄▄▄▄▄▄▄                                 ",
         "▀▀▀▀▀▀▀                                 ",
@@ -20,14 +20,7 @@ Buffer {
         "test.ipynb      no kernel  cell 1  1-2/3",
     ],
     styles: [
-        x: 0, y: 0, fg: Rgb(16, 211, 50), bg: Rgb(16, 79, 60), modifier: NONE,
-        x: 1, y: 0, fg: Rgb(44, 211, 59), bg: Rgb(44, 79, 69), modifier: NONE,
-        x: 2, y: 0, fg: Rgb(74, 211, 69), bg: Rgb(74, 79, 79), modifier: NONE,
-        x: 3, y: 0, fg: Rgb(104, 211, 79), bg: Rgb(104, 79, 89), modifier: NONE,
-        x: 4, y: 0, fg: Rgb(134, 211, 89), bg: Rgb(134, 79, 99), modifier: NONE,
-        x: 5, y: 0, fg: Rgb(164, 211, 100), bg: Rgb(164, 80, 110), modifier: NONE,
-        x: 6, y: 0, fg: Rgb(221, 235, 186), bg: Rgb(221, 174, 190), modifier: NONE,
-        x: 7, y: 0, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 0, fg: Reset, bg: Reset, modifier: BOLD | REVERSED,
         x: 0, y: 1, fg: Rgb(16, 117, 80), bg: Rgb(16, 66, 70), modifier: NONE,
         x: 1, y: 1, fg: Rgb(44, 117, 89), bg: Rgb(44, 67, 79), modifier: NONE,
         x: 2, y: 1, fg: Rgb(74, 117, 99), bg: Rgb(74, 67, 89), modifier: NONE,

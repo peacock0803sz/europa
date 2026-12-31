@@ -719,6 +719,81 @@ fn only_the_border_of_the_selected_cell_is_reversed() {
     }
 }
 
+/// A notebook of a code cell with the lines `a` and `b` before one that is
+/// taller than the screen.
+fn short_before_tall() -> europa_core::Notebook {
+    let tall: String = (0..30).map(|n| format!("line {n}\n")).collect();
+    common::notebook(&[
+        common::code_cell("a\nb\n", Some(1), &[]),
+        common::code_cell(&tall, Some(2), &[]),
+    ])
+}
+
+#[test]
+fn the_border_of_the_selected_cell_stays_on_the_first_line() {
+    let notebook = short_before_tall();
+    let (mut viewer, mut recorder) = common::open(&notebook, 40, 12);
+    // The border and the line under it, for each line down. The last line of
+    // the first cell goes under its border before the next cell takes over.
+    for (border, next) in [
+        (">> 1 code [1] ", "a"),
+        (">> 1 code [1] ", "b"),
+        (">> 1 code [1] ", "== 2 code [2] "),
+        (">> 2 code [2] ", "line 0"),
+        (">> 2 code [2] ", "line 1"),
+        (">> 2 code [2] ", "line 2"),
+    ] {
+        let screen = common::screen(&viewer, &notebook);
+        let rows = rows_of(&screen);
+        assert!(rows[0].starts_with(border), "{rows:?}");
+        assert!(rows[1].starts_with(next), "{rows:?}");
+        assert_eq!(reversed_rows(&screen), [(0, true)]);
+        apply(&mut viewer, &mut recorder, crate::viewer::Key::Down);
+    }
+}
+
+#[test]
+fn a_border_does_not_stay_on_the_only_line_of_the_cells() {
+    let notebook = short_before_tall();
+    // The status line takes one line, and the notice another.
+    for (rows, notice) in [(2, None), (3, Some("a notice"))] {
+        let (mut viewer, mut recorder) = common::open(&notebook, 40, rows);
+        apply(&mut viewer, &mut recorder, crate::viewer::Key::Down);
+        let screen = Screen {
+            notice,
+            ..common::screen(&viewer, &notebook)
+        };
+        assert_eq!(rows_of(&screen)[0].trim_end(), "a", "{notice:?}");
+        assert_eq!(reversed_rows(&screen), []);
+    }
+}
+
+#[test]
+fn an_image_does_not_go_under_a_border_that_stays() {
+    let tall: String = (0..30).map(|n| format!("line {n}\n")).collect();
+    let notebook = common::notebook(&[
+        common::code_cell("plot()\n", Some(1), &[plot()]),
+        common::code_cell(&tall, Some(2), &[]),
+    ]);
+    let options = RenderOptions::new(NonZeroU16::new(40).expect("non-zero"));
+    let (mut viewer, mut recorder) =
+        common::open_with_images(&notebook, 40, 12, options, halfblocks());
+    // The image takes two lines, after the border, the source and the
+    // separator.
+    for places in [
+        vec![(3, 2)],
+        vec![(2, 2)],
+        vec![(1, 2)],
+        vec![(1, 1)],
+        vec![],
+    ] {
+        let placements = crate::viewer_view::placements(&common::screen(&viewer, &notebook));
+        let found: Vec<(u16, u16)> = placements.iter().map(|at| (at.y, at.height)).collect();
+        assert_eq!(found, places, "{:?}", viewer.position);
+        apply(&mut viewer, &mut recorder, crate::viewer::Key::Down);
+    }
+}
+
 /// A message of 31 lines for a terminal of `columns` by `rows`.
 fn long_message(columns: u16, rows: u16) -> Message {
     let text = (1..=31).map(|n| format!("message line {n}\n")).collect();

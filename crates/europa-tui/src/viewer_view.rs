@@ -115,13 +115,20 @@ struct Placed<'a> {
     /// Index of the cell in the notebook.
     index: usize,
     cell: &'a RenderedCell,
-    /// The lines of the frame it takes.
+    /// The line of the frame for the border that marks the selected cell.
+    mark: Option<Rect>,
+    /// The lines of the frame it takes, without a border that stays above
+    /// them.
     area: Rect,
-    /// The first line of the cell that shows.
+    /// The first line of the cell in `area`.
     scroll: usize,
 }
 
 /// The visible cells that fit in `area`, from the top down.
+///
+/// The border of the selected cell stays on the first line of `area` when it
+/// is scrolled above it, and hides the line of the cell that would be there.
+/// In an area of one line it would hide all there is to read.
 fn cells_in(viewer: &Viewer, area: Rect) -> Vec<Placed<'_>> {
     let mut cells = Vec::new();
     let mut top = area.top();
@@ -129,14 +136,24 @@ fn cells_in(viewer: &Viewer, area: Rect) -> Vec<Placed<'_>> {
     let mut scroll = viewer.position.row;
     for (&index, shown) in &viewer.visible {
         let cell = &shown.cell;
+        let selected = index == viewer.selected;
+        let border = Rect::new(area.x, top, area.width, 1);
+        let stays = selected && scroll > 0 && area.height > 1;
+        if stays {
+            top += 1;
+            scroll += 1;
+        }
         let lines = cell.lines.len().saturating_sub(scroll);
         // No more than the lines that are left, so it fits in a `u16`.
         let lines = lines.min(usize::from(area.bottom() - top)) as u16;
-        if lines > 0 {
+        // A border that stays can hide the last line of its cell.
+        if lines > 0 || stays {
+            let mark = (stays || (selected && scroll == 0)).then_some(border);
             let area = Rect::new(area.x, top, area.width, lines);
             cells.push(Placed {
                 index,
                 cell,
+                mark,
                 area,
                 scroll,
             });
@@ -182,6 +199,7 @@ fn draw_cells(screen: &Screen<'_>, area: Rect, buf: &mut Buffer, renderer: &mut 
         let Placed {
             index,
             cell,
+            mark,
             area,
             scroll,
         } = placed;
@@ -193,10 +211,13 @@ fn draw_cells(screen: &Screen<'_>, area: Rect, buf: &mut Buffer, renderer: &mut 
         // The mark goes over the border line when the frame is drawn, so that
         // moving the selection draws no cell again. The border is reversed
         // besides, which stands out in the colors of any terminal.
-        if index == viewer.selected && scroll == 0 {
-            buf.set_stringn(area.x, area.y, ">>", usize::from(area.width), Style::new());
-            let border = Rect { height: 1, ..area };
-            buf.set_style(border, Style::new().add_modifier(Modifier::REVERSED));
+        if let Some(line) = mark {
+            // Not among the lines drawn above when it stays on the screen.
+            if let Some(border) = cell.lines.first() {
+                crate::cell_view::draw_line(buf, line, border);
+            }
+            buf.set_stringn(line.x, line.y, ">>", usize::from(line.width), Style::new());
+            buf.set_style(line, Style::new().add_modifier(Modifier::REVERSED));
         }
     }
     if viewer.cell_count == 0 && area.height >= 1 {
