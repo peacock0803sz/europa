@@ -353,7 +353,7 @@ pub enum ExecEvent {
 #[serde(tag = "effect", rename_all = "snake_case")]
 pub enum ExecEffect {
     /// Send `execute_request` for this cell, then apply `Sent` with the
-    /// returned id before any other event.
+    /// returned id before any event of the kernel.
     Execute {
         /// Cell to execute.
         cell_id: String,
@@ -436,8 +436,8 @@ impl ExecState {
                     ReplyStatus::Error | ReplyStatus::Aborted => Outcome::Error,
                 };
                 // A failure takes every waiting cell off the queue. Their
-                // earlier results go too, or a cell that succeeded before it
-                // was queued again would read as done.
+                // earlier results go too, or a cell that was queued again
+                // while it ran, and then succeeded, would read as done.
                 let cancelled: Vec<String> = match outcome {
                     Outcome::Done => Vec::new(),
                     Outcome::Error => self.queue.drain(..).collect(),

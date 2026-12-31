@@ -464,8 +464,8 @@ async fn start(launch: &KernelLaunch, current: &SharedCurrent) -> Result<Started
 /// The directory the kernel runs in, checked before anything is started.
 ///
 /// Without a `cwd`, the directory of the caller. A directory that cannot be
-/// used is reported here, because spawning in it would fail like a missing
-/// interpreter.
+/// used is reported here, because the interpreter would otherwise fail to
+/// change into it, and the error would blame Python and `ipykernel`.
 fn working_directory(launch: &KernelLaunch) -> Result<PathBuf, SpawnError> {
     let refuse = |dir: PathBuf, error: io::Error| SpawnError {
         kind: SpawnErrorKind::WorkingDirectory {

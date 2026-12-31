@@ -156,7 +156,8 @@ pub(crate) struct Session {
     pub(crate) notebook_dir: PathBuf,
     /// Whether the result of a send is awaited.
     pub(crate) sending: bool,
-    /// Kernel events put aside until the kernel is ready for them.
+    /// Kernel events put aside until the result of the start or of the send
+    /// is known.
     pub(crate) held: VecDeque<KernelEvent>,
     /// Ids of the cells whose outputs or execution count changed since they
     /// were drawn.

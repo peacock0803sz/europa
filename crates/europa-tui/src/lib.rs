@@ -80,8 +80,8 @@ pub fn run_image_probe(args: impl Iterator<Item = OsString>) -> ExitCode {
 
 /// Open a notebook in the terminal, and run its cells on request.
 ///
-/// `args` holds the arguments without the name of the program. The exit
-/// codes are 0 for success and `--help`, 64 for usage errors, 65 for a
+/// `args` holds the arguments, starting with the name of the program. The
+/// exit codes are 0 for success and `--help`, 64 for usage errors, 65 for a
 /// notebook that cannot be parsed, 66 for a file that cannot be read, 74 for
 /// a terminal that cannot be used, 101 for a panic, 129 for SIGHUP, 130 for
 /// SIGINT and 143 for SIGTERM.
