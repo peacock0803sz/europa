@@ -5,6 +5,7 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use europa_core::{Background, CellExecState, PythonSource, RenderOptions};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 
 use crate::message::Message;
 use crate::tests::common::{self, halfblocks, rows_of};
@@ -686,6 +687,111 @@ fn selected_cell_snapshot() {
     let (mut viewer, mut recorder) = common::open(&notebook, 40, 12);
     apply(&mut viewer, &mut recorder, crate::viewer::Key::NextCell);
     insta::assert_snapshot!("selected_cell", common::frame(&viewer, &notebook));
+}
+
+/// The lines above the status line that are reversed, and whether all of the
+/// columns of each are.
+fn reversed_rows(screen: &Screen<'_>) -> Vec<(u16, bool)> {
+    let (columns, rows) = (screen.viewer.columns, screen.viewer.rows);
+    let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
+    crate::viewer_view::view(screen, &mut buf, &mut halfblocks());
+    let reversed = |x, y| buf[(x, y)].modifier.contains(Modifier::REVERSED);
+    (0..rows - 1)
+        .filter(|&y| (0..columns).any(|x| reversed(x, y)))
+        .map(|y| (y, (0..columns).all(|x| reversed(x, y))))
+        .collect()
+}
+
+#[test]
+fn only_the_border_of_the_selected_cell_is_reversed() {
+    let notebook = common::notebook(&[
+        common::code_cell("x = 1\n", Some(1), &[]),
+        common::markdown_cell("# T\n"),
+        common::raw_cell("r\n"),
+    ]);
+    let (mut viewer, mut recorder) = common::open(&notebook, 40, 12);
+    for border in [0, 2, 4] {
+        assert_eq!(
+            reversed_rows(&common::screen(&viewer, &notebook)),
+            [(border, true)]
+        );
+        apply(&mut viewer, &mut recorder, crate::viewer::Key::NextCell);
+    }
+}
+
+/// A notebook of a code cell with the lines `a` and `b` before one that is
+/// taller than the screen.
+fn short_before_tall() -> europa_core::Notebook {
+    let tall: String = (0..30).map(|n| format!("line {n}\n")).collect();
+    common::notebook(&[
+        common::code_cell("a\nb\n", Some(1), &[]),
+        common::code_cell(&tall, Some(2), &[]),
+    ])
+}
+
+#[test]
+fn the_border_of_the_selected_cell_stays_on_the_first_line() {
+    let notebook = short_before_tall();
+    let (mut viewer, mut recorder) = common::open(&notebook, 40, 12);
+    // The border and the line under it, for each line down. The last line of
+    // the first cell goes under its border before the next cell takes over.
+    for (border, next) in [
+        (">> 1 code [1] ", "a"),
+        (">> 1 code [1] ", "b"),
+        (">> 1 code [1] ", "== 2 code [2] "),
+        (">> 2 code [2] ", "line 0"),
+        (">> 2 code [2] ", "line 1"),
+        (">> 2 code [2] ", "line 2"),
+    ] {
+        let screen = common::screen(&viewer, &notebook);
+        let rows = rows_of(&screen);
+        assert!(rows[0].starts_with(border), "{rows:?}");
+        assert!(rows[1].starts_with(next), "{rows:?}");
+        assert_eq!(reversed_rows(&screen), [(0, true)]);
+        apply(&mut viewer, &mut recorder, crate::viewer::Key::Down);
+    }
+}
+
+#[test]
+fn a_border_does_not_stay_on_the_only_line_of_the_cells() {
+    let notebook = short_before_tall();
+    // The status line takes one line, and the notice another.
+    for (rows, notice) in [(2, None), (3, Some("a notice"))] {
+        let (mut viewer, mut recorder) = common::open(&notebook, 40, rows);
+        apply(&mut viewer, &mut recorder, crate::viewer::Key::Down);
+        let screen = Screen {
+            notice,
+            ..common::screen(&viewer, &notebook)
+        };
+        assert_eq!(rows_of(&screen)[0].trim_end(), "a", "{notice:?}");
+        assert_eq!(reversed_rows(&screen), []);
+    }
+}
+
+#[test]
+fn an_image_does_not_go_under_a_border_that_stays() {
+    let tall: String = (0..30).map(|n| format!("line {n}\n")).collect();
+    let notebook = common::notebook(&[
+        common::code_cell("plot()\n", Some(1), &[plot()]),
+        common::code_cell(&tall, Some(2), &[]),
+    ]);
+    let options = RenderOptions::new(NonZeroU16::new(40).expect("non-zero"));
+    let (mut viewer, mut recorder) =
+        common::open_with_images(&notebook, 40, 12, options, halfblocks());
+    // The image takes two lines, after the border, the source and the
+    // separator.
+    for places in [
+        vec![(3, 2)],
+        vec![(2, 2)],
+        vec![(1, 2)],
+        vec![(1, 1)],
+        vec![],
+    ] {
+        let placements = crate::viewer_view::placements(&common::screen(&viewer, &notebook));
+        let found: Vec<(u16, u16)> = placements.iter().map(|at| (at.y, at.height)).collect();
+        assert_eq!(found, places, "{:?}", viewer.position);
+        apply(&mut viewer, &mut recorder, crate::viewer::Key::Down);
+    }
 }
 
 /// A message of 31 lines for a terminal of `columns` by `rows`.

@@ -6,7 +6,7 @@ Position { cell: 0, row: 5 }
 Buffer {
     area: Rect { x: 0, y: 0, width: 40, height: 12 },
     content: [
-        "line 4                                  ",
+        ">> 1 code [0] ==========================",
         "line 5                                  ",
         "line 6                                  ",
         "line 7                                  ",
@@ -20,9 +20,8 @@ Buffer {
         "test.ipynb        no kernel  cell 1  1/1",
     ],
     styles: [
-        x: 0, y: 0, fg: Reset, bg: Reset, modifier: NONE,
-        x: 5, y: 0, fg: Indexed(6), bg: Reset, modifier: NONE,
-        x: 6, y: 0, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 0, fg: Reset, bg: Reset, modifier: BOLD | REVERSED,
+        x: 0, y: 1, fg: Reset, bg: Reset, modifier: NONE,
         x: 5, y: 1, fg: Indexed(6), bg: Reset, modifier: NONE,
         x: 6, y: 1, fg: Reset, bg: Reset, modifier: NONE,
         x: 5, y: 2, fg: Indexed(6), bg: Reset, modifier: NONE,
