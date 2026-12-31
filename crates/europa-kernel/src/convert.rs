@@ -274,6 +274,10 @@ fn convert_execute_input(msg: &WireMessage, parent: Option<MsgId>) -> Converted 
 }
 
 /// Convert an execute_reply message.
+///
+/// Only the status and the count are read. The reply is what ends a cell, so
+/// it is not refused for a part that Europa has no use for, such as the
+/// payload of `%edit`.
 fn convert_execute_reply(msg: &WireMessage, parent: Option<MsgId>) -> Converted {
     let Some(parent) = parent else {
         return missing_parent("execute_reply");
@@ -291,10 +295,6 @@ fn convert_execute_reply(msg: &WireMessage, parent: Option<MsgId>) -> Converted 
             });
         }
         None => return malformed("execute_reply"),
-    };
-    let Ok(_) = serde_json::from_value::<jupyter_protocol::ExecuteReply>(msg.content.clone())
-    else {
-        return malformed("execute_reply");
     };
     let execution_count = msg
         .content
@@ -611,6 +611,31 @@ mod tests {
                 reason: WarningReason::Malformed,
                 msg_type: Some("execute_reply".to_owned()),
                 detail: "unknown status".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn maps_an_execute_reply_whose_payload_it_cannot_read() {
+        // What `%edit helper.py` sends. Without the reply, the cell would
+        // never end.
+        let reply = wire(
+            "execute_reply",
+            json!({
+                "status": "ok",
+                "execution_count": 4,
+                "payload": [
+                    {"source": "edit_magic", "filename": "helper.py", "line_number": null}
+                ],
+            }),
+            Some("p1"),
+        );
+        assert_eq!(
+            convert(Channel::Shell, &reply),
+            Converted::Event(KernelEvent::ExecuteReply {
+                parent: MsgId::new("p1"),
+                status: ReplyStatus::Ok,
+                execution_count: Some(4),
             })
         );
     }
