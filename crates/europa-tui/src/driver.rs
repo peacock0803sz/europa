@@ -17,6 +17,11 @@ use crate::viewer_view::Screen;
 /// Frames of new output are at least this far apart, about 30 a second.
 const FRAME_TIME: Duration = Duration::from_millis(33);
 
+/// The longest pause after a frame of new output. Writing a frame blocks for
+/// as long as nothing reads the terminal, and output must not stay off the
+/// screen for longer because of that.
+const MAX_PAUSE: Duration = Duration::from_secs(1);
+
 /// The most kernel events one turn applies, about ten frames of what a kernel
 /// that prints without pause sends.
 const EVENTS_PER_TURN: usize = 1000;
@@ -67,10 +72,11 @@ impl Pace {
 
     /// A frame was drawn from `started` to `ended`. The next one waits the
     /// frame time, or twice what this one took when that is longer, so that
-    /// slow frames still leave time for keys.
+    /// slow frames still leave time for keys. It never waits more than
+    /// [`MAX_PAUSE`].
     pub(crate) fn drew(&mut self, started: Instant, ended: Instant) {
         let took = ended.saturating_duration_since(started);
-        self.next = Some(ended + FRAME_TIME.max(took * 2));
+        self.next = Some(ended + (took * 2).clamp(FRAME_TIME, MAX_PAUSE));
     }
 
     /// The earliest time of the next frame, or none when any time will do.

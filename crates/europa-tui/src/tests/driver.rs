@@ -202,6 +202,17 @@ fn pace_leaves_twice_the_time_of_a_slow_frame() {
     assert!(pace.due(after(90)));
 }
 
+#[test]
+fn pace_does_not_wait_for_long_after_the_terminal_stalled() {
+    let start = Instant::now();
+    let mut pace = Pace::default();
+    // Writing a frame blocks while nothing reads the terminal, as on a remote
+    // machine whose connection was suspended.
+    let ended = start + Duration::from_secs(600);
+    pace.drew(start, ended);
+    assert!(pace.due(ended + Duration::from_secs(1)));
+}
+
 #[tokio::test]
 async fn keys_are_read_before_the_events_of_the_kernel() {
     let log = Log::default();
