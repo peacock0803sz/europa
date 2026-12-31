@@ -362,16 +362,19 @@ async fn measure_live(prefix: &'static str) -> (Duration, Duration) {
     let flowing = Arc::clone(&batches);
     let producer = std::thread::spawn(move || {
         for start in (0..LINES).step_by(BATCH) {
-            flowing
-                .lock()
-                .expect("batches")
-                .push((start + BATCH, Instant::now()));
+            let began = Instant::now();
+            let batch = (start + BATCH, began);
+            flowing.lock().expect("batches").push(batch);
             for n in start..start + BATCH {
                 kernel
                     .send(stream("m1", &format!("{prefix}{n}\n")))
                     .expect("read");
             }
-            std::thread::sleep(Duration::from_millis(10));
+            // Such a cell keeps a core busy. If this slept instead, the CPU
+            // could lower its clock, and the times would show that.
+            while began.elapsed() < Duration::from_millis(10) {
+                std::hint::spin_loop();
+            }
         }
     });
     let pressed = Arc::new(Mutex::new(VecDeque::new()));
