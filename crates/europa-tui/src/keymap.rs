@@ -12,7 +12,7 @@ pub(crate) fn key_from(event: KeyEvent) -> Option<Key> {
     if matches!(event.code, KeyCode::Char('c') | KeyCode::Char('C'))
         && event.modifiers.contains(KeyModifiers::CONTROL)
     {
-        return Some(Key::Quit);
+        return Some(Key::Exit);
     }
     if event.modifiers.contains(KeyModifiers::CONTROL)
         || event.modifiers.contains(KeyModifiers::ALT)
@@ -21,6 +21,9 @@ pub(crate) fn key_from(event: KeyEvent) -> Option<Key> {
     }
     match event.code {
         KeyCode::Char('q') | KeyCode::Char('Q') => Some(Key::Quit),
+        KeyCode::Char('r') => Some(Key::RunCell),
+        KeyCode::Char('R') => Some(Key::RunAll),
+        KeyCode::Esc => Some(Key::Close),
         KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Down => Some(Key::Down),
         KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Up => Some(Key::Up),
         KeyCode::Char(']') => Some(Key::NextCell),

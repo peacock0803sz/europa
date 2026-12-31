@@ -1,0 +1,595 @@
+//! The state of an open notebook, and the function that advances it.
+//!
+//! [`update`] applies one [`Msg`] and returns the [`Effect`]s to perform. It
+//! touches no terminal, kernel, file or clock, so running cells can be tested
+//! from the messages alone.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use europa_core::{
+    apply_iopub, begin_run, kernel_died_message, Cell, CellExecState, CellPixels, Discovery,
+    DiscoveryError, ExecEvent, ExecState, KernelError, KernelEvent, KernelLaunch, MsgId, Notebook,
+    PythonSource, Rejection, RenderOptions, RenderedCell, SourceLanguage, SpawnError,
+    WarningReason,
+};
+
+use crate::config::ConfigError;
+use crate::message::Message;
+use crate::viewer::{self, CellRenderer, Input, Key, Shown, Viewer};
+use crate::viewer_view::{status_name, Screen};
+
+/// Where the kernel stands. Both an idle and a busy kernel are [`Ready`], told
+/// apart by whether a cell is running.
+///
+/// [`Ready`]: Phase::Ready
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// No kernel was started.
+    Off,
+    /// A Python is being looked for.
+    Finding,
+    /// A kernel is starting.
+    Starting,
+    /// A kernel runs.
+    Ready,
+    /// The kernel died.
+    Dead,
+}
+
+/// One input of [`update`].
+#[derive(Debug, Clone)]
+pub(crate) enum Msg {
+    /// A key was pressed.
+    Key(Key),
+    /// The terminal changed size.
+    Resize {
+        /// New width in columns.
+        columns: u16,
+        /// New height in lines.
+        rows: u16,
+        /// New size of a cell in pixels.
+        cell_pixels: CellPixels,
+    },
+    /// The search of [`Effect::Find`] ended.
+    Found(Result<Discovery, FindError>),
+    /// The start of [`Effect::Start`] ended.
+    Started(Result<(), SpawnError>),
+    /// The send of [`Effect::Execute`] ended.
+    Sent(Result<MsgId, KernelError>),
+    /// The kernel reported something.
+    Kernel(KernelEvent),
+}
+
+/// Work the caller of [`update`] performs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Effect {
+    /// Read the configuration and look for a Python, answered by
+    /// [`Msg::Found`].
+    Find,
+    /// Start a kernel, answered by [`Msg::Started`].
+    Start(KernelLaunch),
+    /// Send code to the kernel, answered by exactly one [`Msg::Sent`].
+    Execute {
+        /// Source of the cell to run.
+        code: String,
+    },
+    /// End the program.
+    Quit {
+        /// Interrupt the running cell before shutting the kernel down.
+        interrupt: bool,
+    },
+}
+
+/// Why no Python was chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FindError {
+    /// The configuration file cannot be used.
+    Config(ConfigError),
+    /// The search found no Python.
+    Discovery {
+        /// What the search reported.
+        error: DiscoveryError,
+        /// The configuration file that was looked for.
+        config: Option<PathBuf>,
+    },
+}
+
+impl std::fmt::Display for FindError {
+    /// Write the message that is shown in place of the cells.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(ConfigError { path, reason }) => write!(
+                f,
+                "Cannot use the Europa config {}:\n{reason}\n\n\
+                 Fix or remove the file, then run the cell again. \
+                 Europa did not look for another Python.",
+                path.display()
+            ),
+            Self::Discovery { error, config } => {
+                write!(f, "{error}")?;
+                if let Some(path) = config {
+                    write!(f, "\n\nEuropa config: {}", path.display())?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Makes the display lines of one cell.
+///
+/// The cell is handed over, so that a painter does not borrow the notebook,
+/// which running cells changes.
+pub(crate) trait CellPainter {
+    /// Draw `cell`, the one at `index` of the notebook, in `state`.
+    fn paint(
+        &mut self,
+        index: usize,
+        cell: &Cell,
+        state: CellExecState,
+        options: &RenderOptions,
+    ) -> RenderedCell;
+}
+
+/// An open notebook and everything about running its cells.
+///
+/// These hold between any two calls of [`update`]:
+///
+/// - `python` is set while `phase` is `Starting`, `Ready` or `Dead`.
+/// - While `sending` is set, `phase` is `Ready` and a cell is running.
+/// - `held` is empty unless `sending` is set or `phase` is `Starting`.
+/// - `exec` is never built anew. A new one would let a new kernel replace the
+///   displays that a dead one left.
+pub(crate) struct Session {
+    /// Position, selection and the cells on screen.
+    pub(crate) viewer: Viewer,
+    /// The open notebook, of which only outputs and execution counts change.
+    pub(crate) notebook: Notebook,
+    /// Queue, execution states and unsaved changes.
+    pub(crate) exec: ExecState,
+    /// Where the kernel stands.
+    pub(crate) phase: Phase,
+    /// The Python that was found, which is then kept.
+    pub(crate) python: Option<Discovery>,
+    /// Directory of the notebook, where its kernel runs.
+    pub(crate) notebook_dir: PathBuf,
+    /// Whether the result of a send is awaited.
+    pub(crate) sending: bool,
+    /// Kernel events put aside until the result of the start or of the send
+    /// is known.
+    pub(crate) held: VecDeque<KernelEvent>,
+    /// Ids of the cells whose outputs or execution count changed since they
+    /// were drawn.
+    pub(crate) changed: BTreeSet<String>,
+    /// One line to tell the user, without the leading `! `.
+    pub(crate) notice: Option<String>,
+    /// Long text shown in place of the cells.
+    pub(crate) message: Option<Message>,
+}
+
+impl Session {
+    /// Open `notebook`, read from the absolute `path`, drawing only the cells
+    /// that show. Nothing is started.
+    pub(crate) fn open(
+        notebook: Notebook,
+        path: &Path,
+        columns: u16,
+        rows: u16,
+        options: RenderOptions,
+        painter: &mut dyn CellPainter,
+    ) -> Session {
+        let exec = ExecState::default();
+        let mut changed = BTreeSet::new();
+        let mut cells = Cells {
+            notebook: &notebook,
+            exec: &exec,
+            changed: &mut changed,
+            painter,
+        };
+        let viewer = Viewer::open(
+            status_name(path),
+            notebook.cells.len(),
+            columns,
+            rows,
+            options,
+            &mut cells,
+        );
+        Session {
+            viewer,
+            notebook_dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            notebook,
+            exec,
+            phase: Phase::Off,
+            python: None,
+            sending: false,
+            held: VecDeque::new(),
+            changed,
+            notice: None,
+            message: None,
+        }
+    }
+
+    /// Draw again the cells on screen that changed since they were drawn.
+    pub(crate) fn settle(&mut self, painter: &mut dyn CellPainter) {
+        let stale: Vec<usize> = self
+            .viewer
+            .visible
+            .iter()
+            .filter(|(&index, shown)| {
+                let id = self.notebook.cells[index].id();
+                self.changed.contains(id) || shown.state != self.exec.state(id)
+            })
+            .map(|(&index, _)| index)
+            .collect();
+        let mut cells = Cells {
+            notebook: &self.notebook,
+            exec: &self.exec,
+            changed: &mut self.changed,
+            painter,
+        };
+        self.viewer.refresh(&stale, &mut cells);
+        // A cell that does not show is drawn anew when it comes into view.
+        self.changed.clear();
+    }
+
+    /// What a frame shows.
+    pub(crate) fn screen(&self) -> Screen<'_> {
+        Screen {
+            viewer: &self.viewer,
+            notebook: &self.notebook,
+            kernel: self.kernel_label(),
+            source: self.python.as_ref().map(|found| &found.source),
+            notice: self.notice.as_deref(),
+            message: self.message.as_ref(),
+        }
+    }
+
+    /// Whether ending has a running cell to interrupt, without which the
+    /// kernel would keep running it until it is killed.
+    pub(crate) fn interrupts(&self) -> bool {
+        self.phase == Phase::Ready && self.exec.running().is_some()
+    }
+
+    /// The words for the kernel in the status line.
+    fn kernel_label(&self) -> &'static str {
+        match self.phase {
+            Phase::Off => "no kernel",
+            Phase::Finding => "finding python",
+            Phase::Starting => "starting",
+            Phase::Ready if self.exec.running().is_some() => "busy",
+            Phase::Ready => "idle",
+            Phase::Dead => "dead",
+        }
+    }
+
+    /// Hand an input that moves or resizes to the viewer.
+    fn move_view(&mut self, input: Input, painter: &mut dyn CellPainter) -> viewer::Effect {
+        let mut cells = Cells {
+            notebook: &self.notebook,
+            exec: &self.exec,
+            changed: &mut self.changed,
+            painter,
+        };
+        viewer::update(&mut self.viewer, input, &mut cells)
+    }
+
+    /// Queue the selected cell, or every cell with code from the top, or say
+    /// why none can run.
+    fn run(&mut self, all: bool) -> Vec<Effect> {
+        if self.notebook.source_language() != SourceLanguage::Python {
+            return self.refuse("Europa runs Python notebooks only.");
+        }
+        let selected = self.viewer.selected;
+        let ids: Vec<String> = self
+            .notebook
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|&(index, cell)| (all || index == selected) && runnable(cell))
+            .map(|(_, cell)| cell.id().to_owned())
+            .collect();
+        if ids.is_empty() {
+            return self.refuse(if all || self.notebook.cells.is_empty() {
+                "No cell in this notebook has code to run."
+            } else {
+                "This cell has no code to run."
+            });
+        }
+        self.enqueue(ids)
+    }
+
+    fn refuse(&mut self, why: &str) -> Vec<Effect> {
+        self.notice = Some(why.to_owned());
+        Vec::new()
+    }
+
+    /// Queue the cells in this order, and see to one that starts running.
+    fn enqueue(&mut self, ids: Vec<String>) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for cell_id in ids {
+            let applied = self.exec.apply(ExecEvent::Enqueue { cell_id });
+            if applied.effect.is_some() {
+                effects.extend(self.promoted());
+            }
+        }
+        effects
+    }
+
+    /// See to the cell that just became the running one.
+    fn promoted(&mut self) -> Vec<Effect> {
+        match self.phase {
+            Phase::Off | Phase::Dead => match self.launch() {
+                Some(launch) => {
+                    self.phase = Phase::Starting;
+                    vec![Effect::Start(launch)]
+                }
+                None => {
+                    self.phase = Phase::Finding;
+                    vec![Effect::Find]
+                }
+            },
+            Phase::Ready => self.send_running(),
+            // Sent once the kernel runs.
+            Phase::Finding | Phase::Starting => Vec::new(),
+        }
+    }
+
+    /// How to start a kernel with the Python found, if one was found.
+    fn launch(&self) -> Option<KernelLaunch> {
+        let python = &self.python.as_ref()?.python;
+        let name = self.notebook.kernel_name().unwrap_or_default();
+        let mut launch = KernelLaunch::new(python, name);
+        launch.cwd = Some(self.notebook_dir.clone());
+        Some(launch)
+    }
+
+    /// Send the source of the running cell.
+    fn send_running(&mut self) -> Vec<Effect> {
+        let Some(running) = self.exec.running() else {
+            return Vec::new();
+        };
+        let code = self.notebook.cells.iter().find_map(|cell| match cell {
+            Cell::Code(code) if cell.id() == running => Some(code.source.text().to_owned()),
+            _ => None,
+        });
+        let Some(code) = code else {
+            return Vec::new();
+        };
+        self.sending = true;
+        vec![Effect::Execute { code }]
+    }
+
+    /// Record the message id of the running cell, dropping what its last run
+    /// left.
+    fn begin(&mut self, msg_id: MsgId) {
+        let Some(cell_id) = self.exec.running().map(str::to_owned) else {
+            return;
+        };
+        if begin_run(&mut self.exec, &mut self.notebook, &cell_id, msg_id) {
+            self.changed.insert(cell_id);
+        }
+    }
+
+    /// Return the queued and running cells to idle.
+    fn reset(&mut self) {
+        let _ = self.exec.apply(ExecEvent::Reset);
+        self.sending = false;
+    }
+
+    /// Apply the events put aside, in order, until one of them has the next
+    /// cell sent.
+    fn release(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        while !self.sending {
+            let Some(event) = self.held.pop_front() else {
+                break;
+            };
+            effects.extend(self.apply_event(event));
+        }
+        effects
+    }
+
+    /// Apply what the kernel reported.
+    fn apply_event(&mut self, event: KernelEvent) -> Vec<Effect> {
+        match event {
+            KernelEvent::Iopub(msg) => {
+                if let Some(applied) = apply_iopub(&mut self.exec, &mut self.notebook, &msg) {
+                    self.changed.extend(applied.changed);
+                }
+                Vec::new()
+            }
+            KernelEvent::Status { .. } | KernelEvent::ExecuteReply { .. } => {
+                let Some(event) = event.exec_event() else {
+                    return Vec::new();
+                };
+                let applied = self.exec.apply(event);
+                if !applied.cancelled.is_empty() {
+                    let count = applied.cancelled.len();
+                    self.notice = Some(format!(
+                        "Stopped after the failure: {count} queued cell(s) not run."
+                    ));
+                }
+                if applied.effect.is_some() {
+                    self.send_running()
+                } else {
+                    Vec::new()
+                }
+            }
+            KernelEvent::Died { exit, stderr_tail } => {
+                if self.phase == Phase::Ready {
+                    self.reset();
+                    self.phase = Phase::Dead;
+                    self.show(kernel_died_message(exit, &stderr_tail));
+                }
+                Vec::new()
+            }
+            KernelEvent::Warning { reason, detail, .. } => {
+                let notice = match reason {
+                    WarningReason::BadSignature => {
+                        "Ignored a kernel message whose signature does not match.".to_owned()
+                    }
+                    WarningReason::Malformed => {
+                        format!("Ignored a kernel message that could not be read: {detail}")
+                    }
+                    // Europa has no use for the message types it does not know.
+                    WarningReason::UnknownType => return Vec::new(),
+                };
+                self.notice = Some(notice);
+                Vec::new()
+            }
+            KernelEvent::Restarted { .. } => Vec::new(),
+        }
+    }
+
+    /// Show `text` in place of the cells, instead of any text shown before.
+    fn show(&mut self, text: String) {
+        self.message = Some(Message::new(text, self.viewer.columns, self.viewer.rows));
+    }
+}
+
+/// What to say when an environment next to the notebook was passed over,
+/// which the user likely meant to use.
+fn skipped_venv(found: &Discovery) -> Option<String> {
+    let report = found.skipped.iter().find(|report| {
+        matches!(report.source, PythonSource::DotVenv | PythonSource::Venv)
+            && matches!(report.rejection, Rejection::CannotImport { .. })
+    })?;
+    Some(format!(
+        "{} cannot import ipykernel; using {}",
+        report.source,
+        found.python.display()
+    ))
+}
+
+/// Whether a cell holds code to run.
+fn runnable(cell: &Cell) -> bool {
+    matches!(cell, Cell::Code(code) if !code.source.text().trim().is_empty())
+}
+
+/// Draws cells of a session as they are now.
+struct Cells<'a> {
+    notebook: &'a Notebook,
+    exec: &'a ExecState,
+    changed: &'a mut BTreeSet<String>,
+    painter: &'a mut dyn CellPainter,
+}
+
+impl CellRenderer for Cells<'_> {
+    fn render(&mut self, index: usize, options: &RenderOptions) -> Shown {
+        let cell = &self.notebook.cells[index];
+        // A cell drawn now is up to date, so that settling does not draw it
+        // once more.
+        self.changed.remove(cell.id());
+        let state = self.exec.state(cell.id());
+        let cell = self.painter.paint(index, cell, state, options);
+        Shown { cell, state }
+    }
+}
+
+/// Apply one message to the session, returning what to do about it.
+///
+/// A message that does not fit where the session stands changes nothing.
+pub(crate) fn update(
+    session: &mut Session,
+    msg: Msg,
+    painter: &mut dyn CellPainter,
+) -> Vec<Effect> {
+    match msg {
+        Msg::Key(key) => key_pressed(session, key, painter),
+        Msg::Resize {
+            columns,
+            rows,
+            cell_pixels,
+        } => {
+            let input = Input::Resize {
+                columns,
+                rows,
+                cell_pixels,
+            };
+            let _ = session.move_view(input, painter);
+            if let Some(message) = &mut session.message {
+                message.resize(columns, rows);
+            }
+            Vec::new()
+        }
+        Msg::Found(Ok(found)) if session.phase == Phase::Finding => {
+            if let Some(notice) = skipped_venv(&found) {
+                session.notice = Some(notice);
+            }
+            session.python = Some(found);
+            session.phase = Phase::Starting;
+            session.launch().map(Effect::Start).into_iter().collect()
+        }
+        Msg::Found(Err(error)) if session.phase == Phase::Finding => {
+            session.reset();
+            session.phase = Phase::Off;
+            session.show(error.to_string());
+            Vec::new()
+        }
+        Msg::Started(Ok(())) if session.phase == Phase::Starting => {
+            session.phase = Phase::Ready;
+            session.send_running()
+        }
+        Msg::Started(Err(error)) if session.phase == Phase::Starting => {
+            session.reset();
+            // No kernel is left to have reported them.
+            session.held.clear();
+            session.phase = Phase::Off;
+            session.show(error.to_string());
+            Vec::new()
+        }
+        Msg::Sent(result) if session.sending => {
+            session.sending = false;
+            match result {
+                Ok(msg_id) => session.begin(msg_id),
+                Err(error) => {
+                    session.reset();
+                    // A dead kernel is told by the event of its death.
+                    if !matches!(error, KernelError::Dead { .. }) {
+                        session.notice = Some(format!("Could not run the cell: {error}"));
+                    }
+                }
+            }
+            session.release()
+        }
+        // Events can overtake the result of a send, or that of the start, and
+        // what they belong to is only known after it.
+        Msg::Kernel(event) if session.sending || session.phase == Phase::Starting => {
+            session.held.push_back(event);
+            Vec::new()
+        }
+        Msg::Kernel(event) => session.apply_event(event),
+        Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) => Vec::new(),
+    }
+}
+
+fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -> Vec<Effect> {
+    // A message takes the keys for itself, and the notice waits behind it.
+    if let Some(message) = &mut session.message {
+        match key {
+            Key::Quit | Key::Close => session.message = None,
+            Key::Down => message.scroll(true, session.viewer.rows),
+            Key::Up => message.scroll(false, session.viewer.rows),
+            Key::Exit => {
+                return vec![Effect::Quit {
+                    interrupt: session.interrupts(),
+                }]
+            }
+            _ => {}
+        }
+        return Vec::new();
+    }
+    session.notice = None;
+    // The viewer moves on the movement keys, and only ends a pending `g` on
+    // the keys that run cells.
+    let quit = session.move_view(Input::Key(key), painter) == viewer::Effect::Quit;
+    match key {
+        Key::RunCell => session.run(false),
+        Key::RunAll => session.run(true),
+        _ if quit => vec![Effect::Quit {
+            interrupt: session.interrupts(),
+        }],
+        _ => Vec::new(),
+    }
+}

@@ -1,13 +1,18 @@
-//! Helpers to draw images on a test screen.
+//! Helpers to draw images on a test screen and to drive a session.
 
+use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroUsize};
+use std::path::{Path, PathBuf};
 
 use europa_core::{
-    Cell, CellPixels, ImageSlot, Notebook, Output, RenderOptions, RenderedCell, SourceLanguage,
+    Cell, CellExecState, CellPixels, Discovery, ImageSlot, IopubMsg, KernelEvent, KernelStatus,
+    MsgId, Notebook, Output, ProcessExit, PythonSource, RenderOptions, RenderedCell, ReplyStatus,
+    SourceLanguage,
 };
 use image::DynamicImage;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::layout::Size;
 use ratatui::Terminal;
@@ -17,6 +22,8 @@ use ratatui_image::sliced::SlicedProtocol;
 
 use crate::image_protocol::ColorDepth;
 use crate::image_view::{Encoder, ImageRenderer, RatatuiEncoder};
+use crate::session::{CellPainter, Effect, Msg, Session};
+use crate::viewer_view::Screen;
 
 /// A PNG whose color follows from the coordinates.
 pub(crate) fn png(width: u32, height: u32) -> Vec<u8> {
@@ -366,20 +373,35 @@ pub(crate) struct RecordingRenderer<'a> {
     pub(crate) calls: Vec<usize>,
     /// Keeps pixels when set.
     pub(crate) images: Option<ImageRenderer>,
+    /// Execution states of the cells; the others are idle.
+    pub(crate) states: BTreeMap<usize, CellExecState>,
 }
 
 impl crate::viewer::CellRenderer for RecordingRenderer<'_> {
-    fn render(&mut self, index: usize, options: &RenderOptions) -> RenderedCell {
+    fn render(&mut self, index: usize, options: &RenderOptions) -> crate::viewer::Shown {
         self.calls.push(index);
         let language = self.language;
         let cell = &self.notebook.cells[index];
         let number = index + 1;
         let images = &mut self.images;
-        crate::cell_display::cell_display(cell, number, language, options, &mut |source, image| {
-            if let Some(kept) = images.as_mut() {
-                kept.insert(source, image);
-            }
-        })
+        let state = self
+            .states
+            .get(&index)
+            .copied()
+            .unwrap_or(CellExecState::Idle);
+        let cell = crate::cell_display::cell_display(
+            cell,
+            number,
+            language,
+            state,
+            options,
+            &mut |source, image| {
+                if let Some(kept) = images.as_mut() {
+                    kept.insert(source, image);
+                }
+            },
+        );
+        crate::viewer::Shown { cell, state }
     }
 }
 
@@ -413,6 +435,7 @@ fn open_with_images_opt(
         language: notebook.source_language(),
         calls: Vec::new(),
         images,
+        states: BTreeMap::new(),
     };
     let viewer = crate::viewer::Viewer::open(
         "test.ipynb".to_owned(),
@@ -435,17 +458,26 @@ pub(crate) fn open(
     open_with(notebook, columns, rows, RenderOptions::new(width))
 }
 
-/// Draw `viewer` and describe the frame after its position line.
-pub(crate) fn frame_in(
-    viewer: &crate::viewer::Viewer,
-    notebook: &Notebook,
-    renderer: &mut ImageRenderer,
-) -> String {
+/// What a frame of `viewer` is drawn from, the way the application builds it.
+pub(crate) fn screen<'a>(viewer: &'a crate::viewer::Viewer, notebook: &'a Notebook) -> Screen<'a> {
+    Screen {
+        viewer,
+        notebook,
+        kernel: "no kernel",
+        source: None,
+        notice: None,
+        message: None,
+    }
+}
+
+/// Draw `screen` and describe the frame after its position line.
+pub(crate) fn frame_of(screen: &Screen<'_>, renderer: &mut ImageRenderer) -> String {
+    let viewer = screen.viewer;
     let mut terminal =
         Terminal::new(TestBackend::new(viewer.columns, viewer.rows)).expect("terminal");
     terminal
         .draw(|frame| {
-            crate::viewer_view::view(viewer, notebook, frame.buffer_mut(), renderer);
+            crate::viewer_view::view(screen, frame.buffer_mut(), renderer);
         })
         .expect("draws");
     format!(
@@ -453,6 +485,15 @@ pub(crate) fn frame_in(
         viewer.position,
         describe(terminal.backend().buffer())
     )
+}
+
+/// Draw `viewer` and describe the frame after its position line.
+pub(crate) fn frame_in(
+    viewer: &crate::viewer::Viewer,
+    notebook: &Notebook,
+    renderer: &mut ImageRenderer,
+) -> String {
+    frame_of(&screen(viewer, notebook), renderer)
 }
 
 /// Draw `viewer` with a half-block renderer.
@@ -491,4 +532,169 @@ pub(crate) fn key_with(
     modifiers: ratatui::crossterm::event::KeyModifiers,
 ) -> ratatui::crossterm::event::KeyEvent {
     ratatui::crossterm::event::KeyEvent::new(code, modifiers)
+}
+
+/// Draws cells as the application does, recording which ones it drew.
+pub(crate) struct TestPainter {
+    /// How code source is highlighted.
+    pub(crate) language: SourceLanguage,
+    /// Indices drawn so far.
+    pub(crate) calls: Vec<usize>,
+}
+
+impl CellPainter for TestPainter {
+    fn paint(
+        &mut self,
+        index: usize,
+        cell: &Cell,
+        state: CellExecState,
+        options: &RenderOptions,
+    ) -> RenderedCell {
+        self.calls.push(index);
+        crate::cell_display::cell_display(
+            cell,
+            index + 1,
+            self.language,
+            state,
+            options,
+            &mut |_, _| {},
+        )
+    }
+}
+
+impl TestPainter {
+    /// Recorded indices, emptied afterwards.
+    pub(crate) fn take_calls(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.calls)
+    }
+}
+
+/// Open `notebook` as the session of `/proj/nb/test.ipynb`.
+pub(crate) fn session(notebook: Notebook, columns: u16, rows: u16) -> (Session, TestPainter) {
+    let mut painter = TestPainter {
+        language: notebook.source_language(),
+        calls: Vec::new(),
+    };
+    let width = NonZeroU16::new(columns.max(1)).expect("non-zero");
+    let session = Session::open(
+        notebook,
+        Path::new("/proj/nb/test.ipynb"),
+        columns,
+        rows,
+        RenderOptions::new(width),
+        &mut painter,
+    );
+    (session, painter)
+}
+
+/// Press the key `code` in `session`.
+pub(crate) fn press(
+    session: &mut Session,
+    painter: &mut TestPainter,
+    code: KeyCode,
+) -> Vec<Effect> {
+    let event = KeyEvent::new(code, KeyModifiers::NONE);
+    let key = crate::keymap::key_from(event).expect("mapped");
+    crate::session::update(session, Msg::Key(key), painter)
+}
+
+/// The search finds the Python of `/proj/.venv`.
+pub(crate) fn found() -> Msg {
+    Msg::Found(Ok(Discovery {
+        python: PathBuf::from("/proj/.venv/bin/python"),
+        source: PythonSource::DotVenv,
+        skipped: Vec::new(),
+    }))
+}
+
+/// The kernel started.
+pub(crate) fn started() -> Msg {
+    Msg::Started(Ok(()))
+}
+
+/// The send gave the message id `id`.
+pub(crate) fn sent(id: &str) -> Msg {
+    Msg::Sent(Ok(MsgId::new(id)))
+}
+
+/// The reply to the request `parent`.
+pub(crate) fn reply(parent: &str, status: ReplyStatus) -> Msg {
+    Msg::Kernel(KernelEvent::ExecuteReply {
+        parent: MsgId::new(parent),
+        status,
+        execution_count: None,
+    })
+}
+
+/// The kernel is idle again after the request `parent`.
+pub(crate) fn idle(parent: &str) -> Msg {
+    Msg::Kernel(KernelEvent::Status {
+        parent: Some(MsgId::new(parent)),
+        state: KernelStatus::Idle,
+    })
+}
+
+/// Run the selected cell of a session without a kernel as far as its send,
+/// returning the effects of the start.
+pub(crate) fn until_execute(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
+    assert_eq!(press(session, painter, KeyCode::Char('r')), [Effect::Find]);
+    let _ = crate::session::update(session, found(), painter);
+    crate::session::update(session, started(), painter)
+}
+
+/// A renderer that draws images with half-blocks.
+pub(crate) fn halfblocks() -> ImageRenderer {
+    renderer(
+        ProtocolType::Halfblocks,
+        ColorDepth::TrueColor,
+        crate::image_cache::DEFAULT_LIMIT,
+    )
+}
+
+/// The rows of a frame drawn from `screen`, the way a terminal shows them.
+pub(crate) fn rows_of(screen: &Screen<'_>) -> Vec<String> {
+    rows_with(screen, &mut halfblocks())
+}
+
+/// The rows of a frame drawn from `screen` with the renderer `images`.
+pub(crate) fn rows_with(screen: &Screen<'_>, images: &mut ImageRenderer) -> Vec<String> {
+    let (columns, rows) = (screen.viewer.columns, screen.viewer.rows);
+    let mut buf = Buffer::empty(Rect::new(0, 0, columns, rows));
+    crate::viewer_view::view(screen, &mut buf, images);
+    (0..rows)
+        .map(|y| {
+            let mut text = String::new();
+            let mut x = 0;
+            while x < columns {
+                let symbol = buf[(x, y)].symbol();
+                text.push_str(symbol);
+                // The cells after a wide character hold nothing of their own.
+                let width = ratatui::text::Span::raw(symbol).width().max(1);
+                x += u16::try_from(width).expect("a narrow symbol");
+            }
+            text
+        })
+        .collect()
+}
+
+/// Output `text` on the stdout of the request `parent`.
+pub(crate) fn kernel_stream(parent: &str, text: &str) -> Msg {
+    Msg::Kernel(KernelEvent::Iopub(IopubMsg::Stream {
+        parent: MsgId::new(parent),
+        name: "stdout".to_owned(),
+        text: text.to_owned(),
+    }))
+}
+
+/// Draw the screen of `session` with a half-block renderer.
+pub(crate) fn session_frame(session: &Session) -> String {
+    frame_of(&session.screen(), &mut halfblocks())
+}
+
+/// The kernel was killed.
+pub(crate) fn died() -> Msg {
+    Msg::Kernel(KernelEvent::Died {
+        exit: ProcessExit::Signal(9),
+        stderr_tail: "Killed\n".to_owned(),
+    })
 }

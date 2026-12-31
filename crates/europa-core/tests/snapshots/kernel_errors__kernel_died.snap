@@ -1,0 +1,8 @@
+---
+source: crates/europa-core/tests/kernel_errors.rs
+expression: silent
+---
+The kernel died (killed by signal 9).
+
+Its variables are gone. The outputs shown so far are kept.
+Run a cell to start a new kernel.

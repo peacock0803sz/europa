@@ -72,6 +72,7 @@ fn failures_end_cells_as_error() {
         enqueue("c2"),
         sent("c1", "m1"),
         reply("m1", ReplyStatus::Error),
+        enqueue("c2"),
         sent("c2", "m2"),
         reply("m2", ReplyStatus::Aborted),
     ];
@@ -127,7 +128,7 @@ fn unknown_ids_do_not_disturb() {
 }
 
 #[test]
-fn late_output_still_maps_before_idle() {
+fn late_output_maps_until_the_cell_runs_again() {
     let events = vec![
         enqueue("c1"),
         enqueue("c2"),
@@ -136,6 +137,10 @@ fn late_output_still_maps_before_idle() {
         sent("c2", "m2"),
         output("m1"),
         idle("m1"),
+        output("m1"),
+        enqueue("c1"),
+        reply("m2", ReplyStatus::Ok),
+        sent("c1", "m3"),
         output("m1"),
     ];
     insta::assert_snapshot!("exec-late-output", trace(&events));

@@ -6,4 +6,4 @@ expression: trace(&events)
 {"event":"sent","cell_id":"c1","msg_id":"m1"} => {"effect":null,"cell":null} | {"queue":[],"running":{"cell_id":"c1","msg_id":"m1","idle_seen":false},"results":{},"correlation":{"m1":"c1"},"dirty":false}
 {"event":"output","parent":"m1"} => {"effect":null,"cell":"c1"} | {"queue":[],"running":{"cell_id":"c1","msg_id":"m1","idle_seen":false},"results":{},"correlation":{"m1":"c1"},"dirty":true}
 {"event":"reply","parent":"m1","status":"Ok"} => {"effect":null,"cell":"c1"} | {"queue":[],"running":null,"results":{"c1":"Done"},"correlation":{"m1":"c1"},"dirty":true}
-{"event":"idle","parent":"m1"} => {"effect":null,"cell":null} | {"queue":[],"running":null,"results":{"c1":"Done"},"correlation":{},"dirty":true}
+{"event":"idle","parent":"m1"} => {"effect":null,"cell":null} | {"queue":[],"running":null,"results":{"c1":"Done"},"correlation":{"m1":"c1"},"dirty":true}

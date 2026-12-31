@@ -78,7 +78,7 @@ fn waiting_cells_have_no_link_yet() {
 }
 
 #[test]
-fn links_survive_until_idle_and_then_drop() {
+fn links_outlive_the_run_until_the_cell_is_sent_again() {
     use europa_core::CellExecState;
     let mut state = ExecState::default();
     let _ = apply(&mut state, enqueue("c1"));
@@ -89,13 +89,20 @@ fn links_survive_until_idle_and_then_drop() {
     // Late output still maps while idle is pending.
     assert_eq!(apply(&mut state, output("m1")).cell, Some("c1".to_owned()));
     assert_eq!(state.state("c1"), CellExecState::Done);
-    // Next cell runs while the old link waits for idle.
+    // Next cell runs while the old link stays.
     assert_eq!(state.running(), Some("c2"));
     let _ = apply(&mut state, sent("c2", "m2"));
+    let _ = apply(&mut state, idle("m1"));
     assert_eq!(state.cell_for(&MsgId::new("m1")), Some("c1"));
     assert_eq!(state.cell_for(&MsgId::new("m2")), Some("c2"));
-    let _ = apply(&mut state, idle("m1"));
+    assert_eq!(apply(&mut state, output("m1")).cell, Some("c1".to_owned()));
+    // The next run of the cell takes its place.
+    let _ = apply(&mut state, reply("m2", ReplyStatus::Ok));
+    let _ = apply(&mut state, enqueue("c1"));
+    assert_eq!(state.cell_for(&MsgId::new("m1")), Some("c1"));
+    let _ = apply(&mut state, sent("c1", "m3"));
     assert_eq!(apply(&mut state, output("m1")), Applied::default());
+    assert_eq!(apply(&mut state, output("m3")).cell, Some("c1".to_owned()));
 }
 
 #[test]
@@ -133,7 +140,7 @@ fn idle_before_reply_keeps_the_link() {
     let applied = apply(&mut state, reply("m1", ReplyStatus::Ok));
     assert_eq!(state.state("c1"), CellExecState::Done);
     assert!(applied.effect.is_some());
-    assert_eq!(state.cell_for(&MsgId::new("m1")), None);
+    assert_eq!(state.cell_for(&MsgId::new("m1")), Some("c1"));
     round_trip(&state);
 }
 

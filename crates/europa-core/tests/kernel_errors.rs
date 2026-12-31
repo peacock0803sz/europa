@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use europa_core::{KernelError, KernelOp, ProcessExit, SpawnError, SpawnErrorKind};
+use europa_core::{
+    kernel_died_message, KernelError, KernelOp, ProcessExit, SpawnError, SpawnErrorKind,
+};
 
 fn spawn(kind: SpawnErrorKind, tail: &str) -> SpawnError {
     SpawnError {
@@ -56,6 +58,28 @@ fn snapshots_spawn_error_messages() {
 }
 
 #[test]
+fn snapshots_a_working_directory_that_cannot_be_used() {
+    let text = spawn(
+        SpawnErrorKind::WorkingDirectory {
+            dir: "/home/user/proj/nb".into(),
+            message: "No such file or directory (os error 2)".to_owned(),
+        },
+        "",
+    )
+    .to_string();
+    insta::assert_snapshot!("spawn_working_directory", text);
+    assert!(text.contains("/home/user/proj/nb"), "{text}");
+    assert!(
+        text.contains("No such file or directory (os error 2)"),
+        "{text}"
+    );
+    assert!(text.contains("Check that the directory exists"), "{text}");
+    // The interpreter is fine; installing anything would not help.
+    assert!(!text.contains("ipykernel"), "{text}");
+    assert!(!text.contains("interpreter"), "{text}");
+}
+
+#[test]
 fn snapshots_long_stderr_tail() {
     let lines: Vec<String> = (1..=25).map(|n| format!("line{n}")).collect();
     let tail = format!("{}\n", lines.join("\n"));
@@ -84,6 +108,26 @@ fn states_next_action_in_message() {
         ipykernel.contains("-m pip install ipykernel"),
         "{ipykernel}"
     );
+}
+
+#[test]
+fn snapshots_the_message_of_a_dead_kernel() {
+    let silent = kernel_died_message(ProcessExit::Signal(9), "");
+    insta::assert_snapshot!("kernel_died", silent);
+
+    let lines: Vec<String> = (1..=25).map(|n| format!("line{n}")).collect();
+    let tail = format!("{}\n", lines.join("\n"));
+    let noisy = kernel_died_message(ProcessExit::Code(1), &tail);
+    insta::assert_snapshot!("kernel_died_stderr", noisy);
+
+    for text in [&silent, &noisy] {
+        assert!(text.contains("Its variables are gone."), "{text}");
+        assert!(text.contains("Run a cell to start a new kernel."), "{text}");
+    }
+    assert!(!silent.contains("stderr:"), "{silent}");
+    assert!(noisy.contains("stderr:\nline6\n"), "{noisy}");
+    assert!(noisy.contains("line25"), "{noisy}");
+    assert!(!noisy.contains("line5\n"), "{noisy}");
 }
 
 #[test]

@@ -5,12 +5,47 @@
 //! escape sequence and control character is dropped, so that nothing in the
 //! result can change the state of the terminal it is drawn on.
 
-use std::iter::Peekable;
 use std::str::Chars;
 
 use europa_core::{Color, Style, StyledSpan};
 
-type Input<'a> = Peekable<Chars<'a>>;
+/// The text that is still to be read.
+struct Input<'a>(Chars<'a>);
+
+impl<'a> Input<'a> {
+    fn new(text: &'a str) -> Self {
+        Self(text.chars())
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.0.clone().next()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        self.0.next()
+    }
+
+    /// Take the text before the first byte that `keep` turns down.
+    ///
+    /// Reading bytes and copying nothing keeps long outputs quick. `keep` must
+    /// give one answer for all bytes beyond ASCII, or a character could be cut.
+    fn take_while(&mut self, keep: impl Fn(u8) -> bool) -> &'a str {
+        let text = self.0.as_str();
+        let end = text.bytes().position(|byte| !keep(byte));
+        let (taken, rest) = text.split_at(end.unwrap_or(text.len()));
+        self.0 = rest.chars();
+        taken
+    }
+
+    /// Go past `end` if it comes next, and return whether it did.
+    fn take(&mut self, end: &str) -> bool {
+        let rest = self.0.as_str().strip_prefix(end);
+        if let Some(rest) = rest {
+            self.0 = rest.chars();
+        }
+        rest.is_some()
+    }
+}
 
 /// Keep only the visible characters of `text`, dropping escape sequences.
 ///
@@ -19,12 +54,12 @@ type Input<'a> = Peekable<Chars<'a>>;
 /// Newlines and tabs are kept and every other control character is dropped.
 pub(crate) fn strip(text: &str) -> String {
     let mut kept = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut input = Input::new(text);
+    while let Some(c) = input.next() {
         match c {
             '\u{1b}' => {
                 let mut ignored = Style::default();
-                escape(&mut chars, &mut ignored);
+                escape(&mut input, &mut ignored);
             }
             c if c.is_control() && c != '\n' && c != '\t' => {}
             c => kept.push(c),
@@ -41,24 +76,77 @@ pub(crate) fn strip(text: &str) -> String {
 /// that ends in a newline or in an escape sequence adds no empty line.
 pub(crate) fn parse(body: &str) -> Vec<Vec<StyledSpan>> {
     let mut lines = Vec::new();
-    let mut runs: Vec<StyledSpan> = Vec::new();
     let mut style = Style::default();
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\n' => lines.push(std::mem::take(&mut runs)),
-            '\u{1b}' => escape(&mut chars, &mut style),
-            // C1 controls such as U+009B are dropped like the other controls
-            // instead of starting a sequence: UTF-8 terminals mostly ignore
-            // them and kernels do not send them.
-            c if c.is_control() && c != '\t' => {}
-            c => push(&mut runs, c, style),
+    // No escape sequence reaches past a newline, so each line can be read on
+    // its own once the style is carried over.
+    for line in body.split_inclusive('\n') {
+        let (line, ended) = match line.strip_suffix('\n') {
+            Some(line) => (line, true),
+            None => (line, false),
+        };
+        let runs = parse_line(line, &mut style);
+        if ended || !runs.is_empty() {
+            lines.push(runs);
         }
     }
-    if !runs.is_empty() {
-        lines.push(runs);
-    }
     lines
+}
+
+/// Read one line without a newline as runs of one style, starting with
+/// `style` and leaving in it the style the line ends in.
+pub(crate) fn parse_line(line: &str, style: &mut Style) -> Vec<StyledSpan> {
+    let mut runs: Vec<StyledSpan> = Vec::new();
+    let mut visible = Visible::new(line, *style);
+    for (c, style) in visible.by_ref() {
+        push(&mut runs, c, style);
+    }
+    *style = visible.style;
+    runs
+}
+
+/// The visible characters of one line without a newline, each with its style.
+pub(crate) struct Visible<'a> {
+    input: Input<'a>,
+    /// The style after the characters read so far. Once all are read, it is
+    /// the one the line ends in.
+    pub(crate) style: Style,
+}
+
+impl<'a> Visible<'a> {
+    /// Read `line`, which starts in `style`.
+    pub(crate) fn new(line: &'a str, style: Style) -> Self {
+        Self {
+            input: Input::new(line),
+            style,
+        }
+    }
+
+    /// Step over the printable ASCII that comes next, returning how many
+    /// characters that is.
+    pub(crate) fn skip_ascii(&mut self) -> usize {
+        self.input
+            .take_while(|byte| matches!(byte, b' '..=b'~'))
+            .len()
+    }
+}
+
+impl Iterator for Visible<'_> {
+    type Item = (char, Style);
+
+    // `wrap::count` goes through the hidden lines of a long output with this.
+    #[inline]
+    fn next(&mut self) -> Option<(char, Style)> {
+        loop {
+            match self.input.next()? {
+                '\u{1b}' => escape(&mut self.input, &mut self.style),
+                // C1 controls such as U+009B are dropped like the other
+                // controls instead of starting a sequence: UTF-8 terminals
+                // mostly ignore them and kernels do not send them.
+                c if c.is_control() && c != '\t' => {}
+                c => return Some((c, self.style)),
+            }
+        }
+    }
 }
 
 fn push(runs: &mut Vec<StyledSpan>, c: char, style: Style) {
@@ -72,20 +160,22 @@ fn push(runs: &mut Vec<StyledSpan>, c: char, style: Style) {
 }
 
 /// Read the rest of an escape sequence, after its ESC.
-fn escape(chars: &mut Input<'_>, style: &mut Style) {
-    match chars.peek() {
+fn escape(input: &mut Input<'_>, style: &mut Style) {
+    match input.peek() {
         Some('[') => {
-            chars.next();
-            csi(chars, style);
+            input.next();
+            csi(input, style);
         }
         Some(']' | 'P' | 'X' | '^' | '_') => {
-            chars.next();
-            skip_string(chars);
+            input.next();
+            skip_string(input);
         }
         // Any other sequence is intermediate characters and a final one.
         Some(' '..='~') => {
-            while chars.next_if(|c| matches!(c, ' '..='/')).is_some() {}
-            let _ = chars.next_if(|c| matches!(c, '0'..='~'));
+            input.take_while(|byte| matches!(byte, b' '..=b'/'));
+            if let Some('0'..='~') = input.peek() {
+                input.next();
+            }
         }
         // The ESC stands alone, and what follows is ordinary text.
         _ => {}
@@ -93,26 +183,17 @@ fn escape(chars: &mut Input<'_>, style: &mut Style) {
 }
 
 /// Read a control sequence, after `ESC [`, and apply it if it is SGR.
-fn csi(chars: &mut Input<'_>, style: &mut Style) {
-    let mut params = String::new();
-    let mut intermediate = false;
-    while let Some(&c) = chars.peek() {
-        match c {
-            '0'..='?' => params.push(c),
-            ' '..='/' => intermediate = true,
-            '@'..='~' => {
-                chars.next();
-                // `<`, `=`, `>` and `?` mark a private sequence, not SGR.
-                if c == 'm' && !intermediate && params.bytes().all(|byte| byte <= b';') {
-                    sgr(&params, style);
-                }
-                return;
-            }
-            // Not part of a sequence, so the sequence ends here and the
-            // character is read as the text or sequence it is.
-            _ => return,
-        }
-        chars.next();
+fn csi(input: &mut Input<'_>, style: &mut Style) {
+    let params = input.take_while(|byte| matches!(byte, b' '..=b'?'));
+    // Another character is not part of the sequence, so the sequence ends here
+    // and the character is read as the text or sequence it is.
+    let Some('@'..='~') = input.peek() else {
+        return;
+    };
+    // `<`, `=`, `>` and `?` mark a private sequence and an intermediate
+    // character another one, neither of which is SGR.
+    if input.next() == Some('m') && params.bytes().all(|byte| matches!(byte, b'0'..=b';')) {
+        sgr(params, style);
     }
 }
 
@@ -122,27 +203,9 @@ fn csi(chars: &mut Input<'_>, style: &mut Style) {
 /// would then swallow the rest of the output, so a newline ends it, and so
 /// does an ESC that does not start `ESC \`. A sequence that is well formed
 /// holds neither, so it is read as a terminal reads it.
-fn skip_string(chars: &mut Input<'_>) {
-    while let Some(&c) = chars.peek() {
-        match c {
-            '\u{7}' => {
-                chars.next();
-                return;
-            }
-            '\n' => return,
-            '\u{1b}' => {
-                let mut ahead = chars.clone();
-                ahead.next();
-                if ahead.next() == Some('\\') {
-                    *chars = ahead;
-                }
-                return;
-            }
-            _ => {
-                chars.next();
-            }
-        }
-    }
+fn skip_string(input: &mut Input<'_>) {
+    input.take_while(|byte| !matches!(byte, b'\x07' | b'\n' | b'\x1b'));
+    let _ = input.take("\u{7}") || input.take("\u{1b}\\");
 }
 
 /// Apply the arguments of an SGR sequence, separated by `;`.

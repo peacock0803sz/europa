@@ -575,16 +575,31 @@ impl Notebook {
     /// highlighted, whatever this returns.
     #[must_use]
     pub fn source_language(&self) -> SourceLanguage {
-        let name = |key: &str, field: &str| match self.metadata.get(key) {
+        self.metadata_string("language_info", "name")
+            .or_else(|| self.metadata_string("kernelspec", "language"))
+            .map_or(SourceLanguage::Python, SourceLanguage::from_name)
+    }
+
+    /// The name of the kernel the notebook asks for, from
+    /// `metadata.kernelspec.name`.
+    ///
+    /// `None` when the name is missing, is not a string, or is empty.
+    #[must_use]
+    pub fn kernel_name(&self) -> Option<&str> {
+        self.metadata_string("kernelspec", "name")
+            .filter(|name| !name.is_empty())
+    }
+
+    /// The string at `metadata[key][field]`, if both levels hold what is
+    /// expected.
+    fn metadata_string(&self, key: &str, field: &str) -> Option<&str> {
+        match self.metadata.get(key) {
             Some(JsonValue::Object(object)) => match object.get(field) {
-                Some(JsonValue::String(name)) => Some(name.as_str()),
+                Some(JsonValue::String(value)) => Some(value),
                 _ => None,
             },
             _ => None,
-        };
-        name("language_info", "name")
-            .or_else(|| name("kernelspec", "language"))
-            .map_or(SourceLanguage::Python, SourceLanguage::from_name)
+        }
     }
 }
 

@@ -41,7 +41,9 @@
 //!
 //! Output messages from the kernel are folded into the cell with
 //! [`apply_iopub`]. A `\r` overwrites the current line, so a progress bar
-//! leaves only its latest state.
+//! leaves only its latest state. When the request of a run is sent,
+//! [`begin_run`] records its message id and drops the result of the cell's
+//! previous run.
 //!
 //! ```
 //! use europa_core::{apply_iopub, ExecEvent, ExecState, IopubMsg, MsgId};
@@ -164,12 +166,12 @@ pub use discovery::{
 pub use error::ParseError;
 pub use exec::{Applied, CellExecState, ExecEffect, ExecEvent, ExecState, MsgId, ReplyStatus};
 pub use io::{parse, serialize};
-pub use iopub::{apply_iopub, resolve_carriage_returns, IopubApplied, IopubMsg};
+pub use iopub::{apply_iopub, begin_run, resolve_carriage_returns, IopubApplied, IopubMsg};
 pub use json::{JsonMap, JsonNumber, JsonValue};
 pub use kernel::{
-    admit, next_state, Admission, KernelError, KernelEvent, KernelInfo, KernelLaunch, KernelOp,
-    KernelState, KernelStatus, KernelTransition, LanguageInfo, ProcessExit, SpawnError,
-    SpawnErrorKind, WarningReason,
+    admit, kernel_died_message, next_state, Admission, KernelError, KernelEvent, KernelInfo,
+    KernelLaunch, KernelOp, KernelState, KernelStatus, KernelTransition, LanguageInfo, ProcessExit,
+    SpawnError, SpawnErrorKind, WarningReason,
 };
 pub use normalize::MultilineText;
 pub use notebook::{Cell, Notebook, Output};

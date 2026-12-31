@@ -7,15 +7,21 @@
 //! [`ExecEvent::Sent`]. This keeps the creation of message ids and IO outside
 //! the transition, so the same event sequence always yields the same state.
 //! Pending clears are the exception: [`crate::apply_iopub`] records and ends
-//! them, and events only drop them together with their correlation entries.
+//! them, and events only drop them, when their run ends or together with their
+//! correlation entries.
+//!
+//! A failed or aborted run takes the rest of the queue with it: nothing is
+//! promoted, and the cancelled cells are reported in [`Applied::cancelled`].
 //!
 //! Cell status is derived from queue, running slot, and results rather than
-//! stored per cell. A correlation entry is kept until both `execute_reply` and
-//! `status: idle` have been observed for its message id, in either order, so
-//! late outputs still map to their original cell. [`ExecEvent::Reset`] and
-//! [`ExecEvent::RemoveCell`] drop entries early, so outputs arriving after
-//! them are not mapped. Send failures and lost kernels are recovered by the
-//! caller with [`ExecEvent::Reset`].
+//! stored per cell. A correlation entry outlives its run, because output can
+//! arrive after both `execute_reply` and `status: idle`: ipykernel sends what
+//! child processes and C code write from a thread of its own, and a thread of
+//! the cell can print at any time. Such output still maps to its original cell.
+//! [`ExecEvent::Reset`], [`ExecEvent::RemoveCell`] and the [`ExecEvent::Sent`]
+//! of the cell's next run drop the entry, so outputs arriving after them are
+//! not mapped. Send failures and lost kernels are recovered by the caller with
+//! [`ExecEvent::Reset`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -129,6 +135,8 @@ pub(crate) struct Running {
 /// 4. If the queue is non-empty, a cell is running.
 /// 5. Every pending clear is keyed by a message id that has a correlation
 ///    entry.
+/// 6. The correlation map has at most one entry for each cell, that of its last
+///    run.
 ///
 /// ```
 /// use europa_core::{CellExecState, ExecEvent, ExecState, MsgId, ReplyStatus};
@@ -222,6 +230,12 @@ impl<'de> serde::Deserialize<'de> for ExecState {
                 "invariant 5 violated: pending_clear must only hold correlated message ids",
             ));
         }
+        let mut linked = std::collections::BTreeSet::new();
+        if fields.correlation.values().any(|cell| !linked.insert(cell)) {
+            return Err(serde::de::Error::custom(
+                "invariant 6 violated: correlation must hold one message id per cell",
+            ));
+        }
         Ok(Self {
             queue: fields.queue,
             running: fields.running,
@@ -251,6 +265,10 @@ pub enum ExecEvent {
     },
     /// `Execute` was handled and `execute_request` returned this message id.
     ///
+    /// Drops the correlation entry of the cell's last run and its pending
+    /// clear. The reply of that run can have overtaken its last output, which
+    /// would otherwise be added to the result of this run.
+    ///
     /// Ignored when `cell_id` is not the running cell or the running cell
     /// already has a message id.
     Sent {
@@ -261,12 +279,16 @@ pub enum ExecEvent {
     },
     /// An `execute_reply` arrived on the shell channel.
     ///
-    /// Records the terminal result of the running cell and promotes the next
-    /// queued cell. Ignored when `parent` is not the running cell's message
-    /// id; [`Applied::cell`] is then `None`, so callers can log the unknown id.
+    /// Records the terminal result of the running cell. On `Ok` the next
+    /// queued cell is promoted. On `Error` and `Aborted` nothing is promoted:
+    /// the queue is emptied, the cells in it lose any earlier result, and
+    /// their ids are listed in [`Applied::cancelled`] in queue order. A failed
+    /// cell that was also queued for a rerun is listed and keeps its error.
+    /// Ignored when `parent` is not the running cell's message id;
+    /// [`Applied::cell`] is then `None`, so callers can log the unknown id.
     ///
-    /// When it drops the correlation entry, it drops the pending clear for the
-    /// same id too.
+    /// Keeps the correlation entry. When `status: idle` came first, the run
+    /// ends here and its pending clear is dropped.
     Reply {
         /// Parent message id of the reply.
         parent: MsgId,
@@ -290,10 +312,9 @@ pub enum ExecEvent {
     },
     /// `status: idle` arrived on iopub.
     ///
-    /// For the running cell's message id this only marks idle as seen and
-    /// keeps the correlation entry until `Reply`; for a finished cell it drops
-    /// the entry and its pending clear. Ignored when `parent` has no
-    /// correlation entry.
+    /// For the running cell's message id this only marks idle as seen; for a
+    /// finished cell the run ends here and its pending clear is dropped. Keeps
+    /// the correlation entry either way. Ignored when `parent` has none.
     Idle {
         /// Parent message id of the idle status.
         parent: MsgId,
@@ -332,7 +353,7 @@ pub enum ExecEvent {
 #[serde(tag = "effect", rename_all = "snake_case")]
 pub enum ExecEffect {
     /// Send `execute_request` for this cell, then apply `Sent` with the
-    /// returned id before any other event.
+    /// returned id before any event of the kernel.
     Execute {
         /// Cell to execute.
         cell_id: String,
@@ -347,6 +368,11 @@ pub struct Applied {
     pub effect: Option<ExecEffect>,
     /// Cell a reply or output mapped to, if any.
     pub cell: Option<String>,
+    /// Ids of the cells a failed run took off the queue, in queue order.
+    ///
+    /// Left out of the serialized form when empty, and optional when read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled: Vec<String>,
 }
 
 impl ExecState {
@@ -376,6 +402,7 @@ impl ExecState {
                 Applied {
                     effect: self.promote(),
                     cell: None,
+                    cancelled: Vec::new(),
                 }
             }
             ExecEvent::Sent { cell_id, msg_id } => {
@@ -389,6 +416,9 @@ impl ExecState {
                 if let Some(running) = self.running.as_mut() {
                     running.msg_id = Some(msg_id.clone());
                 }
+                // What the last run of the cell still sends belongs to the
+                // result that this run replaces.
+                self.forget_runs(&cell_id);
                 self.correlation.insert(msg_id, cell_id);
                 Applied::default()
             }
@@ -405,22 +435,33 @@ impl ExecState {
                     ReplyStatus::Ok => Outcome::Done,
                     ReplyStatus::Error | ReplyStatus::Aborted => Outcome::Error,
                 };
+                // A failure takes every waiting cell off the queue. Their
+                // earlier results go too, or a cell that was queued again
+                // while it ran, and then succeeded, would read as done.
+                let cancelled: Vec<String> = match outcome {
+                    Outcome::Done => Vec::new(),
+                    Outcome::Error => self.queue.drain(..).collect(),
+                };
+                for cell_id in &cancelled {
+                    self.results.remove(cell_id);
+                }
+                // Set after the cancelled results are gone, so that a failed
+                // cell that was also waiting for a rerun keeps its error.
                 self.results.insert(running.cell_id.clone(), outcome);
                 if running.idle_seen {
-                    self.correlation.remove(&parent);
                     self.pending_clear.remove(&parent);
                 }
                 Applied {
+                    // Nothing is left to promote after a failure.
                     effect: self.promote(),
                     cell: Some(running.cell_id),
+                    cancelled,
                 }
             }
             ExecEvent::RemoveCell { cell_id } => {
                 self.queue.retain(|queued| *queued != cell_id);
                 self.results.remove(&cell_id);
-                self.correlation.retain(|_, linked| *linked != cell_id);
-                self.pending_clear
-                    .retain(|parent| self.correlation.contains_key(parent));
+                self.forget_runs(&cell_id);
                 let was_running = self
                     .running
                     .as_ref()
@@ -432,6 +473,7 @@ impl ExecState {
                 Applied {
                     effect: self.promote(),
                     cell: None,
+                    cancelled: Vec::new(),
                 }
             }
             ExecEvent::Output { parent } => match self.correlation.get(&parent) {
@@ -441,6 +483,7 @@ impl ExecState {
                     Applied {
                         effect: None,
                         cell: Some(cell_id),
+                        cancelled: Vec::new(),
                     }
                 }
                 None => Applied::default(),
@@ -456,7 +499,6 @@ impl ExecState {
                     }
                     return Applied::default();
                 }
-                self.correlation.remove(&parent);
                 self.pending_clear.remove(&parent);
                 Applied::default()
             }
@@ -519,6 +561,15 @@ impl ExecState {
         }
     }
 
+    /// Drop the correlation entries of the runs of `cell_id`, along with the
+    /// pending clears of those entries, so that what they still send changes
+    /// nothing.
+    fn forget_runs(&mut self, cell_id: &str) {
+        self.correlation.retain(|_, linked| linked != cell_id);
+        self.pending_clear
+            .retain(|parent| self.correlation.contains_key(parent));
+    }
+
     /// Iterate the waiting queue from front to back.
     pub fn queue(&self) -> impl Iterator<Item = &str> + '_ {
         self.queue.iter().map(String::as_str)
@@ -541,7 +592,7 @@ impl ExecState {
     /// Whether the run with this parent id received `clear_output(wait=true)`
     /// and has not cleared its outputs yet.
     ///
-    /// The pending state also ends, without clearing, when the run's
+    /// The pending state also ends, without clearing, when the run ends or its
     /// correlation entry is dropped.
     #[must_use]
     pub fn is_clear_pending(&self, parent: &MsgId) -> bool {
@@ -711,6 +762,9 @@ mod tests {
         // Invariant 5: pending clear without a correlation entry.
         let orphan_clear = r#"{"queue":[],"running":null,"results":{},"correlation":{},"dirty":false,"pending_clear":["m1"]}"#;
         assert_violates(orphan_clear, 5);
+        // Invariant 6: entries of two runs of one cell.
+        let two_runs = r#"{"queue":[],"running":null,"results":{},"correlation":{"m1":"c1","m2":"c1"},"dirty":false}"#;
+        assert_violates(two_runs, 6);
     }
 
     #[test]

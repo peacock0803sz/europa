@@ -1,0 +1,34 @@
+---
+source: crates/europa-tui/src/tests/viewer_view.rs
+expression: "common::frame(&viewer, &notebook)"
+---
+Position { cell: 0, row: 0 }
+Buffer {
+    area: Rect { x: 0, y: 0, width: 40, height: 12 },
+    content: [
+        "== 1 code [1] ==========================",
+        "x = 1                                   ",
+        ">> 2 markdown ==========================",
+        "T                                       ",
+        "== 3 raw ===============================",
+        "r                                       ",
+        "                                        ",
+        "                                        ",
+        "                                        ",
+        "                                        ",
+        "                                        ",
+        "test.ipynb      no kernel  cell 2  1-3/3",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, modifier: BOLD,
+        x: 0, y: 1, fg: Reset, bg: Reset, modifier: NONE,
+        x: 4, y: 1, fg: Indexed(6), bg: Reset, modifier: NONE,
+        x: 5, y: 1, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 2, fg: Reset, bg: Reset, modifier: BOLD,
+        x: 0, y: 3, fg: Reset, bg: Reset, modifier: BOLD | UNDERLINED,
+        x: 1, y: 3, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 4, fg: Reset, bg: Reset, modifier: BOLD,
+        x: 0, y: 5, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 11, fg: Reset, bg: Reset, modifier: REVERSED,
+    ]
+}

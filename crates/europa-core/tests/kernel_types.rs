@@ -105,6 +105,10 @@ fn round_trips_info_launch_errors() {
         SpawnErrorKind::ConnectFailed {
             message: "refused".to_owned(),
         },
+        SpawnErrorKind::WorkingDirectory {
+            dir: "/proj/nb".into(),
+            message: "Permission denied (os error 13)".to_owned(),
+        },
     ] {
         round_trip(&SpawnError {
             kind,
@@ -191,6 +195,35 @@ fn maps_nothing_else_to_exec_events() {
 }
 
 #[test]
+fn reads_the_kernel_name_from_the_kernelspec() {
+    let notebook = |metadata: &str| {
+        let text =
+            format!(r#"{{"nbformat":4,"nbformat_minor":5,"metadata":{metadata},"cells":[]}}"#);
+        europa_core::parse(text.as_bytes()).expect("loads")
+    };
+    assert_eq!(
+        notebook(r#"{"kernelspec":{"name":"py312"}}"#).kernel_name(),
+        Some("py312")
+    );
+    for metadata in [
+        r#"{"kernelspec":{"name":""}}"#,
+        r#"{"kernelspec":{"name":3}}"#,
+        r#"{"kernelspec":{"display_name":"Python 3"}}"#,
+        r#"{}"#,
+        r#"{"kernelspec":"python3"}"#,
+    ] {
+        assert_eq!(notebook(metadata).kernel_name(), None, "{metadata}");
+    }
+    // A notebook that names no kernel still launches under the default name.
+    let unnamed = notebook("{}");
+    let launch = KernelLaunch::new(
+        "/usr/bin/python3",
+        unnamed.kernel_name().unwrap_or_default(),
+    );
+    assert_eq!(launch.kernel_name, "python3");
+}
+
+#[test]
 fn launch_new_fills_defaults() {
     let launch = KernelLaunch::new("/usr/bin/python3", "");
     assert_eq!(launch.kernel_name, "python3");
@@ -199,6 +232,25 @@ fn launch_new_fills_defaults() {
     assert_eq!(launch.request_timeout, Duration::from_secs(10));
     assert_eq!(launch.shutdown_grace, Duration::from_secs(5));
     assert_eq!(launch.port_retries, 3);
+    assert_eq!(launch.cwd, None);
+}
+
+#[test]
+fn a_launch_carries_its_working_directory() {
+    let launch = KernelLaunch::new("/usr/bin/python3", "");
+    let moved = KernelLaunch {
+        cwd: Some("/proj/nb".into()),
+        ..launch.clone()
+    };
+    round_trip(&moved);
+
+    // A launch written before the field existed still loads.
+    let mut value = serde_json::to_value(&launch).expect("serializes");
+    value.as_object_mut().expect("an object").remove("cwd");
+    assert_eq!(
+        serde_json::from_value::<KernelLaunch>(value).expect("loads"),
+        launch
+    );
 }
 
 #[test]

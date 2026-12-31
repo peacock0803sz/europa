@@ -4,7 +4,7 @@ use common::{
     applied, clear, code, display, error, finish, input, notebook, outputs, result, running, shown,
     start, stream, update,
 };
-use europa_core::{apply_iopub, Cell, ExecEvent, MsgId, Output};
+use europa_core::{apply_iopub, Cell, CellExecState, ExecEvent, MsgId, Output};
 
 #[test]
 fn unknown_parent_changes_nothing() {
@@ -272,19 +272,29 @@ fn a_missing_parent_cell_replaces_nothing_in_other_cells() {
     assert_eq!(book, book_before);
 }
 
+// A thread or a child process of the cell can write after the reply and the
+// idle status.
 #[test]
-fn an_update_after_the_run_ended_changes_nothing() {
+fn output_after_the_run_ended_still_reaches_its_cell() {
     let mut exec = running("c1", "m1");
     let mut book = notebook(&["c1", "c2"]);
     let _ = apply_iopub(&mut exec, &mut book, &display("m1", Some("p"), "0%"));
     finish(&mut exec, "m1");
-    let (exec_before, book_before) = (exec.clone(), book.clone());
+    start(&mut exec, "c2", "m2");
+    let _ = exec.apply(ExecEvent::Saved);
 
-    let late = apply_iopub(&mut exec, &mut book, &update("m1", "p", "1%"));
+    for msg in [update("m1", "p", "1%"), stream("m1", "stdout", "late")] {
+        let late = apply_iopub(&mut exec, &mut book, &msg);
+        assert_eq!(late, applied("c1", &["c1"]));
+    }
 
-    assert_eq!(late, None);
-    assert_eq!(exec, exec_before);
-    assert_eq!(book, book_before);
+    assert_eq!(
+        shown(&book, "c1"),
+        r#"display:{"text/plain":"1%"}, stdout:"late""#
+    );
+    assert_eq!(shown(&book, "c2"), "");
+    assert_eq!(exec.state("c1"), CellExecState::Done);
+    assert!(exec.is_dirty());
 }
 
 #[test]

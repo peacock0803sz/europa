@@ -301,12 +301,10 @@ mod tests {
         static REGISTRY: Registry = Registry::new();
         let dir = tempfile::tempdir().expect("temp dir");
         let python = write(&dir, "python", b"\x7fXYZ");
-        // Both platforms run a file without a `#!` line through `/bin/sh`,
-        // whose complaint then explains the failure. On Linux the kernel
-        // refuses the file and glibc's `execvp` retries it; the Linux-only
-        // `pre_exec` hook makes Rust use that call rather than
-        // `posix_spawnp`. macOS starts the child with `posix_spawnp`, which
-        // retries the file itself.
+        // Linux and macOS refuse a file without a `#!` line, and `execvp` then
+        // runs it through `/bin/sh`, whose complaint explains the failure.
+        // The `pre_exec` hook makes Rust use that call rather than
+        // `posix_spawnp`.
         let outcome = run(&python, LONG, &REGISTRY).await;
         let ProbeOutcome::CannotImport { stderr_tail, .. } = outcome else {
             panic!("{outcome:?}");

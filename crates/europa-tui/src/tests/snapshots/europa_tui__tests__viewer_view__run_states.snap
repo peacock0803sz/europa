@@ -1,0 +1,57 @@
+---
+source: crates/europa-tui/src/tests/viewer_view.rs
+expression: "common::frame(&viewer, &notebook)"
+---
+Position { cell: 0, row: 0 }
+Buffer {
+    area: Rect { x: 0, y: 0, width: 80, height: 24 },
+    content: [
+        ">> 1 code [1] queued ===========================================================",
+        "step(1)                                                                         ",
+        "== 2 code [2] running ==========================================================",
+        "step(2)                                                                         ",
+        "== 3 code [3] done =============================================================",
+        "step(3)                                                                         ",
+        "== 4 code [4] failed ===========================================================",
+        "step(4)                                                                         ",
+        "== 5 code [5] ==================================================================",
+        "step(5)                                                                         ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "test.ipynb                                              no kernel  cell 1  1-5/5",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, modifier: BOLD,
+        x: 0, y: 1, fg: Reset, bg: Reset, modifier: NONE,
+        x: 5, y: 1, fg: Indexed(6), bg: Reset, modifier: NONE,
+        x: 6, y: 1, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 2, fg: Reset, bg: Reset, modifier: BOLD,
+        x: 0, y: 3, fg: Reset, bg: Reset, modifier: NONE,
+        x: 5, y: 3, fg: Indexed(6), bg: Reset, modifier: NONE,
+        x: 6, y: 3, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 4, fg: Reset, bg: Reset, modifier: BOLD,
+        x: 0, y: 5, fg: Reset, bg: Reset, modifier: NONE,
+        x: 5, y: 5, fg: Indexed(6), bg: Reset, modifier: NONE,
+        x: 6, y: 5, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 6, fg: Reset, bg: Reset, modifier: BOLD,
+        x: 0, y: 7, fg: Reset, bg: Reset, modifier: NONE,
+        x: 5, y: 7, fg: Indexed(6), bg: Reset, modifier: NONE,
+        x: 6, y: 7, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 8, fg: Reset, bg: Reset, modifier: BOLD,
+        x: 0, y: 9, fg: Reset, bg: Reset, modifier: NONE,
+        x: 5, y: 9, fg: Indexed(6), bg: Reset, modifier: NONE,
+        x: 6, y: 9, fg: Reset, bg: Reset, modifier: NONE,
+        x: 0, y: 23, fg: Reset, bg: Reset, modifier: REVERSED,
+    ]
+}

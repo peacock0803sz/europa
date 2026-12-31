@@ -1,9 +1,17 @@
 mod background;
 mod cell_display;
 mod common;
+mod config;
+mod driver;
 mod image_draw;
 mod image_select;
 mod keymap;
+mod message;
+mod panic_hook;
 mod probe;
+mod real_kernel;
+mod runner;
+mod scripted;
+mod session;
 mod viewer;
 mod viewer_view;

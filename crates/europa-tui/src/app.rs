@@ -1,33 +1,38 @@
-//! Startup and event loop.
+//! Startup, the threads that read the terminal and the signals, and drawing.
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::Arc;
 
 use europa_core::{ImageProtocolChoice, RenderOptions};
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event;
+use ratatui::{DefaultTerminal, Terminal};
+use signal_hook::iterator::Signals;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::Instant;
 
+use crate::driver::{Driver, Event, ImagePainter, Turn};
 use crate::exit::{EX_DATAERR, EX_IOERR, EX_NOINPUT};
 use crate::image_view::{clear_screen, ImageRenderer};
-use crate::viewer::{self, Effect, Input, Viewer};
-use crate::viewer_view::{status_name, view};
-
-/// Message from background threads.
-enum Msg {
-    /// Terminal event.
-    Event(Event),
-    /// Signal number.
-    Signal(i32),
-    /// Input thread failed.
-    InputFailed(std::io::Error),
-}
+use crate::runner::{Backend, LocalBackend};
+use crate::session::Session;
+use crate::viewer_view::{placements, view, Screen};
 
 /// Run the viewer for `args`, returning the exit code.
 pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let path = match crate::cli::parse(args) {
         Ok(path) => path,
         Err(code) => return code,
+    };
+    // The kernel runs in the directory of the notebook, which has to be named
+    // from the root for that.
+    let path = match std::path::absolute(&path) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("europa: {}: {error}", path.display());
+            return ExitCode::from(EX_NOINPUT);
+        }
     };
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -51,9 +56,10 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         eprintln!("europa: standard output is not a terminal");
         return ExitCode::from(EX_IOERR);
     }
-    let mut signals = match signal_hook::iterator::Signals::new([
+    let signals = match Signals::new([
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGINT,
     ]) {
         Ok(signals) => signals,
         Err(error) => {
@@ -61,172 +67,162 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(EX_IOERR);
         }
     };
-    let mut terminal = match ratatui::try_init() {
-        Ok(terminal) => terminal,
-        Err(_) => {
-            ratatui::restore();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("europa: cannot start the async runtime: {error}");
             return ExitCode::from(EX_IOERR);
         }
     };
-    let mut renderer = ImageRenderer::new(ImageProtocolChoice::Auto);
+    // Before `try_init`, whose hook then restores the terminal before a panic
+    // is written.
+    crate::panic_hook::install();
+    let mut terminal = match ratatui::try_init() {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            let _ = ratatui::try_restore();
+            return unusable(&error);
+        }
+    };
+    // Asks the terminal before the input thread starts reading from it.
+    let mut images = ImageRenderer::new(ImageProtocolChoice::Auto);
     let size = match terminal.size() {
         Ok(size) => size,
-        Err(_) => {
-            ratatui::restore();
-            return ExitCode::from(EX_IOERR);
+        Err(error) => {
+            let _ = ratatui::try_restore();
+            return unusable(&error);
         }
     };
     let mut options =
         RenderOptions::new(std::num::NonZeroU16::new(size.width.max(1)).expect("non-zero"));
-    options.background = renderer.background();
-    options.cell_pixels = renderer.cell_pixels();
+    options.background = images.background();
+    options.cell_pixels = images.cell_pixels();
     let language = notebook.source_language();
-    let file_name = status_name(&path);
-    let mut viewer = {
-        let mut opener = viewer::NotebookRenderer {
-            notebook: &notebook,
-            language,
-            images: &mut renderer,
-        };
-        Viewer::open(
-            file_name,
-            notebook.cells.len(),
-            size.width,
-            size.height,
-            options,
-            &mut opener,
-        )
+    let mut painter = ImagePainter {
+        language,
+        images: &mut images,
     };
-    let (sender, receiver) = mpsc::channel::<Msg>();
-    let input_sender = sender.clone();
+    let session = Session::open(
+        notebook,
+        &path,
+        size.width,
+        size.height,
+        options,
+        &mut painter,
+    );
+    let (mut driver, input) = Driver::new(session, Arc::new(LocalBackend::new(path)), images);
+    watch(input, signals);
+    let end = runtime.block_on(run_loop(&mut terminal, &mut driver));
+    // `ratatui::restore` prints a failure to standard error, which panics when
+    // the window was closed, and the program would abort.
+    let _ = ratatui::try_restore();
+    // Restoring leaves the cursor hidden until the terminal is dropped, and the
+    // kernel can take seconds to end.
+    if terminal.show_cursor().is_err() {
+        // Dropping it would try again, and print the failure too.
+        std::mem::forget(terminal);
+    }
+    let (interrupt, code) = match end {
+        Turn::Quit { interrupt } => (interrupt, ExitCode::SUCCESS),
+        // The signal thread has killed the kernels, so nothing is waited for.
+        Turn::Signal(number) => return signalled(number),
+        Turn::InputLost(reason) => (driver.interrupts(), unusable(&reason)),
+        // The loop goes on after these.
+        Turn::Draw | Turn::Wait => (driver.interrupts(), ExitCode::from(EX_IOERR)),
+    };
+    match runtime.block_on(driver.stop(interrupt)) {
+        Some(number) => signalled(number),
+        None => code,
+    }
+}
+
+/// Say on standard error why the terminal cannot be used, and return the exit
+/// code for that. The terminal has to be restored before.
+fn unusable(reason: &dyn std::fmt::Display) -> ExitCode {
+    // `eprintln!` panics when standard error is the terminal that is gone.
+    let _ = writeln!(
+        std::io::stderr(),
+        "europa: cannot use the terminal: {reason}"
+    );
+    ExitCode::from(EX_IOERR)
+}
+
+/// The exit code of a program that the signal `number` ended.
+fn signalled(number: i32) -> ExitCode {
+    ExitCode::from((128 + number) as u8)
+}
+
+/// Send what the terminal and the signals report to the loop, each from a
+/// thread of its own because both block while waiting.
+fn watch(input: UnboundedSender<Event>, mut signals: Signals) {
+    let keys = input.clone();
     std::thread::spawn(move || loop {
         match event::read() {
             Ok(event) => {
-                if input_sender.send(Msg::Event(event)).is_err() {
+                if keys.send(Event::Terminal(event)).is_err() {
                     break;
                 }
             }
             Err(error) => {
-                let _ = input_sender.send(Msg::InputFailed(error));
+                let _ = keys.send(Event::InputFailed(error));
                 break;
             }
         }
     });
     std::thread::spawn(move || {
         for signal in signals.forever() {
-            if sender.send(Msg::Signal(signal)).is_err() {
+            // Killed from here, because the loop may be busy drawing.
+            europa_kernel::kill_all_kernels();
+            if input.send(Event::Signal(signal)).is_err() {
                 break;
             }
         }
     });
-    let mut failures = 0;
-    let code = loop {
-        let first = match receiver.recv() {
-            Ok(message) => message,
-            Err(_) => break ExitCode::from(EX_IOERR),
-        };
-        let mut pending = vec![first];
-        loop {
-            match receiver.try_recv() {
-                Ok(message) => pending.push(message),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
-        }
-        let mut quit = None;
-        for message in pending {
-            match message {
-                Msg::Event(Event::Key(key)) => {
-                    let Some(mapped) = crate::keymap::key_from(key) else {
-                        continue;
-                    };
-                    let mut cell_renderer = viewer::NotebookRenderer {
-                        notebook: &notebook,
-                        language,
-                        images: &mut renderer,
-                    };
-                    match viewer::update(&mut viewer, Input::Key(mapped), &mut cell_renderer) {
-                        Effect::None => {}
-                        Effect::Quit => {
-                            quit = Some(ExitCode::SUCCESS);
-                            break;
-                        }
-                    }
-                }
-                Msg::Event(Event::Resize(columns, rows)) => {
-                    renderer.on_resize();
-                    let input = Input::Resize {
-                        columns,
-                        rows,
-                        cell_pixels: renderer.cell_pixels(),
-                    };
-                    let mut cell_renderer = viewer::NotebookRenderer {
-                        notebook: &notebook,
-                        language,
-                        images: &mut renderer,
-                    };
-                    match viewer::update(&mut viewer, input, &mut cell_renderer) {
-                        Effect::None => {}
-                        Effect::Quit => {
-                            quit = Some(ExitCode::SUCCESS);
-                            break;
-                        }
-                    }
-                }
-                Msg::Event(_) => {}
-                Msg::Signal(number) => {
-                    quit = Some(ExitCode::from((128 + number) as u8));
-                    break;
-                }
-                Msg::InputFailed(error) => {
-                    let _ = error;
-                    quit = Some(ExitCode::from(EX_IOERR));
-                    break;
-                }
-            }
-        }
-        if let Some(code) = quit {
-            break code;
-        }
-        match draw_frame(&mut terminal, &viewer, &notebook, &mut renderer) {
-            Ok(()) => failures = 0,
-            Err(()) => {
-                failures += 1;
-                if failures >= 2 {
-                    break ExitCode::from(EX_IOERR);
-                }
-            }
-        }
-    };
-    ratatui::restore();
-    code
 }
 
-fn draw_frame(
-    terminal: &mut ratatui::DefaultTerminal,
-    viewer: &Viewer,
-    notebook: &europa_core::Notebook,
-    renderer: &mut ImageRenderer,
-) -> Result<(), ()> {
-    let area = ratatui::layout::Rect::new(0, 0, viewer.columns, viewer.rows);
-    let mut scratch = ratatui::buffer::Buffer::empty(area);
-    let placements = view(viewer, notebook, &mut scratch, renderer);
-    if renderer.placements_changed(&placements) {
-        clear_screen(terminal).map_err(|_| ())?;
-    }
-    match terminal.draw(|frame| {
-        view(viewer, notebook, frame.buffer_mut(), renderer);
-    }) {
-        Ok(_) => Ok(()),
-        Err(_) => {
-            renderer.fall_back_visible();
-            clear_screen(terminal).map_err(|_| ())?;
-            terminal
-                .draw(|frame| {
-                    view(viewer, notebook, frame.buffer_mut(), renderer);
-                })
-                .map_err(|_| ())?;
-            Ok(())
+/// Turn the loop and draw its frames until one of its turns ends it.
+async fn run_loop<B: Backend>(terminal: &mut DefaultTerminal, driver: &mut Driver<B>) -> Turn {
+    let mut failed = false;
+    loop {
+        match driver.turn().await {
+            Turn::Draw => {
+                let (screen, images) = driver.parts();
+                match draw_frame(terminal, &screen, images) {
+                    Ok(()) => failed = false,
+                    // The second time in a row. A terminal that cannot be written
+                    // ends the program like one that cannot be read.
+                    Err(error) if failed => return Turn::InputLost(error.to_string()),
+                    Err(_) => failed = true,
+                }
+                driver.drew(Instant::now());
+            }
+            Turn::Wait => {}
+            end => return end,
         }
     }
+}
+
+/// Draw a frame, and once more with half-blocks for its images when writing it
+/// fails.
+pub(crate) fn draw_frame<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    screen: &Screen<'_>,
+    renderer: &mut ImageRenderer,
+) -> Result<(), B::Error> {
+    if renderer.placements_changed(&placements(screen)) {
+        clear_screen(terminal)?;
+    }
+    let failed = terminal
+        .draw(|frame| view(screen, frame.buffer_mut(), renderer))
+        .is_err();
+    if failed {
+        renderer.fall_back_visible();
+        clear_screen(terminal)?;
+        terminal.draw(|frame| view(screen, frame.buffer_mut(), renderer))?;
+    }
+    Ok(())
 }

@@ -265,6 +265,17 @@ fn a_color_that_cannot_be_read_changes_nothing() {
 }
 
 #[test]
+fn a_sequence_that_only_ends_like_a_color_changes_nothing() {
+    for body in ["\u{1b}[>4;2mX", "\u{1b}[?1mX", "\u{1b}[1; mX"] {
+        assert_eq!(
+            spans(body),
+            [("X".to_owned(), Style::default())],
+            "{body:?}"
+        );
+    }
+}
+
+#[test]
 fn a_color_out_of_range_is_skipped_and_the_numbers_after_it_still_apply() {
     for body in ["\u{1b}[38;5;300;1mX", "\u{1b}[38:5:1;1mX"] {
         assert_eq!(spans(body), [("X".to_owned(), bold())], "{body:?}");

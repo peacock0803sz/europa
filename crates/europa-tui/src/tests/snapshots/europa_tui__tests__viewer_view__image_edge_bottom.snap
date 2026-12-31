@@ -17,7 +17,7 @@ Buffer {
         "x = 3                                   ",
         "x = 4                                   ",
         "x = 5                                   ",
-        "test.ipynb                         1-2/3",
+        "test.ipynb      no kernel  cell 1  1-2/3",
     ],
     styles: [
         x: 0, y: 0, fg: Rgb(16, 211, 50), bg: Rgb(16, 79, 60), modifier: NONE,

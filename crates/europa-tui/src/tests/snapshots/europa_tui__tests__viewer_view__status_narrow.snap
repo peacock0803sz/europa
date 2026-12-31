@@ -6,7 +6,7 @@ Position { cell: 0, row: 0 }
 Buffer {
     area: Rect { x: 0, y: 0, width: 12, height: 12 },
     content: [
-        "== 1 code [0",
+        ">> 1 code [0",
         "x = 0       ",
         "x = 1       ",
         "x = 2       ",
@@ -17,7 +17,7 @@ Buffer {
         "x = 7       ",
         "x = 8       ",
         "x = 9       ",
-        "test.ip1/100",
+        "no kernel  c",
     ],
     styles: [
         x: 0, y: 0, fg: Reset, bg: Reset, modifier: BOLD,

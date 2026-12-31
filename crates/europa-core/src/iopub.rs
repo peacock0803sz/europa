@@ -12,7 +12,7 @@
 //!   correlation entry and never leaks into a later run of the same cell.
 //! - A clear fires only when the same run next adds an output. A run that ends
 //!   while a clear is still pending keeps its outputs: the clear is dropped
-//!   with the correlation entry and never fires.
+//!   then and never fires.
 //! - `\r` rebuilds only the last line. A trailing `\r` stays in the text until
 //!   the next chunk shows whether it ends the line or overwrites it, which
 //!   keeps the result independent of how the text is chunked.
@@ -31,9 +31,9 @@
 //!   do.
 //! - A message whose parent has no correlation entry changes nothing, not even
 //!   outputs in other cells, because without the entry nothing ties it to a
-//!   run of this notebook. A run whose reply and idle status have both arrived
-//!   has no entry either, so, unlike in Jupyter, updates that a background
-//!   thread sends after that are dropped.
+//!   run of this notebook. The entry outlives the run, so, as in Jupyter, what
+//!   a thread or a child process sends after that still counts, until the cell
+//!   runs again.
 //! - Outputs bound to a display id before an [`ExecEvent::Reset`] are not
 //!   replaced afterwards. JupyterLab also forgets display ids on a restart,
 //!   but keeps them across an interrupt, since the kernel and its display
@@ -187,6 +187,59 @@ pub struct IopubApplied {
     /// The content of an output is never compared, so rewriting an output with
     /// the same content still lists its cell.
     pub changed: Vec<String>,
+}
+
+/// Record the message id of a run and drop the result of the cell's last run.
+///
+/// Call it once the request has been sent, so that a run that never started
+/// leaves the old result in place.
+///
+/// Steps:
+///
+/// 1. Check that `cell_id` is the running cell and has no message id yet.
+///    Otherwise [`ExecEvent::Sent`] would be ignored: change neither `exec`
+///    nor the notebook, and return `false`.
+/// 2. Apply [`ExecEvent::Sent`]. Output that the last run of the cell still
+///    sends changes nothing from then on.
+/// 3. When the cell has outputs or an execution count, drop both and mark the
+///    notebook as changed through [`ExecEvent::Output`].
+///
+/// Returns whether a previous output or execution count was dropped. The
+/// `source` of the cell is never touched.
+#[must_use]
+pub fn begin_run(
+    exec: &mut ExecState,
+    notebook: &mut Notebook,
+    cell_id: &str,
+    msg_id: MsgId,
+) -> bool {
+    // Asked before the event, because `cell_for` also answers for an id that
+    // was recorded earlier, and a second send would drop the new outputs.
+    let accepted = exec
+        .running
+        .as_ref()
+        .is_some_and(|running| running.cell_id == cell_id && running.msg_id.is_none());
+    if !accepted {
+        return false;
+    }
+    let _ = exec.apply(ExecEvent::Sent {
+        cell_id: cell_id.to_owned(),
+        msg_id: msg_id.clone(),
+    });
+    let code = notebook.cells.iter_mut().find_map(|cell| match cell {
+        Cell::Code(code) if code.mem_id == cell_id => Some(code),
+        _ => None,
+    });
+    let Some(code) = code else {
+        return false;
+    };
+    if code.outputs.is_empty() && code.execution_count.is_none() {
+        return false;
+    }
+    code.outputs.clear();
+    code.execution_count = None;
+    let _ = exec.apply(ExecEvent::Output { parent: msg_id });
+    true
 }
 
 /// Apply one iopub message to the notebook.

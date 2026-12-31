@@ -75,8 +75,34 @@ fn help_prints_usage_to_stdout() {
         assert_eq!(output.status.code(), Some(0), "{args:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("Usage"), "{stdout:?}");
+        for told in [
+            "Run the selected cell",
+            "Run every cell",
+            "next or previous cell",
+            ".venv",
+            "europa/config.toml",
+            "kernel.python",
+            "directory of the notebook",
+            "not saved",
+            "130",
+        ] {
+            assert!(stdout.contains(told), "no {told:?} in {stdout}");
+        }
         assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     }
+}
+
+/// The kernel runs in the directory of the notebook, which a relative path
+/// does not name.
+#[test]
+fn a_relative_path_is_completed_with_the_current_directory() {
+    let dir = std::fs::canonicalize(case_dir("relative")).expect("resolves");
+    let mut command = europa();
+    command.current_dir(&dir).arg("missing.ipynb");
+    let output = command.output().expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let path = dir.join("missing.ipynb").display().to_string();
+    assert!(stderr.contains(&path), "{stderr:?}");
 }
 
 #[test]

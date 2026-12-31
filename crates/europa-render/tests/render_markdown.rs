@@ -107,6 +107,12 @@ fn escape_sequences_vanish_without_styling() {
 }
 
 #[test]
+fn a_string_sequence_without_an_end_stops_at_the_line() {
+    let (_, texts) = show("```\na\u{1b}]0;title\nb\n```");
+    assert_eq!(texts, ["a", "b"]);
+}
+
+#[test]
 fn escape_sequences_vanish_from_table_cells() {
     let (_, texts) = show("| h |\n|---|\n| a\u{1b}[31mb `c\u{1b}[1md` |");
     assert_eq!(texts[2], "ab cd");

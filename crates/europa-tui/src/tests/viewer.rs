@@ -310,6 +310,7 @@ fn resize_keeps_ratio() {
         &notebook.cells[0],
         1,
         notebook.source_language(),
+        europa_core::CellExecState::Idle,
         &wide,
         &mut |_, _| {},
     );
@@ -317,6 +318,7 @@ fn resize_keeps_ratio() {
         &notebook.cells[0],
         1,
         notebook.source_language(),
+        europa_core::CellExecState::Idle,
         &narrow,
         &mut |_, _| {},
     );
@@ -627,5 +629,348 @@ fn bench() {
         }
         let _ = common::frame(&viewer, &notebook);
         println!("{name}: {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn run_and_close_keys_only_end_a_pending_g() {
+    let notebook = common::large_notebook(10);
+    for key in [Key::RunCell, Key::RunAll, Key::Close] {
+        let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
+        let _ = recorder.take_calls();
+        let _ = crate::viewer::update(&mut viewer, Input::Key(Key::GPrefix), &mut recorder);
+        let before = viewer.position;
+        let effect = crate::viewer::update(&mut viewer, Input::Key(key), &mut recorder);
+        assert_eq!(effect, Effect::None, "{key:?}");
+        assert!(!viewer.pending_g, "{key:?}");
+        assert_eq!(viewer.position, before, "{key:?}");
+        assert!(recorder.take_calls().is_empty(), "{key:?}");
+    }
+    let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
+    let effect = crate::viewer::update(&mut viewer, Input::Key(Key::Exit), &mut recorder);
+    assert_eq!(effect, Effect::Quit);
+}
+
+/// The cell keys and `gg`, `G` in an order that changes the selection.
+const EVERY_MOVE: [Key; 7] = [
+    Key::NextCell,
+    Key::PrevCell,
+    Key::GPrefix,
+    Key::GPrefix,
+    Key::Bottom,
+    Key::Down,
+    Key::Up,
+];
+
+#[test]
+fn cell_keys_select_without_scrolling_when_everything_fits() {
+    let notebook = common::notebook(&[
+        common::code_cell("x\n", Some(1), &[]),
+        common::markdown_cell("# T\n"),
+        common::raw_cell("r\n"),
+    ]);
+    let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
+    let _ = recorder.take_calls();
+    let top = crate::viewer::Position { cell: 0, row: 0 };
+    let mut selected = Vec::new();
+    for key in [
+        Key::NextCell,
+        Key::NextCell,
+        Key::NextCell,
+        Key::PrevCell,
+        Key::PrevCell,
+        Key::PrevCell,
+    ] {
+        let _ = crate::viewer::update(&mut viewer, Input::Key(key), &mut recorder);
+        selected.push(viewer.selected);
+        assert_eq!(viewer.position, top, "{key:?}");
+    }
+    assert_eq!(selected, [1, 2, 2, 1, 0, 0]);
+    let _ = crate::viewer::update(&mut viewer, Input::Key(Key::Bottom), &mut recorder);
+    assert_eq!((viewer.selected, viewer.position), (2, top));
+    for _ in 0..2 {
+        let _ = crate::viewer::update(&mut viewer, Input::Key(Key::GPrefix), &mut recorder);
+    }
+    assert_eq!((viewer.selected, viewer.position), (0, top));
+    assert!(recorder.take_calls().is_empty());
+}
+
+#[test]
+fn next_cell_selects_and_shows_from_its_border() {
+    let notebook = common::large_notebook(10);
+    let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
+    let _ = recorder.take_calls();
+    for cell in 1..=8 {
+        go(&mut viewer, &mut recorder, Key::NextCell);
+        assert_eq!(viewer.selected, cell);
+        assert_eq!(viewer.position, crate::viewer::Position { cell, row: 0 });
+    }
+    // The last cell is shorter than the viewport, so the view stops at the
+    // bottom limit while the selection goes on.
+    go(&mut viewer, &mut recorder, Key::NextCell);
+    assert_eq!(viewer.selected, 9);
+    let bottom = viewer.position;
+    assert_eq!(bottom, crate::viewer::Position { cell: 8, row: 25 });
+    go(&mut viewer, &mut recorder, Key::NextCell);
+    assert_eq!((viewer.selected, viewer.position), (9, bottom));
+}
+
+#[test]
+fn next_cell_on_a_tall_last_cell_goes_to_the_bottom_limit() {
+    let tall: String = (0..49).map(|n| format!("line {n}\n")).collect();
+    let notebook = common::notebook(&[
+        common::code_cell(&"x\n".repeat(31), Some(1), &[]),
+        common::code_cell(&tall, Some(2), &[]),
+    ]);
+    let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
+    let _ = recorder.take_calls();
+    go(&mut viewer, &mut recorder, Key::NextCell);
+    assert_eq!(viewer.selected, 1);
+    assert_eq!(viewer.position, crate::viewer::Position { cell: 1, row: 0 });
+    go(&mut viewer, &mut recorder, Key::NextCell);
+    assert_eq!(viewer.selected, 1);
+    assert_eq!(
+        viewer.position,
+        crate::viewer::Position { cell: 1, row: 11 }
+    );
+}
+
+#[test]
+fn previous_cell_first_shows_the_selected_border_then_moves_up() {
+    let notebook = common::large_notebook(10);
+    let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
+    let _ = recorder.take_calls();
+    go(&mut viewer, &mut recorder, Key::NextCell);
+    for _ in 0..3 {
+        go(&mut viewer, &mut recorder, Key::Down);
+    }
+    assert_eq!(viewer.selected, 1);
+    let at = |cell| crate::viewer::Position { cell, row: 0 };
+    go(&mut viewer, &mut recorder, Key::PrevCell);
+    assert_eq!((viewer.selected, viewer.position), (1, at(1)));
+    go(&mut viewer, &mut recorder, Key::PrevCell);
+    assert_eq!((viewer.selected, viewer.position), (0, at(0)));
+    go(&mut viewer, &mut recorder, Key::PrevCell);
+    assert_eq!((viewer.selected, viewer.position), (0, at(0)));
+}
+
+#[test]
+fn previous_cell_stops_at_the_bottom_limit() {
+    let notebook = common::notebook(&[
+        common::code_cell(&"x\n".repeat(49), Some(1), &[]),
+        common::code_cell("y\n", Some(2), &[]),
+        common::code_cell("z\n", Some(3), &[]),
+    ]);
+    let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
+    let _ = recorder.take_calls();
+    go(&mut viewer, &mut recorder, Key::Bottom);
+    assert_eq!(viewer.selected, 2);
+    let bottom = viewer.position;
+    go(&mut viewer, &mut recorder, Key::PrevCell);
+    assert_eq!((viewer.selected, viewer.position), (1, bottom));
+}
+
+#[test]
+fn line_keys_move_the_selection_that_scrolls_out() {
+    let notebook = common::large_notebook(10);
+    let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
+    let _ = recorder.take_calls();
+    for _ in 0..100 {
+        let before = viewer.selected;
+        go(&mut viewer, &mut recorder, Key::Down);
+        let (first, last) = viewer.visible_range().expect("visible");
+        assert!((first..=last).contains(&viewer.selected));
+        if viewer.selected != before {
+            assert_eq!(viewer.selected, first);
+        }
+    }
+    assert!(viewer.selected > 0);
+    go(&mut viewer, &mut recorder, Key::Bottom);
+    assert_eq!(viewer.selected, 9);
+    for _ in 0..100 {
+        let before = viewer.selected;
+        go(&mut viewer, &mut recorder, Key::Up);
+        let (first, last) = viewer.visible_range().expect("visible");
+        assert!((first..=last).contains(&viewer.selected));
+        if viewer.selected != before {
+            assert_eq!(viewer.selected, last);
+        }
+    }
+    assert!(viewer.selected < 9);
+}
+
+#[test]
+fn moves_without_a_viewport_or_cells_keep_the_selection() {
+    let large = common::large_notebook(10);
+    let empty = common::notebook(&[]);
+    let (mut shrunk, mut recorder) = common::open(&large, 80, 40);
+    let _ = recorder.take_calls();
+    for _ in 0..2 {
+        go(&mut shrunk, &mut recorder, Key::NextCell);
+    }
+    let _ = crate::viewer::update(
+        &mut shrunk,
+        Input::Resize {
+            columns: 80,
+            rows: 1,
+            cell_pixels: CellPixels::DEFAULT,
+        },
+        &mut recorder,
+    );
+    assert_eq!(shrunk.selected, 2, "resizing keeps the selection");
+    let before = (shrunk.selected, shrunk.position);
+    for key in EVERY_MOVE {
+        go(&mut shrunk, &mut recorder, key);
+        assert_eq!((shrunk.selected, shrunk.position), before, "{key:?}");
+    }
+
+    let (mut none, mut recorder) = common::open(&empty, 80, 40);
+    for key in EVERY_MOVE {
+        go(&mut none, &mut recorder, key);
+        assert_eq!(none.selected, 0, "{key:?}");
+    }
+}
+
+/// A notebook whose code cells hold `x` and as many lines of stdout as
+/// `outputs` gives: a cell with `n` of them is `n + 3` lines high, and one
+/// without is 2.
+fn printed(outputs: &[usize]) -> europa_core::Notebook {
+    let cells: Vec<String> = outputs
+        .iter()
+        .map(|&lines| {
+            let text: String = (0..lines).map(|n| format!("line {n}\n")).collect();
+            let outputs = if lines == 0 {
+                Vec::new()
+            } else {
+                vec![common::stream("stdout", &text)]
+            };
+            common::code_cell("x\n", Some(1), &outputs)
+        })
+        .collect();
+    common::notebook(&cells)
+}
+
+/// A recorder reading `notebook`, to draw the cells of an open viewer again as
+/// if their outputs had changed to those.
+fn recorder_of(notebook: &europa_core::Notebook) -> common::RecordingRenderer<'_> {
+    // A terminal of one row opens without drawing any cell.
+    common::open(notebook, 80, 1).1
+}
+
+fn visible(viewer: &crate::viewer::Viewer) -> Vec<usize> {
+    viewer.visible.keys().copied().collect()
+}
+
+#[test]
+fn refresh_keeps_the_top_line_when_a_cell_grows() {
+    let (short, long) = (printed(&[3, 3, 3, 3]), printed(&[3, 20, 3, 3]));
+    let (mut viewer, mut recorder) = common::open(&short, 80, 11);
+    for _ in 0..9 {
+        go(&mut viewer, &mut recorder, Key::Down);
+    }
+    let position = crate::viewer::Position { cell: 1, row: 3 };
+    assert_eq!(viewer.position, position);
+    assert_eq!(viewer.selected, 1);
+    assert_eq!(visible(&viewer), vec![1, 2, 3]);
+
+    let mut recorder = recorder_of(&long);
+    viewer.refresh(&[1], &mut recorder);
+    assert_eq!(recorder.take_calls(), vec![1]);
+    assert_eq!(viewer.position, position);
+    assert_eq!(viewer.selected, 1);
+    assert_eq!(visible(&viewer), vec![1]);
+}
+
+#[test]
+fn refresh_does_not_draw_a_cell_that_a_grown_one_pushes_out() {
+    let (short, long) = (printed(&[3, 3, 3, 3]), printed(&[20, 5, 3, 3]));
+    let (mut viewer, _) = common::open(&short, 80, 11);
+    assert_eq!(visible(&viewer), vec![0, 1]);
+
+    let mut recorder = recorder_of(&long);
+    viewer.refresh(&[0, 1], &mut recorder);
+    assert_eq!(recorder.take_calls(), vec![0]);
+    assert_eq!(visible(&viewer), vec![0]);
+}
+
+#[test]
+fn refresh_keeps_the_row_inside_a_cell_that_shrank() {
+    let (long, short) = (printed(&[3, 3, 3, 3]), printed(&[3, 0, 3, 3]));
+    let (mut viewer, mut recorder) = common::open(&long, 80, 11);
+    for _ in 0..9 {
+        go(&mut viewer, &mut recorder, Key::Down);
+    }
+
+    let mut recorder = recorder_of(&short);
+    viewer.refresh(&[1], &mut recorder);
+    assert_eq!(recorder.take_calls(), vec![1]);
+    assert_eq!(viewer.position, crate::viewer::Position { cell: 1, row: 1 });
+    assert_eq!(visible(&viewer), vec![1, 2, 3]);
+}
+
+#[test]
+fn refresh_moves_up_to_a_new_bottom_limit_and_stays_there() {
+    let (long, short) = (printed(&[3, 3, 3, 20]), printed(&[3, 3, 3, 0]));
+    let (mut viewer, mut recorder) = common::open(&long, 80, 11);
+    go(&mut viewer, &mut recorder, Key::Bottom);
+    assert_eq!(
+        viewer.position,
+        crate::viewer::Position { cell: 3, row: 13 }
+    );
+
+    let limit = crate::viewer::Position { cell: 1, row: 4 };
+    let mut recorder = recorder_of(&short);
+    viewer.refresh(&[3], &mut recorder);
+    assert_eq!(recorder.take_calls(), vec![3, 2, 1]);
+    assert_eq!(viewer.position, limit);
+    assert_eq!(visible(&viewer), vec![1, 2, 3]);
+
+    // Output that comes back does not take the view back with it.
+    let mut recorder = recorder_of(&long);
+    viewer.refresh(&[3], &mut recorder);
+    assert_eq!(recorder.take_calls(), vec![3]);
+    assert_eq!(viewer.position, limit);
+}
+
+#[test]
+fn refresh_ignores_cells_that_do_not_show() {
+    let notebook = printed(&[3, 3, 3, 3]);
+    let (mut viewer, mut recorder) = common::open(&notebook, 80, 11);
+    let _ = recorder.take_calls();
+    viewer.refresh(&[3, 9], &mut recorder);
+    assert!(recorder.take_calls().is_empty());
+    assert_eq!(viewer.position, crate::viewer::Position { cell: 0, row: 0 });
+    assert_eq!(visible(&viewer), vec![0, 1]);
+}
+
+#[test]
+fn refresh_keeps_the_selection_it_pushes_out_of_view() {
+    let (short, long) = (printed(&[3, 3]), printed(&[30, 3]));
+    let (mut viewer, mut recorder) = common::open(&short, 80, 11);
+    go(&mut viewer, &mut recorder, Key::NextCell);
+    assert_eq!(viewer.selected, 1);
+
+    let mut recorder = recorder_of(&long);
+    viewer.refresh(&[0], &mut recorder);
+    assert_eq!(viewer.selected, 1);
+    assert_eq!(visible(&viewer), vec![0]);
+    let resize = Input::Resize {
+        columns: 60,
+        rows: 9,
+        cell_pixels: CellPixels::DEFAULT,
+    };
+    let _ = crate::viewer::update(&mut viewer, resize, &mut recorder);
+    assert_eq!(viewer.selected, 1, "resizing keeps the selection");
+    assert_eq!(visible(&viewer), vec![0]);
+}
+
+#[test]
+fn refresh_does_nothing_without_a_viewport_or_cells() {
+    for (notebook, rows) in [(printed(&[3, 3]), 1), (printed(&[]), 11)] {
+        let (mut viewer, mut recorder) = common::open(&notebook, 80, rows);
+        viewer.refresh(&[0], &mut recorder);
+        assert!(recorder.take_calls().is_empty(), "rows {rows}");
+        assert!(viewer.visible.is_empty(), "rows {rows}");
+        assert_eq!(viewer.position, crate::viewer::Position { cell: 0, row: 0 });
     }
 }

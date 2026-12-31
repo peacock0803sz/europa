@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU16;
 
-use europa_core::{RenderOptions, SourceLanguage};
+use europa_core::{CellExecState, RenderOptions, SourceLanguage};
 
 use crate::tests::common;
 
@@ -30,6 +30,7 @@ fn code_border_source_separator_and_output() {
         &notebook.cells[0],
         3,
         SourceLanguage::Python,
+        CellExecState::Idle,
         &options,
         &mut |_, _| sinks += 1,
     );
@@ -48,6 +49,36 @@ fn code_border_source_separator_and_output() {
 }
 
 #[test]
+fn the_border_names_the_execution_state() {
+    let notebook = common::notebook(&[common::code_cell("x\n", Some(5), &[])]);
+    let states = [
+        (CellExecState::Queued, "== 3 code [5] queued ="),
+        (CellExecState::Running, "== 3 code [5] running ="),
+        (CellExecState::Done, "== 3 code [5] done ="),
+        (CellExecState::Error, "== 3 code [5] failed ="),
+        (CellExecState::Idle, "== 3 code [5] ="),
+    ];
+    for (state, start) in states {
+        let border = |width: u16| {
+            let options = RenderOptions::new(NonZeroU16::new(width).expect("non-zero"));
+            let cell = crate::cell_display::cell_display(
+                &notebook.cells[0],
+                3,
+                SourceLanguage::Python,
+                state,
+                &options,
+                &mut |_, _| {},
+            );
+            texts(&cell)[0].clone()
+        };
+        let wide = border(40);
+        assert!(wide.starts_with(start), "{state:?}: {wide}");
+        assert_eq!(wide.chars().count(), 40, "{state:?}");
+        assert_eq!(border(10).chars().count(), 10, "{state:?}");
+    }
+}
+
+#[test]
 fn missing_execution_count_shows_blank() {
     let notebook = common::notebook(&[common::code_cell("x\n", None, &[])]);
     let options = opts();
@@ -55,6 +86,7 @@ fn missing_execution_count_shows_blank() {
         &notebook.cells[0],
         1,
         SourceLanguage::Python,
+        CellExecState::Idle,
         &options,
         &mut |_, _| {},
     );
@@ -70,6 +102,7 @@ fn empty_and_blank_outputs_have_no_separator() {
             &notebook.cells[0],
             1,
             SourceLanguage::Python,
+            CellExecState::Idle,
             &options,
             &mut |_, _| {},
         );
@@ -86,6 +119,7 @@ fn empty_code_cell_is_only_a_border() {
         &notebook.cells[0],
         1,
         SourceLanguage::Python,
+        CellExecState::Idle,
         &options,
         &mut |_, _| {},
     );
@@ -100,6 +134,7 @@ fn markdown_and_raw_sources_match_renderers() {
         &markdown.cells[0],
         2,
         SourceLanguage::Python,
+        CellExecState::Idle,
         &options,
         &mut |_, _| {},
     );
@@ -116,6 +151,7 @@ fn markdown_and_raw_sources_match_renderers() {
         &raw.cells[0],
         2,
         SourceLanguage::Python,
+        CellExecState::Idle,
         &options,
         &mut |_, _| {},
     );
@@ -138,6 +174,7 @@ fn julia_code_is_plain() {
         &notebook.cells[0],
         1,
         notebook.source_language(),
+        CellExecState::Idle,
         &options,
         &mut |_, _| {},
     );
@@ -161,6 +198,7 @@ fn unknown_kind_shows_a_notice() {
         &notebook.cells[0],
         4,
         SourceLanguage::Python,
+        CellExecState::Idle,
         &options,
         &mut |_, _| {},
     );
@@ -179,6 +217,7 @@ fn control_characters_in_kind_become_pictures() {
         &notebook.cells[0],
         1,
         SourceLanguage::Python,
+        CellExecState::Idle,
         &options,
         &mut |_, _| {},
     );
@@ -202,6 +241,7 @@ fn image_slot_moves_after_leading_lines() {
         &notebook.cells[0],
         1,
         SourceLanguage::Python,
+        CellExecState::Idle,
         &options,
         &mut |_, _| seen += 1,
     );
@@ -226,6 +266,7 @@ fn hidden_metadata_changes_nothing() {
         &a.cells[0],
         1,
         SourceLanguage::Python,
+        CellExecState::Idle,
         &options,
         &mut |_, _| {},
     );
@@ -233,6 +274,7 @@ fn hidden_metadata_changes_nothing() {
         &b.cells[0],
         1,
         SourceLanguage::Python,
+        CellExecState::Idle,
         &options,
         &mut |_, _| {},
     );
@@ -248,6 +290,7 @@ fn narrow_widths_do_not_fail() {
             &notebook.cells[0],
             1,
             SourceLanguage::Python,
+            CellExecState::Idle,
             &options,
             &mut |_, _| {},
         );

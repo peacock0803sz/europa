@@ -2,9 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use europa_core::{Notebook, RenderOptions, RenderedCell, SourceLanguage};
-
-use crate::image_view::ImageRenderer;
+use europa_core::{CellExecState, RenderOptions, RenderedCell};
 
 /// Where the top of the viewport is.
 ///
@@ -25,16 +23,24 @@ pub(crate) enum Key {
     Down,
     /// Move up one line.
     Up,
-    /// Move to the next cell.
+    /// Select the next cell.
     NextCell,
-    /// Move to the previous cell.
+    /// Show the border of the selected cell, or select the previous cell.
     PrevCell,
-    /// Wait for the next key to decide on going to the top.
+    /// Wait for the next key to decide on selecting the first cell.
     GPrefix,
-    /// Move to the bottom.
+    /// Select the last cell and move to the bottom.
     Bottom,
-    /// Quit the viewer.
+    /// Run the selected cell, `r`.
+    RunCell,
+    /// Run every cell that has code, `R`.
+    RunAll,
+    /// Close the message being shown, `Esc`.
+    Close,
+    /// Quit, or close the message being shown, `q`.
     Quit,
+    /// Quit even while a message is shown, `Ctrl-C`.
+    Exit,
     /// Any other key.
     Other,
 }
@@ -64,10 +70,19 @@ pub(crate) enum Effect {
     Quit,
 }
 
+/// One visible cell as it was drawn.
+pub(crate) struct Shown {
+    /// Display lines and image slots of the cell.
+    pub(crate) cell: RenderedCell,
+    /// Execution state the cell was drawn in. A cell whose state differs now
+    /// is drawn again.
+    pub(crate) state: CellExecState,
+}
+
 /// Makes display lines for one cell.
 pub(crate) trait CellRenderer {
     /// Render the cell `index` with `options`.
-    fn render(&mut self, index: usize, options: &RenderOptions) -> RenderedCell;
+    fn render(&mut self, index: usize, options: &RenderOptions) -> Shown;
 }
 
 /// What the viewer shows.
@@ -84,6 +99,11 @@ pub(crate) struct Viewer {
     pub(crate) rows: u16,
     /// How cells are rendered.
     pub(crate) options: RenderOptions,
+    /// Index of the selected cell, which stays 0 without cells.
+    ///
+    /// Smaller than `cell_count` when there is a cell. Only the movement keys
+    /// change it: redrawing cells and resizing never do.
+    pub(crate) selected: usize,
     /// Rendered cells that are visible.
     ///
     /// The keys are consecutive numbers starting at `position.cell`, ending
@@ -97,7 +117,7 @@ pub(crate) struct Viewer {
     ///
     /// The background is decided when opening and stays the same until the
     /// viewer closes.
-    pub(crate) visible: BTreeMap<usize, RenderedCell>,
+    pub(crate) visible: BTreeMap<usize, Shown>,
     /// Waiting for the second `g` of `gg`.
     pub(crate) pending_g: bool,
 }
@@ -122,11 +142,39 @@ impl Viewer {
             columns,
             rows,
             options,
+            selected: 0,
             visible: std::collections::BTreeMap::new(),
             pending_g: false,
         };
         viewer.fill_visible(renderer);
         viewer
+    }
+
+    /// Draw again the cells in `stale`, keeping the top line where it is.
+    ///
+    /// The row stays inside the top cell when that cell shrank, and the view
+    /// moves up when the cells from the top line down no longer fill it. The
+    /// selection stays as it is. Indices of cells that do not show are
+    /// ignored.
+    pub(crate) fn refresh(&mut self, stale: &[usize], renderer: &mut dyn CellRenderer) {
+        let top = self.position.cell;
+        let redraw_top = stale.contains(&top) && self.visible.contains_key(&top);
+        // Dropping them all first and drawing only what the viewport needs
+        // leaves out a cell that one above it, now taller, pushes out of view.
+        for index in stale {
+            self.visible.remove(index);
+        }
+        if redraw_top {
+            let rendered = renderer.render(top, &self.options);
+            let height = rendered.cell.lines.len();
+            self.visible.insert(top, rendered);
+            self.position.row = self.position.row.min(height.saturating_sub(1));
+        }
+        self.fill_visible(renderer);
+        if needs_bottom(self) {
+            self.position = self.bottom(renderer);
+            self.fill_visible(renderer);
+        }
     }
 
     /// First and last cells with at least one visible line.
@@ -140,18 +188,23 @@ impl Viewer {
         usize::from(self.rows.saturating_sub(1))
     }
 
+    /// Whether there are cells and room to show them, which moving needs.
+    fn can_move(&self) -> bool {
+        self.viewport_lines() != 0 && self.cell_count != 0 && self.columns != 0
+    }
+
     fn visible_sum(&self) -> usize {
         let mut sum = 0usize;
         let mut first = true;
         let mut ordered: Vec<usize> = self.visible.keys().copied().collect();
         ordered.sort_unstable();
         for index in ordered {
-            if let Some(cell) = self.visible.get(&index) {
+            if let Some(shown) = self.visible.get(&index) {
                 if first {
-                    sum += cell.lines.len().saturating_sub(self.position.row);
+                    sum += shown.cell.lines.len().saturating_sub(self.position.row);
                     first = false;
                 } else {
-                    sum += cell.lines.len();
+                    sum += shown.cell.lines.len();
                 }
             }
         }
@@ -178,7 +231,7 @@ impl Viewer {
             let cell_height = self
                 .visible
                 .get(&index)
-                .map(|cell| cell.lines.len())
+                .map(|shown| shown.cell.lines.len())
                 .unwrap_or(0);
             sum += cell_height;
             if sum >= height {
@@ -208,7 +261,7 @@ impl Viewer {
             let cell_height = self
                 .visible
                 .get(&index)
-                .map(|cell| cell.lines.len())
+                .map(|shown| shown.cell.lines.len())
                 .unwrap_or(0);
             let shown = if first {
                 cell_height.saturating_sub(self.position.row)
@@ -232,7 +285,7 @@ impl Viewer {
 /// Apply one input to the viewer without touching IO.
 pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRenderer) -> Effect {
     match input {
-        Input::Key(Key::Quit) => Effect::Quit,
+        Input::Key(Key::Quit | Key::Exit) => Effect::Quit,
         Input::Resize { .. } => {
             apply_resize(viewer, input, renderer);
             Effect::None
@@ -242,34 +295,37 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                 match key {
                     Key::GPrefix => {
                         viewer.pending_g = false;
-                        viewer.position = Position { cell: 0, row: 0 };
-                        viewer.fill_visible(renderer);
+                        step_top(viewer, renderer);
                         return Effect::None;
                     }
-                    Key::Quit => return Effect::Quit,
+                    Key::Quit | Key::Exit => return Effect::Quit,
                     _ => {
                         viewer.pending_g = false;
                     }
                 }
             }
             match key {
-                Key::Quit => Effect::Quit,
+                Key::Quit | Key::Exit => Effect::Quit,
                 Key::GPrefix => {
                     viewer.pending_g = true;
                     Effect::None
                 }
-                Key::Other => {
+                // The session takes the keys that run cells and close
+                // messages; to the viewer they are like any other key.
+                Key::Other | Key::RunCell | Key::RunAll | Key::Close => {
                     viewer.pending_g = false;
                     Effect::None
                 }
                 Key::Down => {
                     viewer.pending_g = false;
                     step_down(viewer, renderer);
+                    select_visible(viewer);
                     Effect::None
                 }
                 Key::Up => {
                     viewer.pending_g = false;
                     step_up(viewer, renderer);
+                    select_visible(viewer);
                     Effect::None
                 }
                 Key::NextCell => {
@@ -305,11 +361,56 @@ fn needs_bottom(viewer: &Viewer) -> bool {
     viewer.visible_sum() < viewer.viewport_lines()
 }
 
-fn step_down(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
+/// After a line move, keep the selection on a cell that shows: when it
+/// scrolled out of the viewport, the nearest cell in it takes over.
+fn select_visible(viewer: &mut Viewer) {
+    if let Some((first, last)) = viewer.visible_range() {
+        viewer.selected = viewer.selected.clamp(first, last);
+    }
+}
+
+/// Put the border of `cell` at the top of the viewport, or stop at the bottom
+/// limit when the cells from it down do not fill the viewport.
+fn show_from(viewer: &mut Viewer, cell: usize, renderer: &mut dyn CellRenderer) {
     let height = viewer.viewport_lines();
-    if height == 0 || viewer.cell_count == 0 || viewer.columns == 0 {
+    let mut sum = 0usize;
+    let mut index = cell;
+    while index < viewer.cell_count {
+        if !viewer.visible.contains_key(&index) {
+            let rendered = renderer.render(index, &viewer.options);
+            viewer.visible.insert(index, rendered);
+        }
+        let cell_height = viewer
+            .visible
+            .get(&index)
+            .map(|shown| shown.cell.lines.len())
+            .unwrap_or(0);
+        sum += cell_height;
+        if sum >= height {
+            viewer.position = Position { cell, row: 0 };
+            viewer.fill_visible(renderer);
+            return;
+        }
+        index += 1;
+    }
+    viewer.position = viewer.bottom(renderer);
+    viewer.fill_visible(renderer);
+}
+
+fn step_top(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
+    if !viewer.can_move() {
         return;
     }
+    viewer.selected = 0;
+    viewer.position = Position { cell: 0, row: 0 };
+    viewer.fill_visible(renderer);
+}
+
+fn step_down(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
+    if !viewer.can_move() {
+        return;
+    }
+    let height = viewer.viewport_lines();
     let sum = viewer.visible_sum();
     let last = viewer.last_visible().unwrap_or(viewer.position.cell);
     if sum <= height && last + 1 >= viewer.cell_count {
@@ -318,7 +419,7 @@ fn step_down(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
     let first_height = viewer
         .visible
         .get(&viewer.position.cell)
-        .map(|cell| cell.lines.len())
+        .map(|shown| shown.cell.lines.len())
         .unwrap_or(0);
     if viewer.position.row + 1 < first_height {
         viewer.position.row += 1;
@@ -332,8 +433,7 @@ fn step_down(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
 }
 
 fn step_up(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
-    let height = viewer.viewport_lines();
-    if height == 0 || viewer.cell_count == 0 || viewer.columns == 0 {
+    if !viewer.can_move() {
         return;
     }
     if viewer.position.row > 0 {
@@ -347,7 +447,7 @@ fn step_up(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
         let prev_height = viewer
             .visible
             .get(&prev)
-            .map(|cell| cell.lines.len())
+            .map(|shown| shown.cell.lines.len())
             .unwrap_or(1);
         viewer.position.cell = prev;
         viewer.position.row = prev_height.saturating_sub(1);
@@ -358,63 +458,36 @@ fn step_up(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
 }
 
 fn step_next_cell(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
-    let height = viewer.viewport_lines();
-    if height == 0 || viewer.cell_count == 0 || viewer.columns == 0 {
+    if !viewer.can_move() {
         return;
     }
-    let Some(next) = viewer.position.cell.checked_add(1) else {
-        return;
-    };
-    if next >= viewer.cell_count {
+    if viewer.selected + 1 < viewer.cell_count {
+        viewer.selected += 1;
+        show_from(viewer, viewer.selected, renderer);
+    } else {
         viewer.position = viewer.bottom(renderer);
         viewer.fill_visible(renderer);
-        return;
     }
-    let mut sum = 0usize;
-    let mut index = next;
-    while index < viewer.cell_count {
-        if !viewer.visible.contains_key(&index) {
-            let rendered = renderer.render(index, &viewer.options);
-            viewer.visible.insert(index, rendered);
-        }
-        let cell_height = viewer
-            .visible
-            .get(&index)
-            .map(|cell| cell.lines.len())
-            .unwrap_or(0);
-        sum += cell_height;
-        if sum >= height {
-            viewer.position = Position { cell: next, row: 0 };
-            viewer.fill_visible(renderer);
-            return;
-        }
-        index += 1;
-    }
-    viewer.position = viewer.bottom(renderer);
-    viewer.fill_visible(renderer);
 }
 
 fn step_prev_cell(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
-    let height = viewer.viewport_lines();
-    if height == 0 || viewer.cell_count == 0 || viewer.columns == 0 {
+    if !viewer.can_move() {
         return;
     }
-    if viewer.position.row > 0 {
-        viewer.position.row = 0;
-    } else if viewer.position.cell > 0 {
-        viewer.position.cell -= 1;
-        viewer.position.row = 0;
-    } else {
-        return;
+    // With the border of the selected cell above the viewport, show it first.
+    if (viewer.position.cell, viewer.position.row) > (viewer.selected, 0) {
+        show_from(viewer, viewer.selected, renderer);
+    } else if viewer.selected > 0 {
+        viewer.selected -= 1;
+        show_from(viewer, viewer.selected, renderer);
     }
-    viewer.fill_visible(renderer);
 }
 
 fn step_bottom(viewer: &mut Viewer, renderer: &mut dyn CellRenderer) {
-    let height = viewer.viewport_lines();
-    if height == 0 || viewer.cell_count == 0 || viewer.columns == 0 {
+    if !viewer.can_move() {
         return;
     }
+    viewer.selected = viewer.cell_count - 1;
     viewer.position = viewer.bottom(renderer);
     viewer.fill_visible(renderer);
 }
@@ -432,7 +505,7 @@ fn apply_resize(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRender
         let old_height = viewer
             .visible
             .get(&viewer.position.cell)
-            .map(|cell| cell.lines.len());
+            .map(|shown| shown.cell.lines.len());
         viewer.visible.clear();
         viewer.columns = columns;
         viewer.rows = rows;
@@ -448,7 +521,7 @@ fn apply_resize(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRender
             viewer
                 .visible
                 .get(&index)
-                .map(|cell| cell.lines.len())
+                .map(|shown| shown.cell.lines.len())
                 .unwrap_or(0)
         };
         viewer.position = match (old_height, new_height) {
@@ -466,7 +539,7 @@ fn apply_resize(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRender
             let height = viewer
                 .visible
                 .get(&index)
-                .map(|cell| cell.lines.len())
+                .map(|shown| shown.cell.lines.len())
                 .unwrap_or(0);
             if viewer.position.row >= height.max(1) {
                 viewer.position.row = height.saturating_sub(1);
@@ -484,29 +557,5 @@ fn apply_resize(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRender
             viewer.position = viewer.bottom(renderer);
             viewer.fill_visible(renderer);
         }
-    }
-}
-
-/// Renders cells of a notebook, handing pixels to the image renderer.
-pub(crate) struct NotebookRenderer<'a> {
-    /// Notebook the cells are read from.
-    pub(crate) notebook: &'a Notebook,
-    /// How code source is highlighted.
-    pub(crate) language: SourceLanguage,
-    /// Renderer that keeps the decoded pixels.
-    pub(crate) images: &'a mut ImageRenderer,
-}
-
-impl CellRenderer for NotebookRenderer<'_> {
-    fn render(&mut self, index: usize, options: &RenderOptions) -> RenderedCell {
-        crate::cell_display::cell_display(
-            &self.notebook.cells[index],
-            index + 1,
-            self.language,
-            options,
-            &mut |source, image| {
-                self.images.insert(source, image);
-            },
-        )
     }
 }

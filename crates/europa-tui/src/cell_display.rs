@@ -1,7 +1,8 @@
 //! Display lines of one cell: border, source, separator and outputs.
 
 use europa_core::{
-    Cell, DecodedImage, RenderOptions, RenderedCell, SourceLanguage, Style, StyledLine, StyledSpan,
+    Cell, CellExecState, DecodedImage, RenderOptions, RenderedCell, SourceLanguage, Style,
+    StyledLine, StyledSpan,
 };
 
 /// Render one cell as border, source, separator and output lines.
@@ -9,6 +10,7 @@ pub(crate) fn cell_display(
     cell: &Cell,
     number: usize,
     language: SourceLanguage,
+    state: CellExecState,
     options: &RenderOptions,
     sink: &mut dyn FnMut(u64, DecodedImage),
 ) -> RenderedCell {
@@ -57,6 +59,10 @@ pub(crate) fn cell_display(
             ("?".to_owned(), lines)
         }
     };
+    let kind = match state_word(state) {
+        Some(word) => format!("{kind} {word}"),
+        None => kind,
+    };
     let mut lines = Vec::new();
     lines.push(border_line(number, &kind, width));
     lines.extend(source_lines);
@@ -78,6 +84,18 @@ pub(crate) fn cell_display(
         }
     }
     RenderedCell { lines, images }
+}
+
+/// The word the border of a cell carries for its execution state, so that the
+/// state reads without color. An idle cell has none.
+fn state_word(state: CellExecState) -> Option<&'static str> {
+    match state {
+        CellExecState::Idle => None,
+        CellExecState::Queued => Some("queued"),
+        CellExecState::Running => Some("running"),
+        CellExecState::Done => Some("done"),
+        CellExecState::Error => Some("failed"),
+    }
 }
 
 fn border_line(number: usize, kind: &str, width: usize) -> StyledLine {

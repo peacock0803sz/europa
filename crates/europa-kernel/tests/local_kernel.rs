@@ -1199,3 +1199,222 @@ async fn survives_parent_sigkill_child() {
     tokio::time::sleep(Duration::from_secs(60)).await;
     drop(kernel);
 }
+
+/// Run `code` and return what it printed to standard output.
+async fn printed(kernel: &LocalKernel, events: &Receiver<KernelEvent>, code: &str) -> String {
+    let id = kernel.execute(code).await.expect("sends");
+    let got = collect_until(events, &id, Duration::from_secs(10));
+    assert!(
+        !got.iter()
+            .any(|event| matches!(event, KernelEvent::Iopub(IopubMsg::Error { .. }))),
+        "{code}: {got:?}"
+    );
+    got.into_iter()
+        .filter_map(|event| match event {
+            KernelEvent::Iopub(IopubMsg::Stream { parent, name, text })
+                if parent == id && name == "stdout" =>
+            {
+                Some(text)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_in_the_given_directory() {
+    // A space and Japanese, and files that would shadow the launcher.
+    let dir = tempfile::Builder::new()
+        .prefix("europa 作業 ")
+        .tempdir()
+        .expect("temp dir");
+    std::fs::write(dir.path().join("data.csv"), "a,b\n").expect("writes");
+    std::fs::write(dir.path().join("helper.py"), "VALUE = 42\n").expect("writes");
+    for name in ["ipykernel_launcher.py", "runpy.py"] {
+        std::fs::write(dir.path().join(name), "raise RuntimeError('shadowed')\n").expect("writes");
+    }
+    let here = std::fs::canonicalize(dir.path()).expect("resolves");
+
+    let mut args = launch();
+    args.cwd = Some(dir.path().to_path_buf());
+    let mut kernel = spawn(args).await;
+    let events = kernel.messages().expect("events");
+    let cwd = "import os\nprint(os.getcwd())";
+    let line = format!("{}\n", here.display());
+    assert_eq!(printed(&kernel, &events, cwd).await, line);
+    // `!` runs through a pseudo terminal, which ends lines with `\r\n`.
+    assert_eq!(
+        printed(&kernel, &events, "!pwd")
+            .await
+            .replace("\r\n", "\n"),
+        line
+    );
+    assert_eq!(
+        printed(&kernel, &events, "print(open('data.csv').read(), end='')").await,
+        "a,b\n"
+    );
+    assert_eq!(
+        printed(&kernel, &events, "import helper\nprint(helper.VALUE)").await,
+        "42\n"
+    );
+    kernel.restart().await.expect("restarts");
+    assert_eq!(printed(&kernel, &events, cwd).await, line);
+    kernel.shutdown().await.expect("shutdown");
+
+    // Without a directory, the kernel runs where the caller does.
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("events");
+    let current =
+        std::fs::canonicalize(std::env::current_dir().expect("current dir")).expect("resolves");
+    assert_eq!(
+        printed(&kernel, &events, cwd).await,
+        format!("{}\n", current.display())
+    );
+    kernel.shutdown().await.expect("shutdown");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn relative_python_path_counts_from_the_given_directory() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, value) in [("first/a.py", 1), ("lib/a.py", 2), ("lib/b.py", 3)] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("creates");
+        std::fs::write(path, format!("VALUE = {value}\n")).expect("writes");
+    }
+    let mut args = launch();
+    args.cwd = Some(dir.path().to_path_buf());
+    let entries = [dir.path().join("first"), PathBuf::from("lib")];
+    let entries = std::env::join_paths(entries).expect("joins");
+    // Kernels inherit the environment of the test, and these tests run one at a
+    // time.
+    let before = std::env::var_os("PYTHONPATH");
+    std::env::set_var("PYTHONPATH", &entries);
+    let spawned = LocalKernel::spawn(args).await;
+    match before {
+        Some(before) => std::env::set_var("PYTHONPATH", before),
+        None => std::env::remove_var("PYTHONPATH"),
+    }
+    let (mut kernel, _) = spawned.unwrap_or_else(|error| panic!("spawns: {error}"));
+    let events = kernel.messages().expect("events");
+    assert_eq!(
+        printed(&kernel, &events, "import a, b\nprint(a.VALUE, b.VALUE)").await,
+        "1 3\n"
+    );
+    // The variable itself stays as the user wrote it.
+    let variable = "import os\nprint(os.environ['PYTHONPATH'])";
+    assert_eq!(
+        printed(&kernel, &events, variable).await,
+        format!("{}\n", entries.display())
+    );
+    kernel.shutdown().await.expect("shutdown");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn shim_keeps_the_version_of_the_root() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let shim = script(
+        dir.path(),
+        "shim",
+        &format!(
+            "if [ \"$PWD\" = / ]; then export EUROPA_SHIM=root; else export EUROPA_SHIM=other; fi\n\
+             exec '{}' \"$@\"",
+            python().display()
+        ),
+    );
+    let mut args = KernelLaunch::new(shim, "python3");
+    args.cwd = Some(dir.path().to_path_buf());
+    let mut kernel = spawn(args).await;
+    let events = kernel.messages().expect("events");
+    assert_eq!(
+        printed(
+            &kernel,
+            &events,
+            "import os\nprint(os.environ['EUROPA_SHIM'])"
+        )
+        .await,
+        "root\n"
+    );
+    kernel.shutdown().await.expect("shutdown");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn first_request_is_answered() {
+    for round in 0..30 {
+        let mut kernel = spawn(launch()).await;
+        let events = kernel.messages().expect("events");
+        let id = kernel
+            .execute("1")
+            .await
+            .unwrap_or_else(|error| panic!("round {round} sends: {error}"));
+        collect_until(&events, &id, Duration::from_secs(10));
+        kernel.shutdown().await.expect("shutdown");
+    }
+}
+
+/// Wait until the file at `path` exists.
+async fn wait_for_file(path: &Path) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Ask a busy kernel to stop the way a viewer quits, and return how long it
+/// took: interrupt without waiting for the reply, then shut down.
+async fn interrupt_and_shutdown(kernel: &LocalKernel) -> Duration {
+    let pid = kernel.process_id().expect("running");
+    let file = kernel.connection_file().expect("file");
+    let start = Instant::now();
+    drop(kernel.interrupt());
+    kernel.shutdown().await.expect("shutdown");
+    let took = start.elapsed();
+    assert_gone_now(pid);
+    assert!(!file.exists());
+    took
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_then_shutdown() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // The interrupt reaches the running cell, whose cleanup then runs.
+    let mark = dir.path().join("mark");
+    let kernel = spawn(launch()).await;
+    kernel
+        .execute(&format!(
+            "import pathlib, time\nmark = pathlib.Path(r'{}')\nmark.write_text('x')\n\
+             try:\n    time.sleep(60)\nfinally:\n    mark.unlink()",
+            mark.display()
+        ))
+        .await
+        .expect("sends");
+    wait_for_file(&mark).await;
+    let took = interrupt_and_shutdown(&kernel).await;
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(!mark.exists(), "the finally clause did not run");
+
+    // A cell that ignores the interrupt is killed after the grace period.
+    let ready = dir.path().join("ready");
+    let kernel = spawn(launch()).await;
+    kernel
+        .execute(&format!(
+            "import pathlib, signal, time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n\
+             pathlib.Path(r'{}').write_text('x')\ntime.sleep(60)",
+            ready.display()
+        ))
+        .await
+        .expect("sends");
+    wait_for_file(&ready).await;
+    let took = interrupt_and_shutdown(&kernel).await;
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
