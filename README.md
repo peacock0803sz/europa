@@ -67,8 +67,9 @@ The results are not saved yet, so they are lost when Europa ends. The notebook
 file is never written.
 
 Cells run in the directory of the notebook, so relative paths and the modules
-beside it work. `!pip` runs whichever `pip` is on `PATH`, which may not belong
-to the environment of the kernel, such as a `.venv`. Use `%pip` instead.
+beside it work. Relative entries of `PYTHONPATH` are read from there too.
+`!pip` runs whichever `pip` is on `PATH`, which may not belong to the
+environment of the kernel, such as a `.venv`. Use `%pip` instead.
 
 A message that does not fit on one line, such as a failed search, takes the
 place of the cells. `j` and `k` scroll it, and `q` or `Esc` closes it.

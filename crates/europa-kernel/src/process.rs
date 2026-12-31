@@ -37,10 +37,15 @@ const NO_JPY_PARENT_PID: &str = "EUROPA_KERNEL_TEST_NO_JPY_PARENT_PID";
 /// The interpreter starts in `/`, where discovery probes it, so that a version
 /// manager's shim picks the version that was probed rather than the one of the
 /// notebook's directory. The empty `sys.path` entry stands for the current
-/// directory, so it goes before the launcher is found: a `runpy.py` or an
+/// directory, so it goes before the launcher is found: an
 /// `ipykernel_launcher.py` beside the notebook is not run instead. IPython puts
 /// the entry back, so `import` still finds the modules beside the notebook.
-const BOOT: &str = "import os, runpy, sys; os.chdir(sys.argv.pop(1)); sys.path[:] = [p for p in sys.path if p]; runpy.run_module('ipykernel_launcher', run_name='__main__', alter_sys=True)";
+///
+/// Python has read the relative entries of `PYTHONPATH` from `/` by then, so the
+/// variable is read again in the directory of the notebook, where Jupyter
+/// starts its kernels. Its entries go first, in their order, and none is left
+/// twice.
+const BOOT: &str = "import os, runpy, sys; os.chdir(sys.argv.pop(1)); given = os.environ.get('PYTHONPATH', '').split(os.pathsep); sys.path[:] = dict.fromkeys([os.path.abspath(p) for p in given if p] + [p for p in sys.path if p]); runpy.run_module('ipykernel_launcher', run_name='__main__', alter_sys=True)";
 
 /// Capped tail of a child standard error stream.
 #[derive(Debug)]

@@ -1276,6 +1276,43 @@ async fn runs_in_the_given_directory() {
 
 #[ignore]
 #[tokio::test(flavor = "multi_thread")]
+async fn relative_python_path_counts_from_the_given_directory() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, value) in [("first/a.py", 1), ("lib/a.py", 2), ("lib/b.py", 3)] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("creates");
+        std::fs::write(path, format!("VALUE = {value}\n")).expect("writes");
+    }
+    let mut args = launch();
+    args.cwd = Some(dir.path().to_path_buf());
+    let entries = [dir.path().join("first"), PathBuf::from("lib")];
+    let entries = std::env::join_paths(entries).expect("joins");
+    // Kernels inherit the environment of the test, and these tests run one at a
+    // time.
+    let before = std::env::var_os("PYTHONPATH");
+    std::env::set_var("PYTHONPATH", &entries);
+    let spawned = LocalKernel::spawn(args).await;
+    match before {
+        Some(before) => std::env::set_var("PYTHONPATH", before),
+        None => std::env::remove_var("PYTHONPATH"),
+    }
+    let (mut kernel, _) = spawned.unwrap_or_else(|error| panic!("spawns: {error}"));
+    let events = kernel.messages().expect("events");
+    assert_eq!(
+        printed(&kernel, &events, "import a, b\nprint(a.VALUE, b.VALUE)").await,
+        "1 3\n"
+    );
+    // The variable itself stays as the user wrote it.
+    let variable = "import os\nprint(os.environ['PYTHONPATH'])";
+    assert_eq!(
+        printed(&kernel, &events, variable).await,
+        format!("{}\n", entries.display())
+    );
+    kernel.shutdown().await.expect("shutdown");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
 async fn shim_keeps_the_version_of_the_root() {
     let dir = tempfile::tempdir().expect("temp dir");
     let shim = script(
