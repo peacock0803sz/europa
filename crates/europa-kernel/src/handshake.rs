@@ -354,8 +354,26 @@ mod tests {
             let mut answered = 0;
             while let Some(request) = requests_rx.recv().await {
                 tokio::time::sleep(delay).await;
+                // Published before the reply, as ipykernel does with `busy`,
+                // and long after the subscription of the client has reached
+                // this socket. A handshake that ends on it leaves its request
+                // unanswered.
+                if answered >= silent {
+                    let status = WireMessage {
+                        identities: Vec::new(),
+                        header: header("status", "fake-kernel"),
+                        parent_header: Some(request.header.clone()),
+                        metadata: json!({}),
+                        content: json!({"execution_state": "busy"}),
+                        buffers: Vec::new(),
+                    };
+                    iopub
+                        .send(into_zmq(encode(&status, KEY)))
+                        .await
+                        .expect("publishes");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 reply_log.lock().expect("locks").push(Seen::Reply);
-                let parent = request.header.clone();
                 let info = json!({
                     "status": "ok",
                     "protocol_version": "5.3",
@@ -370,22 +388,6 @@ mod tests {
                     .await
                     .expect("replies");
                 answered += 1;
-                // Published with the reply, long after the subscription of
-                // the client has reached this socket.
-                if answered > silent {
-                    let status = WireMessage {
-                        identities: Vec::new(),
-                        header: header("status", "fake-kernel"),
-                        parent_header: Some(parent),
-                        metadata: json!({}),
-                        content: json!({"execution_state": "idle"}),
-                        buffers: Vec::new(),
-                    };
-                    iopub
-                        .send(into_zmq(encode(&status, KEY)))
-                        .await
-                        .expect("publishes");
-                }
             }
         });
 
