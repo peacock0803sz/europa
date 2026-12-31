@@ -8,6 +8,7 @@ use std::time::Duration;
 use europa_core::{
     Cell, Discovery, IopubMsg, KernelEvent, MsgId, Notebook, Output, PythonSource, ReplyStatus,
 };
+use ratatui::crossterm::event::Event as TerminalEvent;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -271,6 +272,21 @@ async fn frames_of_output_are_a_frame_time_apart() {
     // A key does not wait for the frame time.
     press(&input, 'j');
     assert_eq!(turn(&mut driver).await, Turn::Draw);
+}
+
+#[tokio::test]
+async fn a_resize_is_drawn_at_once_in_the_new_size() {
+    let log = Log::default();
+    let (mut driver, input) = sent(&log).await;
+    let kernel = driver.kernel_sender();
+    // A frame of output, so that the next one of its kind has to wait.
+    kernel.send(stream("m1", "a\n")).expect("read");
+    while turn(&mut driver).await != Turn::Draw {}
+    let resize = Event::Terminal(TerminalEvent::Resize(60, 10));
+    input.send(resize).expect("the driver reads");
+    assert_eq!(turn(&mut driver).await, Turn::Draw);
+    let viewer = &driver.session().viewer;
+    assert_eq!((viewer.columns, viewer.rows), (60, 10));
 }
 
 #[tokio::test]

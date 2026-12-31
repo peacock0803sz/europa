@@ -954,6 +954,14 @@ fn refresh_keeps_the_selection_it_pushes_out_of_view() {
     viewer.refresh(&[0], &mut recorder);
     assert_eq!(viewer.selected, 1);
     assert_eq!(visible(&viewer), vec![0]);
+    let resize = Input::Resize {
+        columns: 60,
+        rows: 9,
+        cell_pixels: CellPixels::DEFAULT,
+    };
+    let _ = crate::viewer::update(&mut viewer, resize, &mut recorder);
+    assert_eq!(viewer.selected, 1, "resizing keeps the selection");
+    assert_eq!(visible(&viewer), vec![0]);
 }
 
 #[test]
