@@ -117,10 +117,15 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let (mut driver, input) = Driver::new(session, Arc::new(LocalBackend::new(path)), images);
     watch(input, signals);
     let end = runtime.block_on(run_loop(&mut terminal, &mut driver));
-    ratatui::restore();
+    // `ratatui::restore` prints a failure to standard error, which panics when
+    // the window was closed, and the program would abort.
+    let _ = ratatui::try_restore();
     // Restoring leaves the cursor hidden until the terminal is dropped, and the
     // kernel can take seconds to end.
-    let _ = terminal.show_cursor();
+    if terminal.show_cursor().is_err() {
+        // Dropping it would try again, and print the failure too.
+        std::mem::forget(terminal);
+    }
     let (interrupt, code) = match end {
         Turn::Quit { interrupt } => (interrupt, ExitCode::SUCCESS),
         // The signal thread has killed the kernels, so nothing is waited for.
