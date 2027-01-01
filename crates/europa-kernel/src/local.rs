@@ -1785,6 +1785,37 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_kernel_and_its_return_are_told() {
+        let (beats, beating) = watch::channel(true);
+        let fake = fake_kernel(FakeOptions {
+            beats: beating,
+            ..FakeOptions::new()
+        })
+        .await;
+        let mut launch = fake_launch();
+        launch.heartbeat_interval = Duration::from_millis(20);
+        launch.heartbeat_timeout = Duration::from_millis(500);
+        let faked = faked(&fake, EXITS_ON_INT, launch).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // One or two at most if the two times were mixed up.
+        assert!(fake.pings() > 5, "{} pings", fake.pings());
+        for (answering, told) in [
+            (false, KernelEvent::Unresponsive),
+            (true, KernelEvent::Responsive),
+        ] {
+            beats.send(answering).expect("the fake kernel runs");
+            let event = loop {
+                let event = faked.events.recv_timeout(Duration::from_secs(5));
+                match event.expect("an event in time") {
+                    KernelEvent::Status { .. } => {}
+                    event => break event,
+                }
+            };
+            assert_eq!(event, told);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_dying_kernel_is_not_reported_as_silent() {
         let fake = fake_kernel(FakeOptions::new()).await;
         let mut launch = fake_launch();
