@@ -9,7 +9,8 @@ use europa_core::{
 };
 use europa_kernel::{KernelClient, LocalKernel};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::config;
 use crate::driver::Event;
@@ -107,6 +108,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Closes once the task holding the other end has ended, whether it ran to its
+/// end or was aborted.
+///
+/// Tasks wait for each other with it rather than with a `JoinHandle`: aborting
+/// a task that holds the handle of another would leave the other one running,
+/// detached, with its hold on the kernel.
+type Finished = watch::Receiver<()>;
+
+/// Wait until the task of `finished` has ended.
+async fn ended(mut finished: Finished) {
+    while finished.changed().await.is_ok() {}
+}
+
+/// A task that can be stopped and waited for.
+struct Pending {
+    abort: AbortHandle,
+    finished: Finished,
+}
+
+/// Runs `work` in `tasks`.
+fn spawn_in(tasks: &mut JoinSet<()>, work: impl Future<Output = ()> + Send + 'static) -> Pending {
+    let (ending, finished) = watch::channel(());
+    let abort = tasks.spawn(async move {
+        // Dropped with the task, however it ends.
+        let _ending = ending;
+        work.await;
+    });
+    Pending { abort, finished }
+}
+
 /// Runs effects in the background and sends their results back as events.
 pub(crate) struct Runner<B: Backend> {
     backend: Arc<B>,
@@ -115,10 +146,12 @@ pub(crate) struct Runner<B: Backend> {
     kernel_events: UnboundedSender<Msg>,
     /// The kernel that runs, in place before its start is reported.
     kernel: Arc<Mutex<Option<Arc<B::Kernel>>>>,
+    /// Every task of the effects. Nothing else holds their handles.
+    tasks: JoinSet<()>,
     /// The search or the start in progress.
-    starting: Option<JoinHandle<()>>,
+    starting: Option<Pending>,
     /// The send in progress.
-    sending: Option<JoinHandle<()>>,
+    sending: Option<Finished>,
 }
 
 impl<B: Backend> Runner<B> {
@@ -134,6 +167,7 @@ impl<B: Backend> Runner<B> {
             events,
             kernel_events,
             kernel: Arc::new(Mutex::new(None)),
+            tasks: JoinSet::new(),
             starting: None,
             sending: None,
         }
@@ -147,11 +181,13 @@ impl<B: Backend> Runner<B> {
 
     /// Start the work of `effect` without waiting for it.
     pub(crate) fn run(&mut self, effect: Effect) {
+        // The set keeps the output of a task that ended until it is taken.
+        while self.tasks.try_join_next().is_some() {}
         let events = self.events.clone();
         match effect {
             Effect::Find => {
                 let backend = Arc::clone(&self.backend);
-                self.starting = Some(tokio::spawn(async move {
+                self.starting = Some(spawn_in(&mut self.tasks, async move {
                     let found = backend.find().await;
                     let _ = events.send(Event::Done(Msg::Found(found)));
                 }));
@@ -160,7 +196,7 @@ impl<B: Backend> Runner<B> {
                 let backend = Arc::clone(&self.backend);
                 let slot = Arc::clone(&self.kernel);
                 let kernel_events = self.kernel_events.clone();
-                self.starting = Some(tokio::spawn(async move {
+                self.starting = Some(spawn_in(&mut self.tasks, async move {
                     let started = backend.start(launch).await;
                     let started = started.map(|kernel| place(kernel, &slot, kernel_events));
                     let _ = events.send(Event::Done(Msg::Started(started)));
@@ -168,13 +204,14 @@ impl<B: Backend> Runner<B> {
             }
             Effect::Execute { code } => {
                 let kernel = lock(&self.kernel).clone();
-                self.sending = Some(tokio::spawn(async move {
+                let send = async move {
                     let sent = match kernel {
                         Some(kernel) => kernel.execute(&code).await,
                         None => Err(KernelError::Closed),
                     };
                     let _ = events.send(Event::Done(Msg::Sent(sent)));
-                }));
+                };
+                self.sending = Some(spawn_in(&mut self.tasks, send).finished);
             }
             Effect::Interrupt | Effect::Timer { .. } => todo!(),
             // The driver ends the loop on it and then stops the runner.
@@ -185,16 +222,16 @@ impl<B: Backend> Runner<B> {
     /// Stop the work in progress and shut the kernel down, interrupting it
     /// first when `interrupt` is set.
     pub(crate) async fn stop(&mut self, interrupt: bool) {
-        if let Some(task) = self.starting.take() {
-            task.abort();
+        if let Some(starting) = self.starting.take() {
+            starting.abort.abort();
             // The search or the start is dropped, which stops the child it
             // runs, only once the task has ended.
-            let _ = task.await;
+            ended(starting.finished).await;
         }
-        if let Some(task) = self.sending.take() {
+        if let Some(sending) = self.sending.take() {
             // The interrupt would otherwise be queued ahead of the execute, and
             // the cell that then starts would run until the kernel is killed.
-            let _ = task.await;
+            ended(sending).await;
         }
         let kernel = lock(&self.kernel).take();
         if let Some(kernel) = kernel {
@@ -204,5 +241,7 @@ impl<B: Backend> Runner<B> {
             }
             let _ = kernel.shutdown().await;
         }
+        // What still waits holds the kernel, which dropping it releases.
+        self.tasks.shutdown().await;
     }
 }
