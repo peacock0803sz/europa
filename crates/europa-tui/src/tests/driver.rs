@@ -229,7 +229,8 @@ async fn keys_are_read_before_the_events_of_the_kernel() {
     let (mut driver, input) = sent(&log).await;
     let kernel = driver.kernel_sender();
     for n in 0..2500 {
-        kernel.send(stream("m1", &format!("{n}\n"))).expect("read");
+        let msg = Msg::Kernel(stream("m1", &format!("{n}\n")));
+        kernel.send(msg).expect("read");
     }
     // Often enough that reading the channels in a random order shows.
     for _ in 0..20 {
@@ -264,7 +265,7 @@ async fn frames_of_output_are_a_frame_time_apart() {
     let kernel = driver.kernel_sender();
     let mut drawn = Vec::new();
     for text in ["a\n", "b\n"] {
-        kernel.send(stream("m1", text)).expect("read");
+        kernel.send(Msg::Kernel(stream("m1", text))).expect("read");
         while turn(&mut driver).await != Turn::Draw {}
         drawn.push(Instant::now());
     }
@@ -283,7 +284,7 @@ async fn a_resize_is_drawn_at_once_in_the_new_size() {
     let (mut driver, input) = sent(&log).await;
     let kernel = driver.kernel_sender();
     // A frame of output, so that the next one of its kind has to wait.
-    kernel.send(stream("m1", "a\n")).expect("read");
+    kernel.send(Msg::Kernel(stream("m1", "a\n"))).expect("read");
     while turn(&mut driver).await != Turn::Draw {}
     let resize = Event::Terminal(TerminalEvent::Resize(60, 10));
     input.send(resize).expect("the driver reads");
@@ -304,7 +305,9 @@ async fn held_keys_do_not_keep_output_off_the_screen() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
-    kernel.send(stream("m1", "during\n")).expect("read");
+    kernel
+        .send(Msg::Kernel(stream("m1", "during\n")))
+        .expect("read");
     frames_until(&mut driver, |rows| shows(rows, "during")).await;
     assert!(
         !keys.is_finished(),
@@ -318,7 +321,9 @@ async fn a_change_that_missed_a_frame_is_drawn_in_the_next_one() {
     let log = Log::default();
     let (mut driver, input) = sent(&log).await;
     let kernel = driver.kernel_sender();
-    kernel.send(stream("m1", "first\n")).expect("read");
+    kernel
+        .send(Msg::Kernel(stream("m1", "first\n")))
+        .expect("read");
     frames_until(&mut driver, |rows| shows(rows, "first")).await;
     press(&input, ']');
     press(&input, 'r');
@@ -366,9 +371,8 @@ async fn measure_live(prefix: &'static str) -> (Duration, Duration) {
             let batch = (start + BATCH, began);
             flowing.lock().expect("batches").push(batch);
             for n in start..start + BATCH {
-                kernel
-                    .send(stream("m1", &format!("{prefix}{n}\n")))
-                    .expect("read");
+                let msg = Msg::Kernel(stream("m1", &format!("{prefix}{n}\n")));
+                kernel.send(msg).expect("read");
             }
             // Such a cell keeps a core busy. If this slept instead, the CPU
             // could lower its clock, and the times would show that.

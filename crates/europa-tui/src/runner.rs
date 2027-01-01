@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use europa_core::{
-    Discovery, DiscoveryEnv, DiscoveryRequest, KernelError, KernelEvent, KernelLaunch, SpawnError,
+    Discovery, DiscoveryEnv, DiscoveryRequest, KernelError, KernelLaunch, SpawnError,
 };
 use europa_kernel::{KernelClient, LocalKernel};
 use tokio::sync::mpsc::UnboundedSender;
@@ -84,7 +84,7 @@ impl Backend for LocalBackend {
 fn place<K: KernelClient>(
     mut kernel: K,
     slot: &Mutex<Option<Arc<K>>>,
-    events: UnboundedSender<KernelEvent>,
+    events: UnboundedSender<Msg>,
 ) {
     let messages = kernel.messages();
     let old = lock(slot).replace(Arc::new(kernel));
@@ -95,7 +95,7 @@ fn place<K: KernelClient>(
         // ends with the kernel.
         std::thread::spawn(move || {
             for event in messages {
-                if events.send(event).is_err() {
+                if events.send(Msg::Kernel(event)).is_err() {
                     break;
                 }
             }
@@ -111,7 +111,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Runner<B: Backend> {
     backend: Arc<B>,
     events: UnboundedSender<Event>,
-    kernel_events: UnboundedSender<KernelEvent>,
+    /// The channel of what comes after the inputs: what the kernel says.
+    kernel_events: UnboundedSender<Msg>,
     /// The kernel that runs, in place before its start is reported.
     kernel: Arc<Mutex<Option<Arc<B::Kernel>>>>,
     /// The search or the start in progress.
@@ -126,7 +127,7 @@ impl<B: Backend> Runner<B> {
     pub(crate) fn new(
         backend: Arc<B>,
         events: UnboundedSender<Event>,
-        kernel_events: UnboundedSender<KernelEvent>,
+        kernel_events: UnboundedSender<Msg>,
     ) -> Self {
         Runner {
             backend,
@@ -140,7 +141,7 @@ impl<B: Backend> Runner<B> {
 
     /// A sender of the kernel channel, for tests to fill it.
     #[cfg(test)]
-    pub(crate) fn kernel_sender(&self) -> UnboundedSender<KernelEvent> {
+    pub(crate) fn kernel_sender(&self) -> UnboundedSender<Msg> {
         self.kernel_events.clone()
     }
 

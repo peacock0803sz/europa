@@ -95,7 +95,7 @@ fn runner(
 ) -> (
     Runner<ScriptedBackend>,
     UnboundedReceiver<Event>,
-    UnboundedReceiver<KernelEvent>,
+    UnboundedReceiver<Msg>,
 ) {
     let (events, events_in) = mpsc::unbounded_channel();
     let (kernel_events, kernel_events_in) = mpsc::unbounded_channel();
@@ -164,7 +164,11 @@ async fn the_events_of_the_kernel_arrive_in_order() {
         .send(stream("m1", "three"))
         .expect("the runner reads");
     for text in ["one", "two", "three"] {
-        assert_eq!(next(&mut kernel_events).await, stream("m1", text));
+        let msg = next(&mut kernel_events).await;
+        let Msg::Kernel(event) = msg else {
+            panic!("{msg:?}");
+        };
+        assert_eq!(event, stream("m1", text));
     }
 }
 

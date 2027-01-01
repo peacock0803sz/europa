@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use europa_core::{Cell, CellExecState, KernelEvent, RenderOptions, RenderedCell, SourceLanguage};
+use europa_core::{Cell, CellExecState, RenderOptions, RenderedCell, SourceLanguage};
 use ratatui::crossterm::event::{self, Event as TerminalEvent};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
@@ -90,7 +90,7 @@ pub(crate) struct Driver<B: Backend> {
     session: Session,
     runner: Runner<B>,
     events: UnboundedReceiver<Event>,
-    kernel_events: UnboundedReceiver<KernelEvent>,
+    kernel_events: UnboundedReceiver<Msg>,
     images: ImageRenderer,
     pace: Pace,
     /// Whether something changed since the cells were last drawn.
@@ -141,8 +141,8 @@ impl<B: Backend> Driver<B> {
                 }
             }
             _ = self.kernel_events.recv_many(&mut batch, EVENTS_PER_TURN) => {
-                for event in batch.drain(..) {
-                    if let Some(end) = self.apply(Msg::Kernel(event)) {
+                for msg in batch.drain(..) {
+                    if let Some(end) = self.apply(msg) {
                         return end;
                     }
                 }
@@ -246,7 +246,7 @@ impl<B: Backend> Driver<B> {
 
     /// A sender of the kernel channel, for tests to fill it.
     #[cfg(test)]
-    pub(crate) fn kernel_sender(&self) -> UnboundedSender<KernelEvent> {
+    pub(crate) fn kernel_sender(&self) -> UnboundedSender<Msg> {
         self.runner.kernel_sender()
     }
 
