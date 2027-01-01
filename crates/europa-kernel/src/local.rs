@@ -36,7 +36,7 @@ use crate::convert::{convert, warning, Channel, Converted};
 use crate::handshake::{handshake, Sockets};
 use crate::heartbeat;
 use crate::process::{signal_group, Watched};
-use crate::registry::GLOBAL;
+use crate::registry::{Registry, GLOBAL};
 use crate::wire::{decode, encode, header, new_id, WireMessage};
 use crate::KernelClient;
 
@@ -406,6 +406,18 @@ fn lock(current: &SharedCurrent) -> std::sync::MutexGuard<'_, Option<Current>> {
 /// Each attempt stores its child in `current` right after the spawn, so an
 /// aborted restart or a dropped handle can stop it during the handshake.
 async fn start(launch: &KernelLaunch, current: &SharedCurrent) -> Result<Started, SpawnError> {
+    start_in(launch, current, &GLOBAL, || {}).await
+}
+
+/// [`start`] listing the child in `registry`, with a hook between the start of
+/// each child and its listing, which tests use to run an emergency stop while
+/// the child is not listed yet.
+async fn start_in(
+    launch: &KernelLaunch,
+    current: &SharedCurrent,
+    registry: &Registry,
+    before_register: impl Fn(),
+) -> Result<Started, SpawnError> {
     let cwd = working_directory(launch)?;
     let mut attempt = 0;
     loop {
@@ -420,7 +432,8 @@ async fn start(launch: &KernelLaunch, current: &SharedCurrent) -> Result<Started
             path: conn.path().to_path_buf(),
             exited: watched.exited.clone(),
         });
-        GLOBAL.register(watched.pid, Some(conn.path().to_path_buf()));
+        before_register();
+        registry.register(watched.pid, Some(conn.path().to_path_buf()));
         let session = new_id();
         let shaken = handshake(
             &ports,
@@ -455,7 +468,9 @@ async fn start(launch: &KernelLaunch, current: &SharedCurrent) -> Result<Started
                 let _ = watched.wait_exit(EXIT_WAIT).await;
                 let _ = conn.remove();
                 *lock(current) = None;
-                // Dropping the watcher forgets the registry entry.
+                // Dropping the watcher forgets the entry of the global
+                // registry, and this the one of a registry of a test.
+                registry.unregister(watched.pid);
                 drop(watched);
                 if should_retry(&kind, &tail) && attempt < launch.port_retries {
                     attempt += 1;
