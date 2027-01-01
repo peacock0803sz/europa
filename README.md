@@ -28,7 +28,7 @@ Open a notebook with:
 europa notebook.ipynb
 ```
 
-The first screen shows the cells from the top. Quit with `q` or `Ctrl-C`.
+The first screen shows the cells from the top. Quit with `q`.
 The exit codes are 0 for success and `--help`, 64 for usage errors, 65 for
 a notebook that cannot be parsed, 66 for a file that cannot be read, 74 for
 a terminal that cannot be used, 101 for a panic, 129 for SIGHUP, 130 for
@@ -52,7 +52,7 @@ screen.
 | `R` | Run every cell with code, from the top |
 | `q` | Quit, or close a message |
 | `Esc` | Close a message |
-| `Ctrl-C` | Quit |
+| `Ctrl-C`, `ii` | Stop the running cell |
 
 When `j` or `k` scrolls the selected cell off the screen, the nearest cell on
 screen becomes the selected one.
@@ -65,6 +65,11 @@ asked for, and their output appears as it arrives. The border of a cell says
 `queued`, `running`, `done` or `failed`. When a cell fails, the cells still
 queued are not run. Only Python notebooks run.
 
+`Ctrl-C` or `ii` interrupts the running cell alone. The variables of the
+kernel and the output of the cell stay, and the cells still queued are not
+run. A cell that catches `KeyboardInterrupt` goes on running, and after 5
+seconds a notice says that it does.
+
 The results are not saved yet, so they are lost when Europa ends. The notebook
 file is never written.
 
@@ -75,8 +80,8 @@ environment of the kernel, such as a `.venv`. Use `%pip` instead.
 
 A message that does not fit on one line, such as a failed search, takes the
 place of the cells. `j` and `k` scroll it, and `q` or `Esc` closes it.
-`Ctrl-C` quits even then. Quitting during a run interrupts the cell and gives
-the kernel 5 seconds to exit before it is killed.
+`Ctrl-C` interrupts even then. Quitting during a run interrupts the cell and
+gives the kernel 5 seconds to exit before it is killed.
 
 At startup the terminal is asked for its background color in the same
 single query as the graphics protocol. When it answers, light or dark
