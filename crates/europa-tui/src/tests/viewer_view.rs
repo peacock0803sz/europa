@@ -2,12 +2,17 @@
 
 use std::num::{NonZeroU16, NonZeroUsize};
 
-use europa_core::{Background, CellExecState, PythonSource, RenderOptions};
+use europa_core::{
+    Background, CellExecState, IopubMsg, KernelEvent, MsgId, PythonSource, RenderOptions,
+    ReplyStatus,
+};
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 
 use crate::message::Message;
+use crate::session::{update, Msg};
 use crate::tests::common::{self, halfblocks, rows_of};
 use crate::viewer_view::Screen;
 
@@ -950,6 +955,48 @@ fn the_data_of_a_kitty_image_is_in_its_first_frame() {
 
 /// The list decides when the screen is cleared of Sixel and iTerm2 images, so
 /// it has to name the cells that the drawing gives to them.
+#[test]
+fn an_interrupted_cell_snapshot() {
+    let source = "print('start')\nwhile True:\n    time.sleep(1)";
+    let notebook = common::notebook(&[common::code_cell(source, None, &[])]);
+    let (mut session, mut painter) = common::session(notebook, 80, 12);
+    let _ = common::until_execute(&mut session, &mut painter);
+    for msg in [common::sent("m1"), common::kernel_stream("m1", "start\n")] {
+        let _ = update(&mut session, msg, &mut painter);
+    }
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let raised = Msg::Kernel(KernelEvent::Iopub(IopubMsg::Error {
+        parent: MsgId::new("m1"),
+        ename: "KeyboardInterrupt".to_owned(),
+        evalue: String::new(),
+        traceback: vec!["KeyboardInterrupt".to_owned()],
+    }));
+    let _ = update(&mut session, raised, &mut painter);
+    let done = common::reply("m1", ReplyStatus::Error);
+    let _ = update(&mut session, done, &mut painter);
+    session.settle(&mut painter);
+    insta::assert_snapshot!("interrupted_cell", common::session_frame(&session));
+}
+
+#[test]
+fn an_interrupt_notice_snapshot() {
+    let cells: Vec<String> = ["a", "b", "c"]
+        .iter()
+        .map(|source| common::code_cell(source, None, &[]))
+        .collect();
+    let (mut session, mut painter) = common::session(common::notebook(&cells), 80, 12);
+    let _ = common::press(&mut session, &mut painter, KeyCode::Char('R'));
+    for msg in [common::found(), common::started(), common::sent("m1")] {
+        let _ = update(&mut session, msg, &mut painter);
+    }
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    session.settle(&mut painter);
+    let rows = common::rows_of(&session.screen());
+    let told = "! Interrupt sent. 2 queued cell(s) not run.";
+    assert!(rows.iter().any(|row| row.trim_end() == told), "{rows:?}");
+    insta::assert_snapshot!("notice_interrupt", common::session_frame(&session));
+}
+
 #[test]
 fn placements_are_the_cells_that_images_are_drawn_in() {
     let lines = common::stream("stdout", &"line\n".repeat(4));
