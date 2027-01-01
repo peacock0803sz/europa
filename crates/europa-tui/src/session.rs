@@ -17,7 +17,7 @@ use europa_core::{
 
 use crate::config::ConfigError;
 use crate::message::Message;
-use crate::notice::Notice;
+use crate::notice::{self, Notice, NoticeKind};
 use crate::viewer::{self, CellRenderer, Input, Key, Shown, Viewer};
 use crate::viewer_view::{status_name, Screen};
 
@@ -420,6 +420,69 @@ impl Session {
             self.changed.insert(cell_id);
         }
         self.sending = false;
+        self.interrupt_due = false;
+        self.interrupted = false;
+        notice::tidy(&mut self.notice, NoticeKind::Interrupt);
+    }
+
+    /// Take every waiting cell off the queue, returning how many.
+    fn cancel_queue(&mut self) -> usize {
+        self.exec.apply(ExecEvent::CancelQueue).cancelled.len()
+    }
+
+    /// Interrupt the running cell and cancel the waiting ones, or say that none
+    /// runs.
+    fn interrupt(&mut self) -> Vec<Effect> {
+        match self.phase {
+            // The start goes on; only its cells are taken back.
+            Phase::Finding | Phase::Starting => {
+                let cancelled =
+                    self.exec.queue().count() + usize::from(self.exec.running().is_some());
+                self.reset();
+                if cancelled > 0 {
+                    self.notice = Some(Notice {
+                        cancelled,
+                        ..Notice::plain(notice::not_run(cancelled))
+                    });
+                }
+                Vec::new()
+            }
+            // Asked of the kernel once the send has a result, which may end
+            // the run.
+            Phase::Ready if self.sending => {
+                let cancelled = self.cancel_queue();
+                self.interrupt_due = true;
+                let sent = notice::INTERRUPT_SENT;
+                notice::tell(&mut self.notice, NoticeKind::Interrupt, sent, cancelled);
+                Vec::new()
+            }
+            Phase::Ready if self.exec.running().is_some() => {
+                let cancelled = self.cancel_queue();
+                self.signal_running(cancelled)
+            }
+            Phase::Off | Phase::Ready | Phase::Dead => {
+                // A message keeps the keys, and nothing waits behind it.
+                if self.message.is_none() {
+                    self.notice = Some(Notice::plain(notice::NOTHING_RUNS));
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Ask for the interrupt of the running cell, after `cancelled` cells were
+    /// taken off the queue.
+    fn signal_running(&mut self, cancelled: usize) -> Vec<Effect> {
+        self.interrupted = true;
+        let sent = notice::INTERRUPT_SENT;
+        notice::tell(&mut self.notice, NoticeKind::Interrupt, sent, cancelled);
+        vec![
+            Effect::Interrupt,
+            Effect::Timer {
+                timer: Timer::StillRunning,
+                after: STILL_RUNNING_AFTER,
+            },
+        ]
     }
 
     /// Apply the events put aside, in order, until one of them has the next
@@ -449,6 +512,11 @@ impl Session {
                     return Vec::new();
                 };
                 let applied = self.exec.apply(event);
+                // The reply of the running cell ends its interrupt too.
+                if applied.cell.is_some() {
+                    self.interrupted = false;
+                    notice::tidy(&mut self.notice, NoticeKind::Interrupt);
+                }
                 if !applied.cancelled.is_empty() {
                     let count = applied.cancelled.len();
                     self.notice = Some(Notice::plain(format!(
@@ -480,7 +548,7 @@ impl Session {
                     // Europa has no use for the message types it does not know.
                     WarningReason::UnknownType => return Vec::new(),
                 };
-                self.notice = Some(Notice::plain(notice));
+                notice::tell_unbounded(&mut self.notice, &notice);
                 Vec::new()
             }
             KernelEvent::Restarted { .. } | KernelEvent::Unresponsive | KernelEvent::Responsive => {
@@ -562,7 +630,7 @@ pub(crate) fn update(
         }
         Msg::Found(Ok(found)) if session.phase == Phase::Finding => {
             if let Some(notice) = skipped_venv(&found) {
-                session.notice = Some(Notice::plain(notice));
+                notice::tell_unbounded(&mut session.notice, &notice);
             }
             session.python = Some(found);
             session.phase = Phase::Starting;
@@ -576,7 +644,13 @@ pub(crate) fn update(
         }
         Msg::Started(Ok(())) if session.phase == Phase::Starting => {
             session.phase = Phase::Ready;
-            session.send_running()
+            if session.exec.running().is_some() {
+                session.send_running()
+            } else {
+                // An interrupt took the cells back, so no send holds back what
+                // the kernel reported meanwhile.
+                session.release()
+            }
         }
         Msg::Started(Err(error)) if session.phase == Phase::Starting => {
             session.reset();
@@ -589,17 +663,27 @@ pub(crate) fn update(
         Msg::Sent(result) if session.sending => {
             session.sending = false;
             match result {
-                Ok(msg_id) => session.begin(msg_id),
+                Ok(msg_id) => {
+                    session.begin(msg_id);
+                    let mut effects = session.release();
+                    // Asked for during the send, unless what was put aside
+                    // ended the run: a cell sent after it was asked for runs.
+                    let due = std::mem::take(&mut session.interrupt_due);
+                    if due && !session.sending && session.exec.running().is_some() {
+                        effects.extend(session.signal_running(0));
+                    }
+                    effects
+                }
                 Err(error) => {
                     session.reset();
                     // A dead kernel is told by the event of its death.
                     if !matches!(error, KernelError::Dead { .. }) {
                         let text = format!("Could not run the cell: {error}");
-                        session.notice = Some(Notice::plain(text));
+                        notice::tell_unbounded(&mut session.notice, &text);
                     }
+                    session.release()
                 }
             }
-            session.release()
         }
         // Events can overtake the result of a send, or that of the start, and
         // what they belong to is only known after it.
@@ -608,7 +692,14 @@ pub(crate) fn update(
             Vec::new()
         }
         Msg::Kernel(event) => session.apply_event(event),
-        Msg::Timer(_) => todo!(),
+        Msg::Timer(Timer::StillRunning) => {
+            if session.interrupted && session.exec.running().is_some() {
+                let kind = NoticeKind::Interrupt;
+                notice::tell_uncounted(&mut session.notice, kind, notice::STILL_RUNNING);
+            }
+            Vec::new()
+        }
+        Msg::Timer(Timer::NoReply) => todo!(),
         Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) => Vec::new(),
     }
 }
@@ -620,7 +711,7 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
             Key::Quit | Key::Close => session.message = None,
             Key::Down => message.scroll(true, session.viewer.rows),
             Key::Up => message.scroll(false, session.viewer.rows),
-            Key::Interrupt => todo!(),
+            Key::Interrupt => return session.interrupt(),
             _ => {}
         }
         return Vec::new();
@@ -632,7 +723,7 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
     match key {
         Key::RunCell => session.run(false),
         Key::RunAll => session.run(true),
-        Key::Interrupt => todo!(),
+        Key::Interrupt => session.interrupt(),
         _ if quit => vec![Effect::Quit {
             interrupt: session.interrupts(),
         }],

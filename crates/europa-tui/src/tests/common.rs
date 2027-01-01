@@ -598,6 +598,13 @@ pub(crate) fn press(
     crate::session::update(session, Msg::Key(key), painter)
 }
 
+/// Press `Ctrl-C` in `session`.
+pub(crate) fn ctrl_c(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
+    let event = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let key = crate::keymap::key_from(event).expect("mapped");
+    crate::session::update(session, Msg::Key(key), painter)
+}
+
 /// The search finds the Python of `/proj/.venv`.
 pub(crate) fn found() -> Msg {
     Msg::Found(Ok(Discovery {

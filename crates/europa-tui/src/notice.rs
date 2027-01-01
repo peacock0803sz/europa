@@ -34,9 +34,63 @@ impl Notice {
     }
 }
 
+/// An interrupt was asked for.
+pub(crate) const INTERRUPT_SENT: &str = "Interrupt sent.";
+/// An interrupted cell runs on after a while.
+pub(crate) const STILL_RUNNING: &str = "Still running. Ctrl-C interrupts again.";
+/// An interrupt was asked for while nothing runs.
+pub(crate) const NOTHING_RUNS: &str = "No cell is running. Press q to quit.";
+
 /// The words for `count` cells that an interrupt took off the queue.
 pub(crate) fn not_run(count: usize) -> String {
     format!("{count} queued cell(s) not run.")
+}
+
+/// The cells that the notice tells were cancelled.
+fn carried(notice: &Option<Notice>) -> usize {
+    notice.as_ref().map_or(0, |shown| shown.cancelled)
+}
+
+/// Put a notice of `kind` saying `words` in place of the one shown, which goes
+/// on telling how many cells were cancelled, `more` of them included.
+pub(crate) fn tell(notice: &mut Option<Notice>, kind: NoticeKind, words: &str, more: usize) {
+    let cancelled = carried(notice) + more;
+    let text = if cancelled > 0 {
+        format!("{words} {}", not_run(cancelled))
+    } else {
+        words.to_owned()
+    };
+    *notice = Some(Notice {
+        text,
+        kind,
+        cancelled,
+    });
+}
+
+/// Like [`tell`] for `words` of unknown length, which the count goes before so
+/// that it is not cut off.
+pub(crate) fn tell_unbounded(notice: &mut Option<Notice>, words: &str) {
+    let cancelled = carried(notice);
+    let text = if cancelled > 0 {
+        format!("{} {words}", not_run(cancelled))
+    } else {
+        words.to_owned()
+    };
+    *notice = Some(Notice {
+        text,
+        kind: NoticeKind::Plain,
+        cancelled,
+    });
+}
+
+/// Like [`tell`] for `words` that leave no room for the count on 80 columns.
+/// The count shows again once the notice is tidied.
+pub(crate) fn tell_uncounted(notice: &mut Option<Notice>, kind: NoticeKind, words: &str) {
+    *notice = Some(Notice {
+        text: words.to_owned(),
+        kind,
+        cancelled: carried(notice),
+    });
 }
 
 /// Take away a notice of `kind`, which no longer holds, leaving only the count

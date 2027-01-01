@@ -1,5 +1,7 @@
 //! Running cells, from messages to effects and state.
 
+use std::time::Duration;
+
 use europa_core::{
     kernel_died_message, CandidateReport, Cell, CellExecState, CellPixels, Discovery,
     DiscoveryError, IopubMsg, JsonMap, KernelError, KernelEvent, KernelInfo, KernelLaunch,
@@ -11,7 +13,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::config::ConfigError;
 use crate::message::Message;
 use crate::notice::Notice;
-use crate::session::{update, Effect, FindError, Msg, Phase, Session};
+use crate::session::{update, Effect, FindError, Msg, Phase, Session, Timer};
 use crate::tests::common::{self, TestPainter};
 use crate::viewer::{Key, Position};
 
@@ -1099,6 +1101,314 @@ fn output_of_the_top_cell_keeps_the_view_in_place() {
     let _ = update(&mut session, common::sent("m2"), &mut painter);
     session.settle(&mut painter);
     assert_eq!(session.viewer.position, Position { cell: 0, row: 1 });
+}
+
+/// What an interrupt of a running cell asks for.
+fn interrupts() -> [Effect; 2] {
+    [
+        Effect::Interrupt,
+        Effect::Timer {
+            timer: Timer::StillRunning,
+            after: Duration::from_secs(5),
+        },
+    ]
+}
+
+/// The `KeyboardInterrupt` that the run `parent` reports.
+fn keyboard_interrupt(parent: &str) -> Msg {
+    Msg::Kernel(KernelEvent::Iopub(IopubMsg::Error {
+        parent: MsgId::new(parent),
+        ename: "KeyboardInterrupt".to_owned(),
+        evalue: String::new(),
+        traceback: Vec::new(),
+    }))
+}
+
+fn notice(session: &Session) -> Option<&str> {
+    session.screen().notice
+}
+
+/// A running cell with two waiting behind it, the first of which ran before.
+fn two_waiting() -> (Session, TestPainter) {
+    let notebook = common::notebook(&[
+        common::code_cell("a", None, &[]),
+        common::code_cell("b", Some(2), &[common::stream("stdout", "old\n")]),
+        common::code_cell("c", None, &[]),
+    ]);
+    let (mut session, mut painter) = common::session(notebook, 80, 40);
+    let _ = run_all(&mut session, &mut painter);
+    let _ = update(&mut session, common::found(), &mut painter);
+    let _ = update(&mut session, common::started(), &mut painter);
+    let _ = update(&mut session, common::sent("m1"), &mut painter);
+    (session, painter)
+}
+
+#[test]
+fn interrupting_asks_the_kernel_and_waits_for_the_reply() {
+    for (status, end) in [
+        (ReplyStatus::Error, CellExecState::Error),
+        (ReplyStatus::Ok, CellExecState::Done),
+    ] {
+        let (mut session, mut painter) = running(code(&["a"]), 40);
+        let before = common::kernel_stream("m1", "before\n");
+        let _ = update(&mut session, before, &mut painter);
+        assert_eq!(common::ctrl_c(&mut session, &mut painter), interrupts());
+        assert_eq!(notice(&session), Some("Interrupt sent."));
+        assert_eq!(state(&session, 0), CellExecState::Running);
+        if status == ReplyStatus::Error {
+            let _ = update(&mut session, keyboard_interrupt("m1"), &mut painter);
+            assert_eq!(result(&session, 0), (2, None));
+        }
+        let done = common::reply("m1", status);
+        assert_eq!(update(&mut session, done, &mut painter), []);
+        assert_eq!(state(&session, 0), end);
+        assert_eq!(notice(&session), None);
+        assert_eq!(session.screen().kernel, "idle");
+        assert_eq!(run(&mut session, &mut painter), [execute("a")]);
+    }
+}
+
+#[test]
+fn each_interrupt_asks_again() {
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    for _ in 0..2 {
+        assert_eq!(common::ctrl_c(&mut session, &mut painter), interrupts());
+        assert_eq!(notice(&session), Some("Interrupt sent."));
+    }
+}
+
+#[test]
+fn interrupting_cancels_the_queue() {
+    for status in [ReplyStatus::Error, ReplyStatus::Ok] {
+        let (mut session, mut painter) = two_waiting();
+        assert_eq!(common::ctrl_c(&mut session, &mut painter), interrupts());
+        let sent = "Interrupt sent. 2 queued cell(s) not run.";
+        assert_eq!(notice(&session), Some(sent));
+        assert_eq!(state(&session, 1), CellExecState::Idle);
+        assert_eq!(state(&session, 2), CellExecState::Idle);
+        assert_eq!(result(&session, 1), (1, Some(2)));
+        let done = common::reply("m1", status);
+        assert_eq!(update(&mut session, done, &mut painter), [], "{status:?}");
+        assert_eq!(notice(&session), Some("2 queued cell(s) not run."));
+        press(&mut session, &mut painter, KeyCode::Char('j'));
+        assert_eq!(notice(&session), None);
+    }
+}
+
+#[test]
+fn a_run_asked_for_after_an_interrupt_is_cancelled_by_its_failure() {
+    let (mut session, mut painter) = running(code(&["a", "b"]), 40);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    assert_eq!(run(&mut session, &mut painter), []);
+    assert_eq!(state(&session, 1), CellExecState::Queued);
+    let done = common::reply("m1", ReplyStatus::Error);
+    assert_eq!(update(&mut session, done, &mut painter), []);
+    assert_eq!(state(&session, 1), CellExecState::Idle);
+    let stopped = "Stopped after the failure: 1 queued cell(s) not run.";
+    assert_eq!(notice(&session), Some(stopped));
+}
+
+#[test]
+fn an_interrupt_during_a_send_follows_it() {
+    let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), []);
+    let sent = "Interrupt sent. 1 queued cell(s) not run.";
+    assert_eq!(notice(&session), Some(sent));
+    assert_eq!(state(&session, 1), CellExecState::Idle);
+    let effects = update(&mut session, common::sent("m1"), &mut painter);
+    assert_eq!(effects, interrupts());
+    assert_eq!(notice(&session), Some(sent));
+}
+
+#[test]
+fn an_interrupt_during_a_send_that_ends_the_run_is_not_sent() {
+    // The send fails, so nothing runs.
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let failed = Msg::Sent(Err(KernelError::Closed));
+    assert_eq!(update(&mut session, failed, &mut painter), []);
+    assert!(!session.interrupt_due);
+
+    // The reply arrived before the result of the send.
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let done = common::reply("m1", ReplyStatus::Ok);
+    assert_eq!(update(&mut session, done, &mut painter), []);
+    assert_eq!(update(&mut session, common::sent("m1"), &mut painter), []);
+    assert_eq!(state(&session, 0), CellExecState::Done);
+    assert_eq!(notice(&session), None);
+}
+
+#[test]
+fn the_cancelled_count_outlives_other_notices() {
+    let (mut session, mut painter) = two_waiting();
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let warning = Msg::Kernel(KernelEvent::Warning {
+        reason: WarningReason::BadSignature,
+        msg_type: None,
+        detail: String::new(),
+    });
+    let _ = update(&mut session, warning, &mut painter);
+    let told = "2 queued cell(s) not run. \
+                Ignored a kernel message whose signature does not match.";
+    assert_eq!(notice(&session), Some(told));
+
+    let (mut session, mut painter) = common::session(code(&["a", "b", "c"]), 80, 40);
+    let _ = run_all(&mut session, &mut painter);
+    let _ = update(&mut session, common::found(), &mut painter);
+    let _ = update(&mut session, common::started(), &mut painter);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let failed = Msg::Sent(Err(KernelError::Io {
+        message: "broken".to_owned(),
+    }));
+    let _ = update(&mut session, failed, &mut painter);
+    let told = "2 queued cell(s) not run. Could not run the cell: Kernel I/O failed: broken.";
+    assert_eq!(notice(&session), Some(told));
+}
+
+const NOTHING_RUNS: Option<&str> = Some("No cell is running. Press q to quit.");
+
+#[test]
+fn an_interrupt_without_a_running_cell_says_so() {
+    let julia = with_metadata(
+        r#"{"language_info":{"name":"julia"}}"#,
+        &[common::code_cell("a", None, &[])],
+    );
+    for notebook in [code(&["a"]), julia] {
+        let (mut session, mut painter) = common::session(notebook, 80, 40);
+        assert_eq!(common::ctrl_c(&mut session, &mut painter), []);
+        assert_eq!(notice(&session), NOTHING_RUNS);
+    }
+
+    // Idle, and then dead.
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let done = common::reply("m1", ReplyStatus::Ok);
+    let _ = update(&mut session, done, &mut painter);
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), []);
+    assert_eq!(notice(&session), NOTHING_RUNS);
+    let _ = update(&mut session, common::died(), &mut painter);
+    close(&mut session, &mut painter);
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), []);
+    assert_eq!(notice(&session), NOTHING_RUNS);
+}
+
+#[test]
+fn ctrl_c_interrupts_behind_a_message_and_never_quits() {
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    session.message = Some(Message::new("m".to_owned(), 80, 40));
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), interrupts());
+    assert!(session.message.is_some());
+    let done = common::reply("m1", ReplyStatus::Ok);
+    let _ = update(&mut session, done, &mut painter);
+    // Nothing runs: no effect, and nothing to tell behind the message.
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), []);
+    assert_eq!(notice(&session), None);
+    assert!(session.message.is_some());
+    close(&mut session, &mut painter);
+    let effects = common::press(&mut session, &mut painter, KeyCode::Char('q'));
+    assert_eq!(effects, [Effect::Quit { interrupt: false }]);
+}
+
+#[test]
+fn an_interrupt_before_the_kernel_runs_takes_the_cells_back() {
+    // The search or the start itself goes on until a restart can stop it.
+    for starting in [false, true] {
+        let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
+        let _ = run_all(&mut session, &mut painter);
+        if starting {
+            let _ = update(&mut session, common::found(), &mut painter);
+        }
+        assert_eq!(common::ctrl_c(&mut session, &mut painter), []);
+        assert_eq!(state(&session, 0), CellExecState::Idle);
+        assert_eq!(state(&session, 1), CellExecState::Idle);
+        assert_eq!(notice(&session), Some("2 queued cell(s) not run."));
+        if !starting {
+            let effects = update(&mut session, common::found(), &mut painter);
+            assert!(matches!(effects[..], [Effect::Start(_)]), "{effects:?}");
+        }
+        assert_eq!(update(&mut session, common::started(), &mut painter), []);
+        assert_eq!(session.screen().kernel, "idle");
+    }
+}
+
+#[test]
+fn a_death_during_a_start_without_a_cell_is_told() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = run(&mut session, &mut painter);
+    let _ = update(&mut session, common::found(), &mut painter);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    assert_eq!(update(&mut session, common::died(), &mut painter), []);
+    assert_eq!(update(&mut session, common::started(), &mut painter), []);
+    assert_eq!(session.phase, Phase::Dead);
+    assert!(text(&session).starts_with("The kernel died"));
+}
+
+#[test]
+fn an_interrupted_cell_that_goes_on_is_told_after_a_while() {
+    let still = Msg::Timer(Timer::StillRunning);
+    let (mut session, mut painter) = two_waiting();
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    assert_eq!(update(&mut session, still.clone(), &mut painter), []);
+    let going = "Still running. Ctrl-C interrupts again.";
+    assert_eq!(notice(&session), Some(going));
+    let done = common::reply("m1", ReplyStatus::Error);
+    let _ = update(&mut session, done, &mut painter);
+    assert_eq!(notice(&session), Some("2 queued cell(s) not run."));
+
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let _ = update(&mut session, still, &mut painter);
+    assert_eq!(notice(&session), Some(going));
+    let done = common::reply("m1", ReplyStatus::Ok);
+    let _ = update(&mut session, done, &mut painter);
+    assert_eq!(notice(&session), None);
+}
+
+#[test]
+fn an_interrupt_notice_does_not_outlive_the_kernel() {
+    for (waiting, left) in [(false, None), (true, Some("2 queued cell(s) not run."))] {
+        let (mut session, mut painter) = if waiting {
+            two_waiting()
+        } else {
+            running(code(&["a"]), 40)
+        };
+        let _ = common::ctrl_c(&mut session, &mut painter);
+        let _ = update(&mut session, common::died(), &mut painter);
+        close(&mut session, &mut painter);
+        assert_eq!(notice(&session), left, "waiting: {waiting}");
+    }
+}
+
+#[test]
+fn a_time_that_passes_for_nothing_changes_nothing() {
+    let still = Msg::Timer(Timer::StillRunning);
+    // After the reply, and while a later cell runs.
+    let (mut session, mut painter) = running(code(&["a", "b"]), 40);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let done = common::reply("m1", ReplyStatus::Ok);
+    let _ = update(&mut session, done, &mut painter);
+    assert_eq!(update(&mut session, still.clone(), &mut painter), []);
+    assert_eq!(notice(&session), None);
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let _ = update(&mut session, common::sent("m2"), &mut painter);
+    assert_eq!(update(&mut session, still.clone(), &mut painter), []);
+    assert_eq!(notice(&session), None);
+
+    // After a death.
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let _ = update(&mut session, common::died(), &mut painter);
+    close(&mut session, &mut painter);
+    assert_eq!(update(&mut session, still, &mut painter), []);
+    assert_eq!(notice(&session), None);
+    assert_eq!(session.phase, Phase::Dead);
 }
 
 /// A run through every branch of the session, from moves to quitting.
