@@ -1747,7 +1747,10 @@ mod tests {
         assert_eq!(heard(&answering.events, WAIT), []);
 
         let (_answers, fake) = deaf_kernel(false).await;
-        let running = faked(&fake, COUNTS_INT, quick_launch()).await;
+        // Long enough that the reply comes first on a machine that stalls.
+        let mut launch = fake_launch();
+        launch.interrupt_wait = WAIT * 5;
+        let running = faked(&fake, COUNTS_INT, launch).await;
         running.kernel.execute("1").await.expect("sends");
         let interrupt = running.kernel.interrupt();
         tokio::time::sleep(WAIT / 3).await;

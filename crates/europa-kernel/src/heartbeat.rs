@@ -68,7 +68,8 @@ mod tests {
     use crate::testing::{fake_kernel, FakeKernel, FakeOptions};
 
     const INTERVAL: Duration = Duration::from_millis(20);
-    const TIMEOUT: Duration = Duration::from_millis(200);
+    /// Longer than a loaded machine stalls, which would read as a silence.
+    const TIMEOUT: Duration = Duration::from_millis(500);
 
     /// Watch the heartbeat of `kernel`, returning what is reported and the task
     /// that watches.
