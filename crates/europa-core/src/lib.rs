@@ -43,7 +43,8 @@
 //! [`apply_iopub`]. A `\r` overwrites the current line, so a progress bar
 //! leaves only its latest state. When the request of a run is sent,
 //! [`begin_run`] records its message id and drops the result of the cell's
-//! previous run.
+//! previous run. When the kernel is lost, [`abandon_run`] returns the queued
+//! and running cells to idle, and a run that it cut off has no count.
 //!
 //! ```
 //! use europa_core::{apply_iopub, ExecEvent, ExecState, IopubMsg, MsgId};
@@ -166,7 +167,9 @@ pub use discovery::{
 pub use error::ParseError;
 pub use exec::{Applied, CellExecState, ExecEffect, ExecEvent, ExecState, MsgId, ReplyStatus};
 pub use io::{parse, serialize};
-pub use iopub::{apply_iopub, begin_run, resolve_carriage_returns, IopubApplied, IopubMsg};
+pub use iopub::{
+    abandon_run, apply_iopub, begin_run, resolve_carriage_returns, IopubApplied, IopubMsg,
+};
 pub use json::{JsonMap, JsonNumber, JsonValue};
 pub use kernel::{
     admit, kernel_died_message, next_state, Admission, KernelError, KernelEvent, KernelInfo,

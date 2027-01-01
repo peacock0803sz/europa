@@ -35,11 +35,9 @@
 //!   a thread or a child process sends after that still counts, until the cell
 //!   runs again.
 //! - Outputs bound to a display id before an [`ExecEvent::Reset`] are not
-//!   replaced afterwards. JupyterLab also forgets display ids on a restart,
-//!   but keeps them across an interrupt, since the kernel and its display
-//!   handles survive it. Here an interrupt retires them too, because the same
-//!   event stands for a restart, after which a fixed id such as `"progress"`
-//!   may be reused for something else.
+//!   replaced afterwards, as a new kernel may reuse a fixed id such as
+//!   `"progress"` for something else. An interrupt does not reset, so, as in
+//!   JupyterLab, the displays of the kernel can still be updated after it.
 //! - An `execute_result` carries no display id. The protocol allows one, but
 //!   ipykernel never sends it and JupyterLab and nbclient disagree on how to
 //!   treat it, so the kernel layer drops it.
@@ -240,6 +238,29 @@ pub fn begin_run(
     code.execution_count = None;
     let _ = exec.apply(ExecEvent::Output { parent: msg_id });
     true
+}
+
+/// Return the queued and running cells to idle after their kernel was lost.
+///
+/// Steps:
+///
+/// 1. Note whether the running cell has a message id, which means that its
+///    run started.
+/// 2. When it does and the cell has an execution count, drop the count and mark
+///    the notebook as changed through [`ExecEvent::Output`]. A run that was cut
+///    off has no count, as in JupyterLab, which empties the count when a run is
+///    asked for and fills it in with the reply.
+/// 3. Apply [`ExecEvent::Reset`].
+/// 4. Return the id of the cell when its count was dropped, and `None`
+///    otherwise.
+///
+/// The outputs and the `source` of the cells are never touched. Waiting cells,
+/// and a running cell without a message id, keep the outputs and the count of
+/// their last run.
+#[must_use]
+pub fn abandon_run(exec: &mut ExecState, notebook: &mut Notebook) -> Option<String> {
+    let _ = (exec, notebook);
+    todo!()
 }
 
 /// Apply one iopub message to the notebook.

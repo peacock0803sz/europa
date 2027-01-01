@@ -12,6 +12,8 @@
 //!
 //! A failed or aborted run takes the rest of the queue with it: nothing is
 //! promoted, and the cancelled cells are reported in [`Applied::cancelled`].
+//! An interrupt takes the queue off with [`ExecEvent::CancelQueue`] and leaves
+//! the running cell to end with its reply.
 //!
 //! Cell status is derived from queue, running slot, and results rather than
 //! stored per cell. A correlation entry outlives its run, because output can
@@ -21,7 +23,7 @@
 //! [`ExecEvent::Reset`], [`ExecEvent::RemoveCell`] and the [`ExecEvent::Sent`]
 //! of the cell's next run drop the entry, so outputs arriving after them are
 //! not mapped. Send failures and lost kernels are recovered by the caller with
-//! [`ExecEvent::Reset`].
+//! [`crate::abandon_run`], which applies [`ExecEvent::Reset`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -319,8 +321,9 @@ pub enum ExecEvent {
         /// Parent message id of the idle status.
         parent: MsgId,
     },
-    /// An interrupt or restart happened. The caller also sends this after a
-    /// send failure or a lost kernel to return queued and running cells to idle.
+    /// The kernel was restarted or lost, or a send to it failed, and the queued
+    /// and running cells return to idle. [`crate::abandon_run`] sends this,
+    /// after it has dropped the count of a run that was cut off.
     ///
     /// Clears the terminal results of queued and running cells, empties the
     /// queue and running slot, and drops all correlation entries and pending
@@ -328,11 +331,16 @@ pub enum ExecEvent {
     /// ignored. Results of other cells and the dirty flag are unchanged.
     ///
     /// Outputs bound to a display id before the reset are not replaced
-    /// afterwards. That holds after an interrupt too, although the kernel and
-    /// its display handles survive it, because the same event stands for a
-    /// restart, after which a fixed id such as `"progress"` may be reused for
-    /// something else.
+    /// afterwards, because a new kernel may reuse a fixed id such as
+    /// `"progress"` for something else.
     Reset,
+    /// The user asked for an interrupt: take every waiting cell off the queue.
+    ///
+    /// Their ids are listed in [`Applied::cancelled`] in queue order, and they
+    /// lose any earlier result. The running cell, the correlation entries, the
+    /// pending clears, the display ids and the dirty flag are unchanged, so the
+    /// running cell ends with its reply and what it still sends is kept.
+    CancelQueue,
     /// A cell was deleted.
     ///
     /// Removes the cell from the queue, its terminal result, and every
@@ -522,6 +530,7 @@ impl ExecState {
                 self.dirty = false;
                 Applied::default()
             }
+            ExecEvent::CancelQueue => todo!(),
         }
     }
 
@@ -581,6 +590,17 @@ impl ExecState {
         self.running
             .as_ref()
             .map(|running| running.cell_id.as_str())
+    }
+
+    /// The message id of the running cell when `status: idle` arrived for it
+    /// and its `execute_reply` did not, or `None`.
+    ///
+    /// ipykernel sends no reply for a run that an interrupt hit while it was
+    /// preparing the cell or cleaning up after it, so such a run never ends by
+    /// itself.
+    #[must_use]
+    pub fn unanswered(&self) -> Option<&MsgId> {
+        todo!()
     }
 
     /// Look up which cell a parent message id belongs to.
