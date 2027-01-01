@@ -22,7 +22,7 @@ pub struct KernelLaunch {
     pub kernel_name: String,
     /// Upper bound for the handshake after spawning.
     pub handshake_timeout: Duration,
-    /// Upper bound for waiting on a `kernel_info` or `interrupt` reply.
+    /// Upper bound for waiting on a `kernel_info` reply.
     pub request_timeout: Duration,
     /// Grace period between asking for shutdown and forcing it.
     pub shutdown_grace: Duration,

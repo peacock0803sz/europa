@@ -1592,6 +1592,35 @@ async fn interrupts_the_processes_of_a_cell() {
     kernel.shutdown().await.expect("shutdown");
 }
 
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupts_without_the_control_channel() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    // Without its handler, the control thread never answers the request, as
+    // when an extension holds the GIL.
+    let id = kernel
+        .execute(
+            "get_ipython().kernel.control_handlers.pop('interrupt_request')\n\
+             import time\n\
+             print('started', flush=True)\n\
+             while True:\n    time.sleep(0.1)",
+        )
+        .await
+        .expect("sends");
+    printed_until(&events, &id, "started");
+    let interrupt = kernel.interrupt();
+    recv_match(&events, Duration::from_secs(4), |event| {
+        matches!(
+            event,
+            KernelEvent::Iopub(IopubMsg::Error { parent, ename, .. })
+                if *parent == id && ename == "KeyboardInterrupt"
+        )
+    });
+    interrupt.await.expect("interrupt");
+    kernel.shutdown().await.expect("shutdown");
+}
+
 /// How one run ended after it was interrupted.
 #[derive(Default)]
 struct Ending {

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use europa_core::{
     admit, next_state, Admission, KernelError, KernelEvent, KernelInfo, KernelLaunch, KernelOp,
-    KernelState, KernelTransition, MsgId, ProcessExit, SpawnError, SpawnErrorKind,
+    KernelState, KernelStatus, KernelTransition, MsgId, ProcessExit, SpawnError, SpawnErrorKind,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
@@ -144,14 +144,14 @@ struct Current {
 }
 
 impl Current {
-    /// Send `SIGKILL` to the child's group unless its exit is published.
+    /// Send `signal` to the child's group unless its exit is published.
     ///
     /// Once the exit is published the group id may be free, and a handle
     /// dropped long after its runtime stopped would otherwise signal
     /// whatever reuses it.
-    fn kill(&self) {
+    fn signal(&self, signal: i32) {
         if self.exited.borrow().is_none() {
-            signal_group(self.pid, libc::SIGKILL);
+            signal_group(self.pid, signal);
         }
     }
 }
@@ -164,11 +164,24 @@ type SharedCurrent = Arc<Mutex<Option<Current>>>;
 /// A request timeout too long to add to the clock means no deadline.
 type Pending<T> = (oneshot::Sender<Result<T, KernelError>>, Option<Instant>);
 
+/// An interrupt request waiting for its reply.
+struct PendingInterrupt {
+    /// Where the caller waits.
+    reply: oneshot::Sender<Result<(), KernelError>>,
+    /// When to signal the kernel, or, after the signal, when to stop waiting.
+    /// `None` while a signalled run still goes on.
+    deadline: Option<Instant>,
+    /// The run that was unfinished when the interrupt was asked for.
+    run: Option<String>,
+    /// Whether the process group got `SIGINT`.
+    signalled: bool,
+}
+
 /// State held by the owner task.
 struct Owner {
     /// Liveness, changed only through [`next_state`].
     state: KernelState,
-    /// Upper bound for info and interrupt replies.
+    /// Upper bound for info replies.
     request_timeout: Duration,
     /// Grace period before a shutdown turns forceful.
     shutdown_grace: Duration,
@@ -195,10 +208,13 @@ struct Owner {
     inbound_tx: mpsc::UnboundedSender<Inbound>,
     /// Socket generation, bumped whenever one ends.
     generation: u64,
+    /// Id of the latest `execute_request` sent, until its reply or its idle
+    /// status arrives.
+    executing: Option<String>,
     /// Info replies waiting for their message id, with deadlines.
     pending_info: HashMap<String, Pending<KernelInfo>>,
-    /// Interrupt replies waiting for their message id, with deadlines.
-    pending_interrupt: HashMap<String, Pending<()>>,
+    /// Interrupts waiting for their message id.
+    pending_interrupt: HashMap<String, PendingInterrupt>,
 }
 
 /// A restart running beside the owner task.
@@ -373,7 +389,7 @@ impl Drop for LocalKernel {
         let current = lock(&self.current).take();
         if let Some(current) = current {
             GLOBAL.unregister(current.pid);
-            current.kill();
+            current.signal(libc::SIGKILL);
             let _ = std::fs::remove_file(&current.path);
         }
         let _ = self.commands.send(Command::Kill);
@@ -584,7 +600,7 @@ async fn abort_restart(restarting: &mut Option<Restarting>) {
 async fn abort_and_cleanup(owner: &mut Owner, restarting: &mut Option<Restarting>) {
     abort_restart(restarting).await;
     if let Some(current) = take_current(owner) {
-        current.kill();
+        current.signal(libc::SIGKILL);
         let _ = std::fs::remove_file(&current.path);
     }
     // Dropping the watcher kills a child that still runs.
@@ -639,8 +655,8 @@ fn fail_pending(owner: &mut Owner, error: &KernelError) {
     for (_, (reply, _)) in owner.pending_info.drain() {
         let _ = reply.send(Err(error.clone()));
     }
-    for (_, (reply, _)) in owner.pending_interrupt.drain() {
-        let _ = reply.send(Err(error.clone()));
+    for (_, pending) in owner.pending_interrupt.drain() {
+        let _ = pending.reply.send(Err(error.clone()));
     }
 }
 
@@ -720,6 +736,7 @@ impl Owner {
             events,
             inbound_tx,
             generation: 0,
+            executing: None,
             pending_info: HashMap::new(),
             pending_interrupt: HashMap::new(),
         }
@@ -730,13 +747,72 @@ impl Owner {
         self.pending_info
             .values()
             .filter_map(|(_, at)| *at)
-            .chain(self.pending_interrupt.values().filter_map(|(_, at)| *at))
+            .chain(
+                self.pending_interrupt
+                    .values()
+                    .filter_map(|pending| pending.deadline),
+            )
             .min()
     }
 
-    /// Deadline for a request sent now.
+    /// Deadline for a `kernel_info` request sent now.
     fn deadline(&self) -> Option<Instant> {
         Instant::now().checked_add(self.request_timeout)
+    }
+
+    /// When an interrupt stops waiting, counted from now.
+    fn interrupt_deadline(&self) -> Option<Instant> {
+        Instant::now().checked_add(self.launch.interrupt_wait)
+    }
+
+    /// Note that the run `id` has its reply or went idle. An interrupt that
+    /// signalled it now only waits for the request left with the kernel, which
+    /// would interrupt once more whenever the control thread gets to it.
+    fn run_ended(&mut self, id: &str) {
+        if self.executing.as_deref() == Some(id) {
+            self.executing = None;
+        }
+        let deadline = self.interrupt_deadline();
+        for pending in self.pending_interrupt.values_mut() {
+            if pending.signalled && pending.deadline.is_none() && pending.run.as_deref() == Some(id)
+            {
+                pending.deadline = deadline;
+            }
+        }
+    }
+
+    /// Signal the kernel for each interrupt whose request went unanswered while
+    /// its run still goes on, and end the others whose deadline passed.
+    fn expire_interrupts(&mut self, now: Instant) {
+        let due: Vec<String> = self
+            .pending_interrupt
+            .iter()
+            .filter(|(_, pending)| pending.deadline.is_some_and(|at| at <= now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            let Some(mut pending) = self.pending_interrupt.remove(&id) else {
+                continue;
+            };
+            if pending.signalled {
+                let _ = pending.reply.send(Ok(()));
+            } else if pending.run.is_some() && pending.run == self.executing {
+                // The request fails to reach a kernel whose extension holds the
+                // GIL, and an ipykernel that does not know it, while the signal
+                // reaches both.
+                if let Some(current) = lock(&self.current).as_ref() {
+                    current.signal(libc::SIGINT);
+                }
+                // The request cannot be taken back, and could interrupt once
+                // more later, so the caller is answered only after the run.
+                pending.signalled = true;
+                pending.deadline = None;
+                self.pending_interrupt.insert(id, pending);
+            } else {
+                let op = KernelOp::Interrupt;
+                let _ = pending.reply.send(Err(KernelError::Timeout { op }));
+            }
+        }
     }
 
     /// Explain a failed send, preferring the exit when the child already
@@ -814,6 +890,7 @@ impl Owner {
     fn end_generation(&mut self) {
         self.stop_receivers();
         self.generation += 1;
+        self.executing = None;
     }
 }
 
@@ -855,7 +932,10 @@ fn handle_shell(owner: &mut Owner, incoming: zeromq::ZmqMessage) {
         }
     };
     match convert(Channel::Shell, &message) {
-        Converted::Event(event) => send_event(owner, event),
+        Converted::Event(event) => {
+            note_end(owner, &event);
+            send_event(owner, event);
+        }
         Converted::KernelInfoReply { parent, result } => {
             let Some(id) = parent.map(|parent| parent.as_str().to_owned()) else {
                 return;
@@ -879,15 +959,30 @@ fn handle_channel(owner: &mut Owner, channel: Channel, incoming: zeromq::ZmqMess
         }
     };
     match convert(channel, &message) {
-        Converted::Event(event) => send_event(owner, event),
+        Converted::Event(event) => {
+            note_end(owner, &event);
+            send_event(owner, event);
+        }
         Converted::InterruptReply { parent } => {
             let Some(id) = parent.map(|parent| parent.as_str().to_owned()) else {
                 return;
             };
-            if let Some((reply, _)) = owner.pending_interrupt.remove(&id) {
-                let _ = reply.send(Ok(()));
+            if let Some(pending) = owner.pending_interrupt.remove(&id) {
+                let _ = pending.reply.send(Ok(()));
             }
         }
+        _ => {}
+    }
+}
+
+/// Note the end of a run that `event` reports, either way.
+fn note_end(owner: &mut Owner, event: &KernelEvent) {
+    match event {
+        KernelEvent::ExecuteReply { parent, .. }
+        | KernelEvent::Status {
+            parent: Some(parent),
+            state: KernelStatus::Idle,
+        } => owner.run_ended(parent.as_str()),
         _ => {}
     }
 }
@@ -963,7 +1058,10 @@ async fn handle_execute(
     let shell = owner.live.as_mut().map(|live| &mut live.shell_send);
     let sent = send_on(shell, frames).await;
     let answer = match sent {
-        Ok(()) => Ok(MsgId::new(msg_id)),
+        Ok(()) => {
+            owner.executing = Some(msg_id.clone());
+            Ok(MsgId::new(msg_id))
+        }
         Err(error) => Err(owner.send_failure(error)),
     };
     let _ = reply.send(answer);
@@ -979,8 +1077,13 @@ async fn handle_interrupt(owner: &mut Owner, reply: oneshot::Sender<Result<(), K
     let control = owner.live.as_mut().map(|live| &mut live.control_send);
     match send_on(control, frames).await {
         Ok(()) => {
-            let deadline = owner.deadline();
-            owner.pending_interrupt.insert(msg_id, (reply, deadline));
+            let pending = PendingInterrupt {
+                reply,
+                deadline: owner.interrupt_deadline(),
+                run: owner.executing.clone(),
+                signalled: false,
+            };
+            owner.pending_interrupt.insert(msg_id, pending);
         }
         Err(error) => {
             let _ = reply.send(Err(owner.send_failure(error)));
@@ -1114,7 +1217,7 @@ fn apply_restart(
             // The panicking task dropped its watcher, which killed its
             // child; forget the child and remove its file here.
             if let Some(current) = take_current(owner) {
-                current.kill();
+                current.signal(libc::SIGKILL);
                 let _ = std::fs::remove_file(&current.path);
             }
             owner.state = next_state(&owner.state, KernelTransition::RestartFailed);
@@ -1192,7 +1295,7 @@ async fn see_child_end(watched: &mut Watched, grace: Duration) {
 /// Kill the child a cancelled restart left behind and wait up to
 /// [`EXIT_WAIT`] for its exit.
 async fn stop_current(current: Current) {
-    current.kill();
+    current.signal(libc::SIGKILL);
     let mut exited = current.exited;
     let _ = tokio::time::timeout(EXIT_WAIT, exited.wait_for(Option::is_some)).await;
     let _ = std::fs::remove_file(&current.path);
@@ -1215,11 +1318,11 @@ fn finish_close(owner: &mut Owner) {
     owner.state = next_state(&owner.state, KernelTransition::Closed);
 }
 
-/// Fail requests past their deadline.
+/// Act on the requests past their deadline.
 fn expire_pending(owner: &mut Owner) {
     let now = Instant::now();
     expire(&mut owner.pending_info, now, KernelOp::KernelInfo);
-    expire(&mut owner.pending_interrupt, now, KernelOp::Interrupt);
+    owner.expire_interrupts(now);
 }
 
 /// Fail the requests in `pending` whose deadline passed.
@@ -1469,6 +1572,157 @@ mod tests {
         }
     }
 
+    /// A child that runs until it is killed, and counts its interrupts.
+    const COUNTS_INT: &str = "trap 'echo int >&2' INT; echo ready >&2; while :; do sleep 0.1; done";
+
+    /// The wait of the interrupt tests before a signal.
+    const WAIT: Duration = Duration::from_millis(300);
+
+    /// Launch arguments whose interrupt waits are short.
+    fn quick_launch() -> KernelLaunch {
+        let mut launch = fake_launch();
+        launch.interrupt_wait = WAIT;
+        launch
+    }
+
+    /// A fake kernel that answers no interrupt until the flag turns true.
+    async fn deaf_kernel(answers_execute: bool) -> (watch::Sender<bool>, FakeKernel) {
+        let (answers, answering) = watch::channel(false);
+        let fake = fake_kernel(FakeOptions {
+            answers_interrupt: answering,
+            answers_execute,
+            ..FakeOptions::new()
+        })
+        .await;
+        (answers, fake)
+    }
+
+    /// The outcome of `request`, which has to end in time.
+    async fn within<T>(request: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("ends in time")
+    }
+
+    /// Wait for the reply of the run `id`.
+    fn replied(events: &std::sync::mpsc::Receiver<KernelEvent>, id: &MsgId) {
+        loop {
+            let event = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a reply");
+            if matches!(&event, KernelEvent::ExecuteReply { parent, .. } if parent == id) {
+                return;
+            }
+        }
+    }
+
+    fn timed_out() -> Result<(), KernelError> {
+        Err(KernelError::Timeout {
+            op: KernelOp::Interrupt,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signals_a_kernel_that_ignores_the_request() {
+        let (_answers, fake) = deaf_kernel(false).await;
+        let faked = faked(&fake, EXITS_ON_INT, quick_launch()).await;
+        faked.kernel.execute("loop").await.expect("sends");
+        let start = Instant::now();
+        let dead = KernelError::Dead {
+            exit: ProcessExit::Code(7),
+        };
+        assert_eq!(within(faked.kernel.interrupt()).await, Err(dead));
+        assert!(start.elapsed() >= WAIT, "signalled at once");
+        assert!(
+            fake.received().contains(&"interrupt_request".to_owned()),
+            "not asked first: {:?}",
+            fake.received()
+        );
+        let heard = heard(&faked.events, Duration::from_millis(200));
+        assert!(
+            matches!(
+                heard.as_slice(),
+                [KernelEvent::Died {
+                    exit: ProcessExit::Code(7),
+                    ..
+                }]
+            ),
+            "{heard:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waits_after_a_signal_until_the_run_has_ended() {
+        let (_answers, fake) = deaf_kernel(false).await;
+        let faked = faked(&fake, COUNTS_INT, quick_launch()).await;
+        for (signals, ends_with_reply) in [(1, true), (2, false)] {
+            faked.kernel.execute("loop").await.expect("sends");
+            let interrupt = faked.kernel.interrupt();
+            tokio::pin!(interrupt);
+            let early = tokio::time::timeout(WAIT * 3, &mut interrupt).await;
+            assert!(early.is_err(), "returned during the run: {early:?}");
+            assert_eq!(count(&faked.stderr, "int"), signals);
+            let ended = Instant::now();
+            if ends_with_reply {
+                fake.reply_to_run();
+            } else {
+                fake.publish_idle();
+            }
+            assert_eq!(within(&mut interrupt).await, Ok(()));
+            let after = ended.elapsed();
+            assert!(after >= WAIT, "returned {after:?} after the run");
+            assert_eq!(count(&faked.stderr, "int"), signals, "signalled twice");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_answer_ends_the_wait() {
+        let (answers, fake) = deaf_kernel(false).await;
+        let faked = faked(&fake, COUNTS_INT, quick_launch()).await;
+        faked.kernel.execute("loop").await.expect("sends");
+        let interrupt = faked.kernel.interrupt();
+        printed(&faked.stderr, "int", 1).await;
+        answers.send(true).expect("the fake kernel runs");
+        assert_eq!(within(interrupt).await, Ok(()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn does_not_signal_once_the_run_has_ended() {
+        let (_answers, fake) = deaf_kernel(true).await;
+        let answering = faked(&fake, COUNTS_INT, quick_launch()).await;
+        let kernel = &answering.kernel;
+        assert_eq!(within(kernel.interrupt()).await, timed_out(), "nothing ran");
+        let id = kernel.execute("1").await.expect("sends");
+        replied(&answering.events, &id);
+        assert_eq!(within(kernel.interrupt()).await, timed_out(), "it ended");
+        assert_eq!(count(&answering.stderr, "int"), 0);
+        assert_eq!(heard(&answering.events, WAIT), []);
+
+        let (_answers, fake) = deaf_kernel(false).await;
+        let running = faked(&fake, COUNTS_INT, quick_launch()).await;
+        running.kernel.execute("1").await.expect("sends");
+        let interrupt = running.kernel.interrupt();
+        tokio::time::sleep(WAIT / 3).await;
+        fake.reply_to_run();
+        assert_eq!(within(interrupt).await, timed_out(), "it ended meanwhile");
+        assert_eq!(count(&running.stderr, "int"), 0);
+        let heard = heard(&running.events, WAIT);
+        assert!(
+            matches!(heard.as_slice(), [KernelEvent::ExecuteReply { .. }]),
+            "{heard:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn does_not_signal_a_kernel_that_answers() {
+        let fake = fake_kernel(FakeOptions::new()).await;
+        let faked = faked(&fake, COUNTS_INT, quick_launch()).await;
+        faked.kernel.execute("loop").await.expect("sends");
+        assert_eq!(within(faked.kernel.interrupt()).await, Ok(()));
+        assert_eq!(heard(&faked.events, WAIT * 3), []);
+        assert_eq!(count(&faked.stderr, "int"), 0);
+    }
+
     #[test]
     fn an_ended_generation_is_not_heard() {
         let (events, received) = std::sync::mpsc::channel();
@@ -1514,7 +1768,7 @@ mod tests {
             path: PathBuf::new(),
             exited,
         };
-        stale.kill();
+        stale.signal(libc::SIGKILL);
         assert_eq!(
             watched.wait_exit(Duration::from_millis(300)).await,
             None,
@@ -1525,7 +1779,7 @@ mod tests {
             path: PathBuf::new(),
             exited: watched.exited.clone(),
         };
-        live.kill();
+        live.signal(libc::SIGKILL);
         assert_eq!(
             watched.wait_exit(Duration::from_secs(5)).await,
             Some(ProcessExit::Signal(9))

@@ -30,8 +30,23 @@ pub trait KernelClient {
 
     /// Interrupt the running execution.
     ///
-    /// Sends `interrupt_request` on the control channel and waits for the
-    /// reply up to the launch `request_timeout`. The kernel keeps running.
+    /// Sends `interrupt_request` on the control channel. When no reply comes
+    /// within the launch `interrupt_wait` and the run that was unfinished at
+    /// this call still is, the process group of the kernel gets `SIGINT`,
+    /// which also reaches a kernel whose extension holds the GIL and an
+    /// `ipykernel` that does not know the request. A run is finished once its
+    /// `execute_reply` or its `status: idle` arrived.
+    ///
+    /// `Ok` means that the kernel answered the request, or was signalled and
+    /// is past it: the request stays with the kernel and may interrupt once
+    /// more when its control thread gets to it, so after a signal this returns
+    /// only when that late reply arrives, or `interrupt_wait` after the run
+    /// has finished, and never while the run goes on.
+    ///
+    /// Fails with [`KernelError::Timeout`], without a signal, when there was no
+    /// unfinished run or it finished within `interrupt_wait`. The kernel keeps
+    /// running in every case but the rare ones where the signal ends it, which
+    /// fails this with [`KernelError::Dead`].
     fn interrupt(&self) -> impl Future<Output = Result<(), KernelError>> + Send;
 
     /// Stop the kernel and start it again with the same launch arguments.
