@@ -314,10 +314,14 @@ async fn placed(
 async fn started(
     log: &Log,
     runs: Vec<(&str, Vec<KernelEvent>)>,
-    interrupt_gate: Option<Arc<Semaphore>>,
+    interrupt_gates: impl IntoIterator<Item = Arc<Semaphore>>,
 ) -> (Runner<ScriptedBackend>, UnboundedReceiver<Event>) {
     let (mut kernel, _) = ScriptedKernel::new(log, runs);
-    kernel.interrupt_gate = interrupt_gate;
+    kernel
+        .interrupt_gates
+        .get_mut()
+        .expect("gates")
+        .extend(interrupt_gates);
     placed(log, kernel).await
 }
 
@@ -557,14 +561,20 @@ async fn stopping_before_a_restart_went_out_interrupts_the_running_cell() {
 async fn stopping_after_a_restart_does_not_interrupt() {
     let log = Log::default();
     let (mut runner, _events) = placed(&log, restarting(&log, vec![], [Ok(())])).await;
-    runner.run(restart(false));
+    runner.run(restart(true));
     reached(&log, "restart").await;
     // The restart task ends once the kernel answered.
     tokio::time::sleep(Duration::from_millis(50)).await;
     stop(&mut runner, false).await;
     assert_eq!(
         entries(&log),
-        ["start", "restart", "shutdown", "kernel dropped"]
+        [
+            "start",
+            "interrupt",
+            "restart",
+            "shutdown",
+            "kernel dropped"
+        ]
     );
 }
 
@@ -583,27 +593,24 @@ async fn waits(events: &mut UnboundedReceiver<Event>) -> bool {
 #[tokio::test]
 async fn a_send_waits_for_the_answer_of_an_interrupt() {
     let log = Log::default();
-    let interrupt_gate = gate();
-    let (mut runner, mut events) = started(
-        &log,
-        vec![("m1", vec![]), ("m2", vec![])],
-        Some(Arc::clone(&interrupt_gate)),
-    )
-    .await;
+    let gates = [gate(), gate(), gate()];
+    let runs = vec![("m1", vec![]), ("m2", vec![])];
+    let (mut runner, mut events) = started(&log, runs, gates.clone()).await;
     runner.run(Effect::Interrupt);
     runner.run(execute("a"));
     assert!(waits(&mut events).await);
     assert_eq!(entries(&log), ["start", "interrupt"]);
-    interrupt_gate.add_permits(1);
+    gates[0].add_permits(1);
     assert!(matches!(done(&mut events).await, Msg::Sent(Ok(_))));
 
-    // Two interrupts in a row are both waited for.
+    // Two interrupts in a row are both waited for, even when the later one is
+    // answered first.
     runner.run(Effect::Interrupt);
     runner.run(Effect::Interrupt);
     runner.run(execute("b"));
-    interrupt_gate.add_permits(1);
+    gates[2].add_permits(1);
     assert!(waits(&mut events).await, "one answer was enough");
-    interrupt_gate.add_permits(1);
+    gates[1].add_permits(1);
     assert!(matches!(done(&mut events).await, Msg::Sent(Ok(_))));
 }
 
