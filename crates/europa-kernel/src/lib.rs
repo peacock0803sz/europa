@@ -19,6 +19,8 @@ mod handshake;
 mod local;
 mod process;
 mod registry;
+#[cfg(test)]
+mod testing;
 mod wire;
 
 pub use client::KernelClient;
