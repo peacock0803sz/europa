@@ -259,8 +259,25 @@ pub fn begin_run(
 /// their last run.
 #[must_use]
 pub fn abandon_run(exec: &mut ExecState, notebook: &mut Notebook) -> Option<String> {
-    let _ = (exec, notebook);
-    todo!()
+    let started = exec
+        .running
+        .as_ref()
+        .and_then(|running| Some((running.cell_id.clone(), running.msg_id.clone()?)));
+    let mut dropped = None;
+    if let Some((cell_id, parent)) = started {
+        let code = notebook.cells.iter_mut().find_map(|cell| match cell {
+            Cell::Code(code) if code.mem_id == cell_id => Some(code),
+            _ => None,
+        });
+        if code.is_some_and(|code| code.execution_count.take().is_some()) {
+            // Before the reset, which drops the correlation that marks the
+            // notebook as changed.
+            let _ = exec.apply(ExecEvent::Output { parent });
+            dropped = Some(cell_id);
+        }
+    }
+    let _ = exec.apply(ExecEvent::Reset);
+    dropped
 }
 
 /// Apply one iopub message to the notebook.
