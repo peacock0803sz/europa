@@ -10,6 +10,10 @@
 //! stopping it and the new one until its handshake ends. Every inbound
 //! message carries the generation of its socket, and the owner drops those
 //! of generations that a restart, a death, or a close already ended.
+//!
+//! One more task per generation pings the heartbeat, and its reports pass the
+//! same way, so that a kernel that stops answering is told apart from one that
+//! died.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -30,6 +34,7 @@ use zeromq::{SocketRecv, SocketSend};
 use crate::connection::{new_key, pick_ports, ConnectionFile};
 use crate::convert::{convert, warning, Channel, Converted};
 use crate::handshake::{handshake, Sockets};
+use crate::heartbeat;
 use crate::process::{signal_group, Watched};
 use crate::registry::GLOBAL;
 use crate::wire::{decode, encode, header, new_id, WireMessage};
@@ -108,6 +113,8 @@ enum Inbound {
     Iopub(u64, zeromq::ZmqMessage),
     /// Something arrived on control.
     Control(u64, zeromq::ZmqMessage),
+    /// The heartbeat found the kernel silent (`false`), or answering again.
+    Beat(u64, bool),
 }
 
 /// Sockets kept by the owner task.
@@ -119,9 +126,6 @@ struct LiveSockets {
     /// Stdin socket, kept connected but never read because `allow_stdin` is
     /// false.
     _stdin: zeromq::DealerSocket,
-    /// Heartbeat socket, used only during the handshake and kept until the
-    /// generation ends.
-    _hb: zeromq::ReqSocket,
 }
 
 /// The child a kernel runs now.
@@ -180,7 +184,8 @@ struct Owner {
     watched: Option<Watched>,
     /// Connection file of the current child.
     conn: Option<ConnectionFile>,
-    /// Receive tasks of the current generation, aborted when it ends.
+    /// Receive tasks and heartbeat watch of the current generation, aborted
+    /// when it ends.
     receivers: Vec<JoinHandle<()>>,
     /// Current child and file for [`LocalKernel::process_id`].
     current: SharedCurrent,
@@ -666,7 +671,10 @@ fn handle_child_exit(
     }
     owner.stop_receivers();
     while let Ok(message) = inbound.try_recv() {
-        route(owner, message);
+        // A kernel that ended is told by its death alone, not as a silent one.
+        if !matches!(message, Inbound::Beat(..)) {
+            route(owner, message);
+        }
     }
     let tail = owner
         .watched
@@ -742,7 +750,17 @@ impl Owner {
         } = started;
         let gen = self.generation;
         let tx = &self.inbound_tx;
+        let beats = tx.clone();
+        let watch = heartbeat::watch(
+            sockets.hb,
+            self.launch.heartbeat_interval,
+            self.launch.heartbeat_timeout,
+            move |answering| {
+                let _ = beats.send(Inbound::Beat(gen, answering));
+            },
+        );
         self.receivers = vec![
+            tokio::spawn(watch),
             tokio::spawn(forward(sockets.shell_recv, tx.clone(), move |received| {
                 Inbound::Shell(gen, received)
             })),
@@ -757,7 +775,6 @@ impl Owner {
             shell_send: sockets.shell_send,
             control_send: sockets.control_send,
             _stdin: sockets.stdin,
-            _hb: sockets.hb,
         });
         self.watched = Some(watched);
         self.conn = Some(conn);
@@ -793,6 +810,14 @@ fn route(owner: &mut Owner, message: Inbound) {
         }
         Inbound::Control(gen, received) if gen == owner.generation => {
             handle_channel(owner, Channel::Control, received);
+        }
+        Inbound::Beat(gen, answering) if gen == owner.generation => {
+            let event = if answering {
+                KernelEvent::Responsive
+            } else {
+                KernelEvent::Unresponsive
+            };
+            send_event(owner, event);
         }
         _ => {}
     }

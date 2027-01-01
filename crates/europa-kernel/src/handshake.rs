@@ -37,7 +37,8 @@ pub(crate) struct Sockets {
     pub(crate) stdin: zeromq::DealerSocket,
     /// Iopub channel for status and outputs, moved into its task.
     pub(crate) iopub: zeromq::SubSocket,
-    /// Heartbeat channel, used only during the handshake.
+    /// Heartbeat channel, pinged by the handshake and then by the heartbeat
+    /// watch.
     pub(crate) hb: zeromq::ReqSocket,
 }
 
@@ -238,7 +239,7 @@ async fn send_kernel_info(
 }
 
 /// Heartbeat ping content.
-fn ping() -> zeromq::ZmqMessage {
+pub(crate) fn ping() -> zeromq::ZmqMessage {
     into_zmq(vec![b"ping".to_vec()])
 }
 
@@ -269,7 +270,18 @@ fn into_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{fake_kernel, FakeKernel, Seen, KEY};
+    use crate::testing::{fake_kernel, FakeKernel, FakeOptions, Seen, KEY};
+
+    /// A kernel that answers each request after `delay`, with nothing on iopub
+    /// for the first `silent` replies.
+    async fn slow_kernel(delay: Duration, silent: usize) -> FakeKernel {
+        fake_kernel(FakeOptions {
+            delay,
+            silent,
+            ..FakeOptions::new()
+        })
+        .await
+    }
 
     /// Shake hands with `kernel` and return what it saw meanwhile.
     async fn shake(kernel: &FakeKernel) -> Vec<Seen> {
@@ -282,13 +294,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn waits_for_each_reply_before_asking_again() {
-        let kernel = fake_kernel(Duration::from_millis(1500), 0).await;
+        let kernel = slow_kernel(Duration::from_millis(1500), 0).await;
         assert_eq!(shake(&kernel).await, [Seen::Request, Seen::Reply]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn asks_again_while_iopub_is_silent_and_waits_for_that_reply() {
-        let kernel = fake_kernel(Duration::from_millis(300), 1).await;
+        let kernel = slow_kernel(Duration::from_millis(300), 1).await;
         assert_eq!(
             shake(&kernel).await,
             [Seen::Request, Seen::Reply, Seen::Request, Seen::Reply]

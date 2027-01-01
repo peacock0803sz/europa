@@ -1,9 +1,12 @@
 //! A kernel on real sockets for the tests of this crate, without Python.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use zeromq::{Endpoint, PubSocket, RepSocket, RouterSocket, Socket, SocketRecv, SocketSend};
 
 use crate::connection::Ports;
@@ -23,14 +26,50 @@ pub(crate) enum Seen {
 /// The shell traffic of a fake kernel.
 pub(crate) type Log = Arc<Mutex<Vec<Seen>>>;
 
-/// A kernel that answers `kernel_info_request` slowly and, past its first
-/// `silent` requests, publishes on iopub. The control and stdin sockets only
-/// have to exist.
+/// How a fake kernel behaves.
+pub(crate) struct FakeOptions {
+    /// Pause before each reply on shell.
+    pub(crate) delay: Duration,
+    /// How many of the first replies come with nothing published on iopub.
+    pub(crate) silent: usize,
+    /// Whether heartbeat pings are echoed. A ping that arrives while it is
+    /// false is echoed once it turns true.
+    pub(crate) beats: watch::Receiver<bool>,
+}
+
+impl FakeOptions {
+    /// A kernel that answers at once and echoes its heartbeat.
+    pub(crate) fn new() -> Self {
+        Self {
+            delay: Duration::ZERO,
+            silent: 0,
+            // Reads true for good, although nothing can change it.
+            beats: watch::channel(true).1,
+        }
+    }
+}
+
+/// A running fake kernel. The control and stdin sockets only have to exist.
 pub(crate) struct FakeKernel {
     pub(crate) ports: Ports,
     pub(crate) log: Log,
+    /// Pings that arrived on the heartbeat.
+    pings: Arc<AtomicUsize>,
+    heartbeat: AbortHandle,
     _control: RouterSocket,
     _stdin: RouterSocket,
+}
+
+impl FakeKernel {
+    /// How many heartbeat pings arrived.
+    pub(crate) fn pings(&self) -> usize {
+        self.pings.load(Ordering::SeqCst)
+    }
+
+    /// Close the heartbeat socket.
+    pub(crate) fn drop_heartbeat(&self) {
+        self.heartbeat.abort();
+    }
 }
 
 pub(crate) async fn bind<S: Socket>(socket: &mut S) -> u16 {
@@ -63,7 +102,8 @@ pub(crate) fn reply_to(
     }
 }
 
-pub(crate) async fn fake_kernel(delay: Duration, silent: usize) -> FakeKernel {
+/// Bind the five sockets and serve them until the runtime of the test ends.
+pub(crate) async fn fake_kernel(options: FakeOptions) -> FakeKernel {
     let (mut shell, mut iopub, mut hb) = (RouterSocket::new(), PubSocket::new(), RepSocket::new());
     let (mut control, mut stdin) = (RouterSocket::new(), RouterSocket::new());
     let ports = Ports {
@@ -89,6 +129,7 @@ pub(crate) async fn fake_kernel(delay: Duration, silent: usize) -> FakeKernel {
     });
 
     let reply_log = Arc::clone(&log);
+    let (delay, silent) = (options.delay, options.silent);
     tokio::spawn(async move {
         let mut answered = 0;
         while let Some(request) = requests_rx.recv().await {
@@ -130,17 +171,37 @@ pub(crate) async fn fake_kernel(delay: Duration, silent: usize) -> FakeKernel {
         }
     });
 
-    tokio::spawn(async move {
-        while let Ok(message) = hb.recv().await {
-            if hb.send(message).await.is_err() {
-                break;
+    let pings = Arc::new(AtomicUsize::new(0));
+    let heard = Arc::clone(&pings);
+    let mut beats = options.beats;
+    let heartbeat = tokio::spawn(async move {
+        let mut waiting = None;
+        loop {
+            // Every ping is counted as it arrives, echoed or not.
+            tokio::select! {
+                message = hb.recv() => {
+                    let Ok(message) = message else { break };
+                    heard.fetch_add(1, Ordering::SeqCst);
+                    waiting = Some(message);
+                }
+                Ok(()) = beats.changed() => {}
+            }
+            if *beats.borrow() {
+                if let Some(message) = waiting.take() {
+                    if hb.send(message).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
-    });
+    })
+    .abort_handle();
 
     FakeKernel {
         ports,
         log,
+        pings,
+        heartbeat,
         _control: control,
         _stdin: stdin,
     }

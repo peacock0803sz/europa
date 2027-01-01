@@ -64,5 +64,11 @@ pub trait KernelClient {
     /// Iopub and shell events arrive in the order they were received. The
     /// channel is unbounded, so unread events are kept without blocking the
     /// receiver task.
+    ///
+    /// [`KernelEvent::Unresponsive`] comes once when the process still runs but
+    /// has not echoed a heartbeat ping for the launch `heartbeat_timeout`, as
+    /// when the whole process is stopped, and [`KernelEvent::Responsive`] once
+    /// it echoes again. A cell that computes, even while it holds the GIL,
+    /// does not make the kernel silent.
     fn messages(&mut self) -> Option<std::sync::mpsc::Receiver<KernelEvent>>;
 }
