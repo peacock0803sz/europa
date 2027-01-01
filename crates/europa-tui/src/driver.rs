@@ -10,6 +10,8 @@ use tokio::time::Instant;
 
 use crate::image_view::ImageRenderer;
 use crate::keymap;
+#[cfg(test)]
+use crate::runner::KernelSender;
 use crate::runner::{Backend, Runner};
 use crate::session::{self, CellPainter, Effect, Msg, Session};
 use crate::viewer_view::Screen;
@@ -35,8 +37,8 @@ pub(crate) enum Event {
     InputFailed(std::io::Error),
     /// A signal asks the program to end.
     Signal(i32),
-    /// An effect ended.
-    Done(Msg),
+    /// An effect ended, which counts only while `work` is the latest.
+    Done { work: u64, msg: Msg },
 }
 
 /// What the loop does after a turn.
@@ -90,7 +92,7 @@ pub(crate) struct Driver<B: Backend> {
     session: Session,
     runner: Runner<B>,
     events: UnboundedReceiver<Event>,
-    kernel_events: UnboundedReceiver<Msg>,
+    kernel_events: UnboundedReceiver<(u64, Msg)>,
     images: ImageRenderer,
     pace: Pace,
     /// Whether something changed since the cells were last drawn.
@@ -141,7 +143,12 @@ impl<B: Backend> Driver<B> {
                 }
             }
             _ = self.kernel_events.recv_many(&mut batch, EVENTS_PER_TURN) => {
-                for msg in batch.drain(..) {
+                for (heard, msg) in batch.drain(..) {
+                    // What a kernel that was given up still says. Asked for
+                    // each one, as applying one can start another kernel.
+                    if self.runner.hears() != Some(heard) {
+                        continue;
+                    }
                     if let Some(end) = self.apply(msg) {
                         return end;
                     }
@@ -213,7 +220,9 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Event::Terminal(_) => return None,
-            Event::Done(msg) => msg,
+            // The result of work that was given up.
+            Event::Done { work, .. } if work != self.runner.work() => return None,
+            Event::Done { msg, .. } => msg,
             Event::InputFailed(error) => return Some(Turn::InputLost(error.to_string())),
             Event::Signal(number) => return Some(Turn::Signal(number)),
         };
@@ -246,7 +255,7 @@ impl<B: Backend> Driver<B> {
 
     /// A sender of the kernel channel, for tests to fill it.
     #[cfg(test)]
-    pub(crate) fn kernel_sender(&self) -> UnboundedSender<Msg> {
+    pub(crate) fn kernel_sender(&self) -> KernelSender {
         self.runner.kernel_sender()
     }
 

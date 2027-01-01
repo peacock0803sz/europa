@@ -77,26 +77,29 @@ impl Backend for LocalBackend {
     }
 }
 
-/// Put `kernel` where the next send looks for it, in place of any other, and
-/// pass its events on to `events`.
+/// Where a started kernel is put. Each start makes a new one, so that a start
+/// that was given up cannot put its kernel where a later one looks.
+type Slot<K> = Arc<Mutex<Option<Arc<K>>>>;
+
+/// Put `kernel` into `slot`, where the next send looks for it, and pass its
+/// events on to `events`, numbered `heard`.
 ///
 /// The start is reported only after this, so that the send it leads to reaches
 /// this kernel.
 fn place<K: KernelClient>(
     mut kernel: K,
-    slot: &Mutex<Option<Arc<K>>>,
-    events: UnboundedSender<Msg>,
+    slot: &Slot<K>,
+    events: UnboundedSender<(u64, Msg)>,
+    heard: u64,
 ) {
     let messages = kernel.messages();
-    let old = lock(slot).replace(Arc::new(kernel));
-    // Dropping a kernel kills its process, which no lock needs to wait for.
-    drop(old);
+    *lock(slot) = Some(Arc::new(kernel));
     if let Some(messages) = messages {
         // The channel of a kernel blocks, so a thread of its own reads it and
         // ends with the kernel.
         std::thread::spawn(move || {
             for event in messages {
-                if events.send(Msg::Kernel(event)).is_err() {
+                if events.send((heard, Msg::Kernel(event))).is_err() {
                     break;
                 }
             }
@@ -146,14 +149,36 @@ fn spawn_in(tasks: &mut JoinSet<()>, work: impl Future<Output = ()> + Send + 'st
     Pending { abort, finished }
 }
 
+/// Fills the kernel channel as the kernel in place would, for tests.
+#[cfg(test)]
+pub(crate) struct KernelSender {
+    events: UnboundedSender<(u64, Msg)>,
+    heard: u64,
+}
+
+#[cfg(test)]
+impl KernelSender {
+    pub(crate) fn send(&self, msg: Msg) -> Result<(), &'static str> {
+        let sent = self.events.send((self.heard, msg));
+        sent.map_err(|_| "the loop is gone")
+    }
+}
+
 /// Runs effects in the background and sends their results back as events.
 pub(crate) struct Runner<B: Backend> {
     backend: Arc<B>,
     events: UnboundedSender<Event>,
-    /// The channel of what comes after the inputs: what the kernel says.
-    kernel_events: UnboundedSender<Msg>,
+    /// The channel of what comes after the inputs: what the kernel says, and
+    /// the times asked for, each numbered with the work that started the
+    /// kernel it is about.
+    kernel_events: UnboundedSender<(u64, Msg)>,
+    /// The number of the latest search, start, restart or cancellation, whose
+    /// result alone counts.
+    work: u64,
+    /// The work that started the kernel in place, whose events alone count.
+    hears: Option<u64>,
     /// The kernel that runs, in place before its start is reported.
-    kernel: Arc<Mutex<Option<Arc<B::Kernel>>>>,
+    slot: Slot<B::Kernel>,
     /// Every task of the effects. Nothing else holds their handles.
     tasks: JoinSet<()>,
     /// The search or the start in progress.
@@ -173,13 +198,15 @@ impl<B: Backend> Runner<B> {
     pub(crate) fn new(
         backend: Arc<B>,
         events: UnboundedSender<Event>,
-        kernel_events: UnboundedSender<Msg>,
+        kernel_events: UnboundedSender<(u64, Msg)>,
     ) -> Self {
         Runner {
             backend,
             events,
             kernel_events,
-            kernel: Arc::new(Mutex::new(None)),
+            work: 0,
+            hears: None,
+            slot: Slot::default(),
             tasks: JoinSet::new(),
             starting: None,
             sending: None,
@@ -189,10 +216,23 @@ impl<B: Backend> Runner<B> {
         }
     }
 
+    /// The number that a result has to bear to still count.
+    pub(crate) fn work(&self) -> u64 {
+        self.work
+    }
+
+    /// The number that an event of the kernel has to bear to still count.
+    pub(crate) fn hears(&self) -> Option<u64> {
+        self.hears
+    }
+
     /// A sender of the kernel channel, for tests to fill it.
     #[cfg(test)]
-    pub(crate) fn kernel_sender(&self) -> UnboundedSender<Msg> {
-        self.kernel_events.clone()
+    pub(crate) fn kernel_sender(&self) -> KernelSender {
+        KernelSender {
+            events: self.kernel_events.clone(),
+            heard: self.hears.unwrap_or(self.work),
+        }
     }
 
     /// Start the work of `effect` without waiting for it.
@@ -202,24 +242,33 @@ impl<B: Backend> Runner<B> {
         let events = self.events.clone();
         match effect {
             Effect::Find => {
+                self.work += 1;
+                let work = self.work;
                 let backend = Arc::clone(&self.backend);
                 self.starting = Some(spawn_in(&mut self.tasks, async move {
                     let found = backend.find().await;
-                    let _ = events.send(Event::Done(Msg::Found(found)));
+                    let msg = Msg::Found(found);
+                    let _ = events.send(Event::Done { work, msg });
                 }));
             }
             Effect::Start(launch) => {
+                self.work += 1;
+                let work = self.work;
+                self.hears = Some(work);
+                self.slot = Slot::default();
                 let backend = Arc::clone(&self.backend);
-                let slot = Arc::clone(&self.kernel);
+                let slot = Arc::clone(&self.slot);
                 let kernel_events = self.kernel_events.clone();
                 self.starting = Some(spawn_in(&mut self.tasks, async move {
                     let started = backend.start(launch).await;
-                    let started = started.map(|kernel| place(kernel, &slot, kernel_events));
-                    let _ = events.send(Event::Done(Msg::Started(started)));
+                    let started = started.map(|kernel| place(kernel, &slot, kernel_events, work));
+                    let msg = Msg::Started(started);
+                    let _ = events.send(Event::Done { work, msg });
                 }));
             }
             Effect::Execute { code } => {
-                let kernel = lock(&self.kernel).clone();
+                let work = self.work;
+                let kernel = lock(&self.slot).clone();
                 // An interrupt that was answered holds nothing back.
                 let interrupting = self
                     .interrupting
@@ -243,7 +292,8 @@ impl<B: Backend> Runner<B> {
                         Some(kernel) => kernel.execute(&code).await,
                         None => Err(KernelError::Closed),
                     };
-                    let _ = events.send(Event::Done(Msg::Sent(sent)));
+                    let msg = Msg::Sent(sent);
+                    let _ = events.send(Event::Done { work, msg });
                 };
                 self.sending = Some(Sending {
                     give_up: Some(give_up),
@@ -251,7 +301,7 @@ impl<B: Backend> Runner<B> {
                 });
             }
             Effect::Interrupt => {
-                let kernel = lock(&self.kernel).clone();
+                let kernel = lock(&self.slot).clone();
                 let before = self.interrupting.take();
                 let interrupt = async move {
                     if let Some(kernel) = kernel {
@@ -267,12 +317,13 @@ impl<B: Backend> Runner<B> {
             }
             Effect::Timer { timer, after } => {
                 let kernel_events = self.kernel_events.clone();
+                let heard = self.hears.unwrap_or(self.work);
                 // Behind the events of the kernel, which are read after the
                 // inputs: on the input channel, the time would pass a reply
                 // that arrived before it.
                 let time = async move {
                     tokio::time::sleep(after).await;
-                    let _ = kernel_events.send(Msg::Timer(timer));
+                    let _ = kernel_events.send((heard, Msg::Timer(timer)));
                 };
                 let asked = spawn_in(&mut self.tasks, time).abort;
                 let slot = match timer {
@@ -308,7 +359,7 @@ impl<B: Backend> Runner<B> {
             }
             ended(sending.finished).await;
         }
-        let kernel = lock(&self.kernel).take();
+        let kernel = lock(&self.slot).take();
         if let Some(kernel) = kernel {
             if interrupt {
                 // The call queues the request, whose reply is not waited for.

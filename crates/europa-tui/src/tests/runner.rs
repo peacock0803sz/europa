@@ -96,7 +96,7 @@ fn runner(
 ) -> (
     Runner<ScriptedBackend>,
     UnboundedReceiver<Event>,
-    UnboundedReceiver<Msg>,
+    UnboundedReceiver<(u64, Msg)>,
 ) {
     let (events, events_in) = mpsc::unbounded_channel();
     let (kernel_events, kernel_events_in) = mpsc::unbounded_channel();
@@ -112,7 +112,7 @@ async fn next<T>(channel: &mut UnboundedReceiver<T>) -> T {
 
 async fn done(events: &mut UnboundedReceiver<Event>) -> Msg {
     match next(events).await {
-        Event::Done(msg) => msg,
+        Event::Done { msg, .. } => msg,
         event => panic!("{event:?}"),
     }
 }
@@ -165,7 +165,7 @@ async fn the_events_of_the_kernel_arrive_in_order() {
         .send(stream("m1", "three"))
         .expect("the runner reads");
     for text in ["one", "two", "three"] {
-        let msg = next(&mut kernel_events).await;
+        let (_, msg) = next(&mut kernel_events).await;
         let Msg::Kernel(event) = msg else {
             panic!("{msg:?}");
         };
@@ -218,7 +218,10 @@ async fn a_new_kernel_replaces_the_old_one() {
         runner.run(Effect::Start(launch()));
         assert!(matches!(done(&mut events).await, Msg::Started(Ok(()))));
     }
-    assert_eq!(entries(&log), ["start", "start", "kernel dropped"]);
+    // The old kernel can be dropped before the second start begins.
+    let mut done = entries(&log);
+    done.sort();
+    assert_eq!(done, ["kernel dropped", "start", "start"]);
 }
 
 /// Stop the runner, which must not take long.
@@ -276,7 +279,7 @@ async fn a_timer_comes_back_once() {
     runner.run(ask(Timer::NoReply, after));
     let mut came = Vec::new();
     for _ in 0..2 {
-        match next(&mut kernel_events).await {
+        match next(&mut kernel_events).await.1 {
             Msg::Timer(timer) => came.push(timer),
             msg => panic!("{msg:?}"),
         }
@@ -288,7 +291,7 @@ async fn a_timer_comes_back_once() {
     let start = tokio::time::Instant::now();
     runner.run(ask(Timer::StillRunning, after));
     runner.run(ask(Timer::StillRunning, after * 2));
-    let msg = next(&mut kernel_events).await;
+    let (_, msg) = next(&mut kernel_events).await;
     assert!(matches!(msg, Msg::Timer(Timer::StillRunning)), "{msg:?}");
     assert!(start.elapsed() >= after * 2, "the first one came back");
     let more = tokio::time::timeout(after * 3, kernel_events.recv()).await;

@@ -141,8 +141,10 @@ async fn a_signal_ends_the_wait_for_the_kernel() {
     let stopping = driver.stop(true);
     tokio::pin!(stopping);
     press(&input, 'j');
-    let done = Event::Done(Msg::Started(Ok(())));
-    input.send(done).expect("the driver reads");
+    let msg = Msg::Started(Ok(()));
+    input
+        .send(Event::Done { work: 0, msg })
+        .expect("the driver reads");
     let early = tokio::time::timeout(Duration::from_millis(50), &mut stopping).await;
     assert!(early.is_err(), "ended by {early:?}");
     input.send(Event::Signal(2)).expect("the driver reads");
