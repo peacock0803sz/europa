@@ -187,7 +187,7 @@ pub(crate) struct Runner<B: Backend> {
     slot: Slot<B::Kernel>,
     /// Every task of the effects. Nothing else holds their handles.
     tasks: JoinSet<()>,
-    /// The search or the start in progress.
+    /// The latest search, start or restart, which can have ended.
     starting: Option<Pending>,
     /// The send in progress.
     sending: Option<Sending>,

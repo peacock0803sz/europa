@@ -144,8 +144,7 @@ impl<B: Backend> Driver<B> {
             }
             _ = self.kernel_events.recv_many(&mut batch, EVENTS_PER_TURN) => {
                 for (heard, msg) in batch.drain(..) {
-                    // What a kernel that was given up still says. Asked for
-                    // each one, as applying one can start another kernel.
+                    // What a kernel that was given up still says.
                     if self.runner.hears() != Some(heard) {
                         continue;
                     }

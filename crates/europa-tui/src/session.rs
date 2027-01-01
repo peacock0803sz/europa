@@ -94,7 +94,8 @@ pub(crate) enum Effect {
     Find,
     /// Start a kernel, answered by [`Msg::Started`].
     Start(KernelLaunch),
-    /// Send code to the kernel, answered by exactly one [`Msg::Sent`].
+    /// Send code to the kernel, answered by one [`Msg::Sent`], unless an
+    /// [`Effect::Restart`] or an [`Effect::Cancel`] comes before the answer.
     Execute {
         /// Source of the cell to run.
         code: String,
@@ -504,7 +505,7 @@ impl Session {
     /// that is starting, or say that no cell runs.
     fn interrupt(&mut self) -> Vec<Effect> {
         match self.phase {
-            // A start that hangs ends in no other way.
+            // A start that hangs takes about 2 minutes to fail by itself.
             Phase::Finding | Phase::Starting | Phase::Restarting => {
                 let cancelled =
                     self.exec.queue().count() + usize::from(self.exec.running().is_some());
@@ -712,7 +713,9 @@ impl CellRenderer for Cells<'_> {
 
 /// Apply one message to the session, returning what to do about it.
 ///
-/// A message that does not fit where the session stands changes nothing.
+/// A message that does not fit where the session stands changes nothing. What
+/// comes from work that was given up can fit the work that took its place, so
+/// the caller leaves it out.
 pub(crate) fn update(
     session: &mut Session,
     msg: Msg,
@@ -853,7 +856,7 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
     }
     session.notice = None;
     // The viewer moves on the movement keys, and only ends a pending `g` on
-    // the keys that run cells.
+    // the keys that run, interrupt or restart.
     let quit = session.move_view(Input::Key(key), painter) == viewer::Effect::Quit;
     match key {
         Key::RunCell => session.run(false),
