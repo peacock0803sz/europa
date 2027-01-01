@@ -387,10 +387,8 @@ fn live_output_snapshot() {
 #[test]
 fn quitting_interrupts_only_a_running_cell() {
     fn quit(session: &mut Session, painter: &mut TestPainter, interrupt: bool) {
-        for key in [Key::Quit, Key::Exit] {
-            let effects = update(session, Msg::Key(key), painter);
-            assert_eq!(effects, [Effect::Quit { interrupt }], "{key:?}");
-        }
+        let effects = update(session, Msg::Key(Key::Quit), painter);
+        assert_eq!(effects, [Effect::Quit { interrupt }]);
     }
     let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
     quit(&mut session, &mut painter, false);
@@ -703,7 +701,9 @@ fn a_death_while_idle_quits_without_interrupting() {
     let _ = update(&mut session, common::died(), &mut painter);
     assert_eq!(session.phase, Phase::Dead);
     assert_eq!(state(&session, 0), CellExecState::Error);
-    let effects = update(&mut session, Msg::Key(Key::Exit), &mut painter);
+    // The first `q` closes the message of the death.
+    close(&mut session, &mut painter);
+    let effects = update(&mut session, Msg::Key(Key::Quit), &mut painter);
     assert_eq!(effects, [Effect::Quit { interrupt: false }]);
 }
 
@@ -846,7 +846,8 @@ fn keys_scroll_and_close_a_message() {
         assert_eq!((session.viewer.selected, session.viewer.position), view);
     }
     open(&mut session);
-    let effects = update(&mut session, Msg::Key(Key::Exit), &mut painter);
+    close(&mut session, &mut painter);
+    let effects = update(&mut session, Msg::Key(Key::Quit), &mut painter);
     assert_eq!(effects, [Effect::Quit { interrupt: false }]);
 }
 

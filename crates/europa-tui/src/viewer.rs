@@ -39,8 +39,10 @@ pub(crate) enum Key {
     Close,
     /// Quit, or close the message being shown, `q`.
     Quit,
-    /// Quit even while a message is shown, `Ctrl-C`.
-    Exit,
+    /// Interrupt the running cell, `Ctrl-C`, even while a message is shown.
+    Interrupt,
+    /// Wait for the next key to decide on interrupting, `i`.
+    InterruptPrefix,
     /// Any other key.
     Other,
 }
@@ -285,7 +287,7 @@ impl Viewer {
 /// Apply one input to the viewer without touching IO.
 pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRenderer) -> Effect {
     match input {
-        Input::Key(Key::Quit | Key::Exit) => Effect::Quit,
+        Input::Key(Key::Quit) => Effect::Quit,
         Input::Resize { .. } => {
             apply_resize(viewer, input, renderer);
             Effect::None
@@ -298,21 +300,26 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                         step_top(viewer, renderer);
                         return Effect::None;
                     }
-                    Key::Quit | Key::Exit => return Effect::Quit,
+                    Key::Quit => return Effect::Quit,
                     _ => {
                         viewer.pending_g = false;
                     }
                 }
             }
             match key {
-                Key::Quit | Key::Exit => Effect::Quit,
+                Key::Quit => Effect::Quit,
                 Key::GPrefix => {
                     viewer.pending_g = true;
                     Effect::None
                 }
-                // The session takes the keys that run cells and close
-                // messages; to the viewer they are like any other key.
-                Key::Other | Key::RunCell | Key::RunAll | Key::Close => {
+                // The session takes the keys that run and interrupt cells and
+                // close messages; to the viewer they are like any other key.
+                Key::Other
+                | Key::RunCell
+                | Key::RunAll
+                | Key::Interrupt
+                | Key::InterruptPrefix
+                | Key::Close => {
                     viewer.pending_g = false;
                     Effect::None
                 }

@@ -176,6 +176,7 @@ impl<B: Backend> Runner<B> {
                     let _ = events.send(Event::Done(Msg::Sent(sent)));
                 }));
             }
+            Effect::Interrupt | Effect::Timer { .. } => todo!(),
             // The driver ends the loop on it and then stops the runner.
             Effect::Quit { .. } => {}
         }

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use europa_core::{
     abandon_run, apply_iopub, begin_run, kernel_died_message, Cell, CellExecState, CellPixels,
@@ -60,7 +61,25 @@ pub(crate) enum Msg {
     Sent(Result<MsgId, KernelError>),
     /// The kernel reported something.
     Kernel(KernelEvent),
+    /// The time of [`Effect::Timer`] passed.
+    Timer(Timer),
 }
+
+/// What a passed time is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Timer {
+    /// An interrupted cell may still be running.
+    StillRunning,
+    /// The reply of an interrupted run that went idle may be lost.
+    NoReply,
+}
+
+/// How long an interrupted cell may go on before the user is told so.
+const STILL_RUNNING_AFTER: Duration = Duration::from_secs(5);
+
+/// How long the reply of an interrupted run may trail its idle status, which
+/// comes on another channel.
+const NO_REPLY_AFTER: Duration = Duration::from_secs(1);
 
 /// Work the caller of [`update`] performs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +93,16 @@ pub(crate) enum Effect {
     Execute {
         /// Source of the cell to run.
         code: String,
+    },
+    /// Interrupt the running cell. Nothing answers it.
+    Interrupt,
+    /// Send one [`Msg::Timer`] after `after`, in place of one asked for before
+    /// with the same `timer`.
+    Timer {
+        /// What the time is for.
+        timer: Timer,
+        /// How long to wait.
+        after: Duration,
     },
     /// End the program.
     Quit {
@@ -139,6 +168,9 @@ pub(crate) trait CellPainter {
 ///
 /// - `python` is set while `phase` is `Starting`, `Ready` or `Dead`.
 /// - While `sending` is set, `phase` is `Ready` and a cell is running.
+/// - While `interrupt_due` is set, `sending` is set too.
+/// - While `interrupted` is set, `phase` is `Ready`, a cell is running and
+///   `sending` is not set.
 /// - `held` is empty unless `sending` is set or `phase` is `Starting`.
 /// - `exec` is never built anew. A new one would let a new kernel replace the
 ///   displays that a dead one left.
@@ -157,6 +189,12 @@ pub(crate) struct Session {
     pub(crate) notebook_dir: PathBuf,
     /// Whether the result of a send is awaited.
     pub(crate) sending: bool,
+    /// The first of two presses that interrupt, `i`.
+    pub(crate) pending: Option<Key>,
+    /// Whether to interrupt the cell once the result of its send is known.
+    pub(crate) interrupt_due: bool,
+    /// Whether an interrupt of the running cell was asked for.
+    pub(crate) interrupted: bool,
     /// Kernel events put aside until the result of the start or of the send
     /// is known.
     pub(crate) held: VecDeque<KernelEvent>,
@@ -204,6 +242,9 @@ impl Session {
             phase: Phase::Off,
             python: None,
             sending: false,
+            pending: None,
+            interrupt_due: false,
+            interrupted: false,
             held: VecDeque::new(),
             changed,
             notice: None,
@@ -567,6 +608,7 @@ pub(crate) fn update(
             Vec::new()
         }
         Msg::Kernel(event) => session.apply_event(event),
+        Msg::Timer(_) => todo!(),
         Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) => Vec::new(),
     }
 }
@@ -578,11 +620,7 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
             Key::Quit | Key::Close => session.message = None,
             Key::Down => message.scroll(true, session.viewer.rows),
             Key::Up => message.scroll(false, session.viewer.rows),
-            Key::Exit => {
-                return vec![Effect::Quit {
-                    interrupt: session.interrupts(),
-                }]
-            }
+            Key::Interrupt => todo!(),
             _ => {}
         }
         return Vec::new();
@@ -594,6 +632,7 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
     match key {
         Key::RunCell => session.run(false),
         Key::RunAll => session.run(true),
+        Key::Interrupt => todo!(),
         _ if quit => vec![Effect::Quit {
             interrupt: session.interrupts(),
         }],

@@ -15,7 +15,7 @@ fn quit_keys_end_the_viewer() {
     assert_eq!(press(KeyCode::Char('Q')), Some(Key::Quit));
     assert_eq!(
         key_from(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-        Some(Key::Exit)
+        Some(Key::Interrupt)
     );
 }
 

@@ -12,7 +12,7 @@ pub(crate) fn key_from(event: KeyEvent) -> Option<Key> {
     if matches!(event.code, KeyCode::Char('c') | KeyCode::Char('C'))
         && event.modifiers.contains(KeyModifiers::CONTROL)
     {
-        return Some(Key::Exit);
+        return Some(Key::Interrupt);
     }
     if event.modifiers.contains(KeyModifiers::CONTROL)
         || event.modifiers.contains(KeyModifiers::ALT)
