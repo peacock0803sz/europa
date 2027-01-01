@@ -1433,6 +1433,17 @@ fn an_interrupt_stops_a_kernel_that_is_starting() {
 }
 
 #[test]
+fn a_cancelled_start_counts_a_cell_asked_for_twice_once() {
+    let (mut session, mut painter) = common::session(code(&["a", "b", "c"]), 80, 40);
+    for _ in 0..2 {
+        let _ = run_all(&mut session, &mut painter);
+    }
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let told = format!("{STOPPED} 3 queued cell(s) not run.");
+    assert_eq!(notice(&session), Some(told.as_str()));
+}
+
+#[test]
 fn a_cancelled_start_forgets_what_its_kernel_said() {
     let (mut session, mut painter) = starting(Phase::Starting, 1);
     assert_eq!(update(&mut session, common::died(), &mut painter), []);

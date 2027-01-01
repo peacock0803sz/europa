@@ -507,8 +507,10 @@ impl Session {
         match self.phase {
             // A start that hangs takes about 2 minutes to fail by itself.
             Phase::Finding | Phase::Starting | Phase::Restarting => {
-                let cancelled =
-                    self.exec.queue().count() + usize::from(self.exec.running().is_some());
+                // The first cell reads as running, and can wait for a rerun too.
+                let running = self.exec.running();
+                let waiting = self.exec.queue().filter(|&cell| Some(cell) != running);
+                let cancelled = waiting.count() + usize::from(running.is_some());
                 self.reset();
                 // Reported by the kernel that is given up.
                 self.held.clear();
