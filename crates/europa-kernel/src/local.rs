@@ -412,6 +412,9 @@ async fn start(launch: &KernelLaunch, current: &SharedCurrent) -> Result<Started
 /// [`start`] listing the child in `registry`, with a hook between the start of
 /// each child and its listing, which tests use to run an emergency stop while
 /// the child is not listed yet.
+///
+/// Nothing starts once `registry` was stopped: a restart that an emergency
+/// stop interrupts would otherwise leave a new kernel and its connection file.
 async fn start_in(
     launch: &KernelLaunch,
     current: &SharedCurrent,
@@ -421,6 +424,9 @@ async fn start_in(
     let cwd = working_directory(launch)?;
     let mut attempt = 0;
     loop {
+        if registry.is_stopped() {
+            return Err(stopping(launch));
+        }
         let ports = pick_ports().map_err(|error| setup_failure(launch, &error))?;
         let key = new_key();
         let conn = ConnectionFile::create(ports, key.clone(), &launch.kernel_name)
@@ -434,6 +440,11 @@ async fn start_in(
         });
         before_register();
         registry.register(watched.pid, Some(conn.path().to_path_buf()));
+        // A stop that ran before the listing did not see this child.
+        if registry.is_stopped() {
+            discard(watched, conn, current, registry).await;
+            return Err(stopping(launch));
+        }
         let session = new_id();
         let shaken = handshake(
             &ports,
@@ -464,14 +475,7 @@ async fn start_in(
                     SpawnErrorKind::EarlyExit { exit } => classify(exit, &tail),
                     kind => kind,
                 };
-                watched.kill_group();
-                let _ = watched.wait_exit(EXIT_WAIT).await;
-                let _ = conn.remove();
-                *lock(current) = None;
-                // Dropping the watcher forgets the entry of the global
-                // registry, and this the one of a registry of a test.
-                registry.unregister(watched.pid);
-                drop(watched);
+                discard(watched, conn, current, registry).await;
                 if should_retry(&kind, &tail) && attempt < launch.port_retries {
                     attempt += 1;
                     continue;
@@ -483,6 +487,33 @@ async fn start_in(
                 });
             }
         }
+    }
+}
+
+/// Stop a child that will not become the kernel, and forget it and its file.
+async fn discard(
+    mut watched: Watched,
+    conn: ConnectionFile,
+    current: &SharedCurrent,
+    registry: &Registry,
+) {
+    watched.kill_group();
+    let _ = watched.wait_exit(EXIT_WAIT).await;
+    let _ = conn.remove();
+    *lock(current) = None;
+    // Dropping the watcher forgets the entry of the global registry, and this
+    // the one of a registry of a test.
+    registry.unregister(watched.pid);
+}
+
+/// Report that no kernel starts once Europa is ending.
+fn stopping(launch: &KernelLaunch) -> SpawnError {
+    SpawnError {
+        kind: SpawnErrorKind::ConnectFailed {
+            message: "Europa is stopping".to_owned(),
+        },
+        python: launch.python.clone(),
+        stderr_tail: String::new(),
     }
 }
 
@@ -1766,6 +1797,72 @@ mod tests {
             matches!(heard.as_slice(), [KernelEvent::Died { .. }]),
             "{heard:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn starts_nothing_after_an_emergency_stop() {
+        let registry = Registry::new();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (python, mark) = marking_python(temp.path());
+        registry.kill_all();
+        let mut launch = KernelLaunch::new(&python, "python3");
+        // A start that ran would otherwise wait out its handshake.
+        launch.handshake_timeout = Duration::from_secs(2);
+        launch.port_retries = 0;
+        let started = start_in(&launch, &SharedCurrent::default(), &registry, || {}).await;
+        assert!(started.is_err(), "started a kernel");
+        assert!(!mark.exists(), "a child was started");
+        assert!(registry.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stops_a_child_that_started_during_an_emergency_stop() {
+        let registry = Registry::new();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let record = temp.path().join("record");
+        // The script writes its pid and its last argument, which is the
+        // connection file, and then sleeps.
+        let python = temp.path().join("python");
+        let body = format!(
+            "#!/bin/sh\nfor last; do :; done\nprintf '%s %s\\n' $$ \"$last\" > '{}'\nexec sleep 30\n",
+            record.display()
+        );
+        std::fs::write(&python, body).expect("writes");
+        set_mode(&python, 0o755);
+        let mut launch = KernelLaunch::new(&python, "python3");
+        launch.handshake_timeout = Duration::from_secs(2);
+        launch.port_retries = 0;
+        let current = SharedCurrent::default();
+        let started = start_in(&launch, &current, &registry, || {
+            // Once the record is written, the child surely runs.
+            let start = std::time::Instant::now();
+            while !std::fs::read_to_string(&record).is_ok_and(|text| text.ends_with('\n')) {
+                assert!(start.elapsed() < Duration::from_secs(5), "no record");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            registry.kill_all();
+        })
+        .await;
+        let Err(error) = started else {
+            panic!("started a kernel");
+        };
+        assert!(
+            matches!(error.kind, SpawnErrorKind::ConnectFailed { .. }),
+            "not refused, but {:?}",
+            error.kind
+        );
+        let text = std::fs::read_to_string(&record).expect("reads");
+        let (pid, file) = text.trim_end().split_once(' ').expect("pid and file");
+        let pid: i32 = pid.parse().expect("a pid");
+        let start = std::time::Instant::now();
+        // SAFETY: signal 0 sends nothing and only probes.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "{pid} survives");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!std::path::Path::new(file).exists(), "{file} is left");
+        assert!(registry.is_empty());
+        assert!(lock(&current).is_none());
     }
 
     #[tokio::test]
