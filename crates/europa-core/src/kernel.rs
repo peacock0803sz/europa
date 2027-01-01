@@ -31,14 +31,42 @@ pub struct KernelLaunch {
     /// Working directory of the kernel, or the one of Europa when `None`.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
+    /// How long an interrupt request may go unanswered before the process group
+    /// of the kernel is signalled directly.
+    #[serde(default = "default_interrupt_wait")]
+    pub interrupt_wait: Duration,
+    /// Pause after an answered heartbeat ping before the next one.
+    #[serde(default = "default_heartbeat_interval")]
+    pub heartbeat_interval: Duration,
+    /// How long a heartbeat ping may go unanswered before the kernel counts as
+    /// not responding.
+    #[serde(default = "default_heartbeat_timeout")]
+    pub heartbeat_timeout: Duration,
+}
+
+/// Default of [`KernelLaunch::interrupt_wait`].
+fn default_interrupt_wait() -> Duration {
+    Duration::from_secs(2)
+}
+
+/// Default of [`KernelLaunch::heartbeat_interval`].
+fn default_heartbeat_interval() -> Duration {
+    Duration::from_secs(1)
+}
+
+/// Default of [`KernelLaunch::heartbeat_timeout`].
+fn default_heartbeat_timeout() -> Duration {
+    Duration::from_secs(5)
 }
 
 impl KernelLaunch {
     /// Build launch arguments with defaults.
     ///
     /// Defaults are `handshake_timeout` 30 seconds, `request_timeout` 10
-    /// seconds, `shutdown_grace` 5 seconds, `port_retries` 3 times, and no
-    /// `cwd`. An empty `kernel_name` becomes `python3`.
+    /// seconds, `shutdown_grace` 5 seconds, `port_retries` 3 times, no `cwd`,
+    /// `interrupt_wait` 2 seconds, `heartbeat_interval` 1 second, and
+    /// `heartbeat_timeout` 5 seconds. An empty `kernel_name` becomes
+    /// `python3`.
     #[must_use]
     pub fn new(python: impl Into<PathBuf>, kernel_name: impl Into<String>) -> Self {
         let name = kernel_name.into();
@@ -54,6 +82,9 @@ impl KernelLaunch {
             shutdown_grace: Duration::from_secs(5),
             port_retries: 3,
             cwd: None,
+            interrupt_wait: default_interrupt_wait(),
+            heartbeat_interval: default_heartbeat_interval(),
+            heartbeat_timeout: default_heartbeat_timeout(),
         }
     }
 }
@@ -118,6 +149,15 @@ pub enum KernelEvent {
         /// Self-description from the new kernel.
         info: KernelInfo,
     },
+    /// The process runs but no longer answers the heartbeat.
+    ///
+    /// For one kernel, this and [`KernelEvent::Responsive`] alternate, starting
+    /// with this one. A death or a restart starts over, without a
+    /// `Responsive`.
+    Unresponsive,
+    /// The kernel answers the heartbeat again after
+    /// [`KernelEvent::Unresponsive`].
+    Responsive,
     /// A message that could not be delivered as data.
     Warning {
         /// Why the message was rejected.

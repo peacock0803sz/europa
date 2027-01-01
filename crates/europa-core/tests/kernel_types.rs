@@ -67,6 +67,8 @@ fn round_trips_kernel_events() {
         msg_type: Some("stream".to_owned()),
         detail: "bad".to_owned(),
     });
+    round_trip(&KernelEvent::Unresponsive);
+    round_trip(&KernelEvent::Responsive);
 }
 
 #[test]
@@ -189,6 +191,8 @@ fn maps_nothing_else_to_exec_events() {
             msg_type: None,
             detail: "bad".to_owned(),
         },
+        KernelEvent::Unresponsive,
+        KernelEvent::Responsive,
     ] {
         assert_eq!(event.exec_event(), None);
     }
@@ -233,6 +237,32 @@ fn launch_new_fills_defaults() {
     assert_eq!(launch.shutdown_grace, Duration::from_secs(5));
     assert_eq!(launch.port_retries, 3);
     assert_eq!(launch.cwd, None);
+    assert_eq!(launch.interrupt_wait, Duration::from_secs(2));
+    assert_eq!(launch.heartbeat_interval, Duration::from_secs(1));
+    assert_eq!(launch.heartbeat_timeout, Duration::from_secs(5));
+}
+
+#[test]
+fn a_launch_carries_its_waits() {
+    let launch = KernelLaunch::new("/usr/bin/python3", "");
+    let slower = KernelLaunch {
+        interrupt_wait: Duration::from_millis(300),
+        heartbeat_interval: Duration::from_millis(20),
+        heartbeat_timeout: Duration::from_millis(200),
+        ..launch.clone()
+    };
+    round_trip(&slower);
+
+    // A launch written before the fields existed still loads.
+    let mut value = serde_json::to_value(&launch).expect("serializes");
+    let object = value.as_object_mut().expect("an object");
+    for field in ["interrupt_wait", "heartbeat_interval", "heartbeat_timeout"] {
+        assert!(object.remove(field).is_some(), "{field}");
+    }
+    assert_eq!(
+        serde_json::from_value::<KernelLaunch>(value).expect("loads"),
+        launch
+    );
 }
 
 #[test]

@@ -438,7 +438,9 @@ impl Session {
                 self.notice = Some(notice);
                 Vec::new()
             }
-            KernelEvent::Restarted { .. } => Vec::new(),
+            KernelEvent::Restarted { .. } | KernelEvent::Unresponsive | KernelEvent::Responsive => {
+                Vec::new()
+            }
         }
     }
 
