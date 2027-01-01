@@ -8,7 +8,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use europa_core::{
-    Discovery, KernelError, KernelEvent, KernelInfo, KernelLaunch, MsgId, Notebook, SpawnError,
+    Discovery, KernelError, KernelEvent, KernelInfo, KernelLaunch, LanguageInfo, MsgId, Notebook,
+    SpawnError,
 };
 use europa_kernel::KernelClient;
 use ratatui::crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -128,6 +129,21 @@ impl Backend for ScriptedBackend {
     }
 }
 
+/// The description of a restarted kernel.
+pub(crate) fn info() -> KernelInfo {
+    KernelInfo {
+        protocol_version: "5.4".to_owned(),
+        implementation: "ipython".to_owned(),
+        implementation_version: "9.0".to_owned(),
+        language: LanguageInfo {
+            name: "python".to_owned(),
+            version: "3.14".to_owned(),
+            file_extension: None,
+        },
+        banner: String::new(),
+    }
+}
+
 /// A kernel whose runs report scripted events.
 pub(crate) struct ScriptedKernel {
     log: Log,
@@ -139,6 +155,10 @@ pub(crate) struct ScriptedKernel {
     pub(crate) execute_gate: Option<Arc<Semaphore>>,
     /// Held before each interrupt is answered. Without one, none is.
     pub(crate) interrupt_gate: Option<Arc<Semaphore>>,
+    /// Results of the restarts to come.
+    pub(crate) restarts: Mutex<VecDeque<Result<(), SpawnError>>>,
+    /// Held before each restart ends.
+    pub(crate) restart_gate: Option<Arc<Semaphore>>,
     /// Held before the shutdown ends.
     pub(crate) shutdown_gate: Option<Arc<Semaphore>>,
     /// How long handing over the events takes, while the kernel is put in
@@ -164,6 +184,8 @@ impl ScriptedKernel {
             receiver: Mutex::new(Some(receiver)),
             execute_gate: None,
             interrupt_gate: None,
+            restarts: Mutex::default(),
+            restart_gate: None,
             shutdown_gate: None,
             messages_take: Duration::ZERO,
         };
@@ -206,8 +228,24 @@ impl KernelClient for ScriptedKernel {
         }
     }
 
-    async fn restart(&self) -> Result<KernelInfo, KernelError> {
-        Err(KernelError::Closed)
+    // Recorded when called, as a local kernel queues its request then. A
+    // success reports the new kernel on its channel before it answers.
+    fn restart(&self) -> impl Future<Output = Result<KernelInfo, KernelError>> + Send {
+        record(&self.log, "restart");
+        let gate = self.restart_gate.clone();
+        let next = self.restarts.lock().expect("restarts").pop_front();
+        let sender = self.sender.clone();
+        async move {
+            pass(&gate).await;
+            match next.expect("a scripted restart") {
+                Ok(()) => {
+                    let info = info();
+                    let _ = sender.send(KernelEvent::Restarted { info: info.clone() });
+                    Ok(info)
+                }
+                Err(error) => Err(KernelError::Spawn(error)),
+            }
+        }
     }
 
     async fn shutdown(&self) -> Result<(), KernelError> {

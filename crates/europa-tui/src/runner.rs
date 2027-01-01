@@ -128,6 +128,8 @@ async fn ended(mut finished: Finished) {
 struct Pending {
     abort: AbortHandle,
     finished: Finished,
+    /// A restart that interrupts the running cell first.
+    interrupt: bool,
 }
 
 /// The send in progress.
@@ -146,7 +148,11 @@ fn spawn_in(tasks: &mut JoinSet<()>, work: impl Future<Output = ()> + Send + 'st
         let _ending = ending;
         work.await;
     });
-    Pending { abort, finished }
+    Pending {
+        abort,
+        finished,
+        interrupt: false,
+    }
 }
 
 /// Fills the kernel channel as the kernel in place would, for tests.
@@ -190,6 +196,8 @@ pub(crate) struct Runner<B: Backend> {
     /// The time last asked for of each kind.
     still_running: Option<AbortHandle>,
     no_reply: Option<AbortHandle>,
+    /// The kernels that were given up, until their tasks and they are gone.
+    stopping: JoinSet<()>,
 }
 
 impl<B: Backend> Runner<B> {
@@ -213,7 +221,29 @@ impl<B: Backend> Runner<B> {
             interrupting: None,
             still_running: None,
             no_reply: None,
+            stopping: JoinSet::new(),
         }
+    }
+
+    /// Give up every task and the kernel, which a task of their own stops and
+    /// drops in the background.
+    fn give_up(&mut self) {
+        let mut tasks = std::mem::take(&mut self.tasks);
+        let slot = std::mem::take(&mut self.slot);
+        self.starting = None;
+        self.sending = None;
+        self.interrupting = None;
+        self.still_running = None;
+        self.no_reply = None;
+        self.stopping.spawn(async move {
+            // The tasks hold the kernel, and one of them can put it in place
+            // as it ends.
+            tasks.shutdown().await;
+            // Dropped rather than shut down, which would give it the grace of
+            // 5 seconds.
+            let kernel = lock(&slot).take();
+            drop(kernel);
+        });
     }
 
     /// The number that a result has to bear to still count.
@@ -237,8 +267,9 @@ impl<B: Backend> Runner<B> {
 
     /// Start the work of `effect` without waiting for it.
     pub(crate) fn run(&mut self, effect: Effect) {
-        // The set keeps the output of a task that ended until it is taken.
+        // A set keeps the output of a task that ended until it is taken.
         while self.tasks.try_join_next().is_some() {}
+        while self.stopping.try_join_next().is_some() {}
         let events = self.events.clone();
         match effect {
             Effect::Find => {
@@ -252,10 +283,10 @@ impl<B: Backend> Runner<B> {
                 }));
             }
             Effect::Start(launch) => {
+                self.give_up();
                 self.work += 1;
                 let work = self.work;
                 self.hears = Some(work);
-                self.slot = Slot::default();
                 let backend = Arc::clone(&self.backend);
                 let slot = Arc::clone(&self.slot);
                 let kernel_events = self.kernel_events.clone();
@@ -334,7 +365,57 @@ impl<B: Backend> Runner<B> {
                     before.abort();
                 }
             }
-            Effect::Restart { .. } | Effect::Cancel => todo!(),
+            // The window stays, and with it the number of its events.
+            Effect::Restart { interrupt } => {
+                self.work += 1;
+                let work = self.work;
+                let asked = [self.still_running.take(), self.no_reply.take()];
+                for asked in asked.into_iter().flatten() {
+                    asked.abort();
+                }
+                // A send that still waits for an interrupt is given up, and
+                // one that went out is waited for, as when ending.
+                let sent = self.sending.as_mut().map(|sending| {
+                    if let Some(give_up) = sending.give_up.take() {
+                        let _ = give_up.send(());
+                    }
+                    sending.finished.clone()
+                });
+                // What the old kernel was asked holds the new one back no more.
+                self.interrupting = None;
+                let kernel = lock(&self.slot).clone();
+                let restart = async move {
+                    if let Some(sent) = sent {
+                        ended(sent).await;
+                    }
+                    let restarted = match kernel {
+                        Some(kernel) => {
+                            if interrupt {
+                                // The kernel would otherwise wait out its grace
+                                // for the cell. The reply is not waited for.
+                                drop(kernel.interrupt());
+                            }
+                            kernel.restart().await.map(drop)
+                        }
+                        None => Err(KernelError::Closed),
+                    };
+                    // A success is told by the Restarted event, behind what the
+                    // old kernel said.
+                    if let Err(error) = restarted {
+                        let msg = Msg::RestartFailed(error);
+                        let _ = events.send(Event::Done { work, msg });
+                    }
+                };
+                self.starting = Some(Pending {
+                    interrupt,
+                    ..spawn_in(&mut self.tasks, restart)
+                });
+            }
+            Effect::Cancel => {
+                self.work += 1;
+                self.hears = None;
+                self.give_up();
+            }
             // The driver ends the loop on it and then stops the runner.
             Effect::Quit { .. } => {}
         }
@@ -342,8 +423,12 @@ impl<B: Backend> Runner<B> {
 
     /// Stop the work in progress and shut the kernel down, interrupting it
     /// first when `interrupt` is set.
-    pub(crate) async fn stop(&mut self, interrupt: bool) {
+    pub(crate) async fn stop(&mut self, mut interrupt: bool) {
         if let Some(starting) = self.starting.take() {
+            // A restart that has not asked yet leaves the cell running. One
+            // that did ask makes the kernel refuse the interrupt, which is no
+            // harm.
+            interrupt |= starting.interrupt && !starting.abort.is_finished();
             starting.abort.abort();
             // The search or the start is dropped, which stops the child it
             // runs, only once the task has ended.
@@ -369,5 +454,7 @@ impl<B: Backend> Runner<B> {
         }
         // What still waits holds the kernel, which dropping it releases.
         self.tasks.shutdown().await;
+        // Kernels that were given up before have to be gone too.
+        while self.stopping.join_next().await.is_some() {}
     }
 }
