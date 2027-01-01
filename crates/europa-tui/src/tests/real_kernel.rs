@@ -6,10 +6,11 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use europa_core::{KernelLaunch, Notebook, RenderOptions};
+use europa_core::{Cell, CellExecState, KernelLaunch, Notebook, Output, RenderOptions};
 use europa_kernel::LocalKernel;
+use tokio::sync::mpsc::UnboundedSender;
 
-use crate::driver::Driver;
+use crate::driver::{Driver, Event, Turn};
 use crate::runner::LocalBackend;
 use crate::session::Session;
 use crate::tests::common;
@@ -41,8 +42,9 @@ fn contents(dir: &Path, file: &Path) -> (Vec<String>, Vec<u8>, SystemTime) {
 }
 
 /// Write `notebook` as `live.ipynb` in `dir`, with a configuration naming the
-/// Python, and open it in a driver as the application does.
-fn open(dir: &Path, notebook: Notebook) -> (Driver<LocalBackend>, PathBuf) {
+/// Python, and open it in a driver as the application does, with its first two
+/// cells asked for.
+fn open(dir: &Path, notebook: Notebook) -> (Driver<LocalBackend>, UnboundedSender<Event>, PathBuf) {
     let python = python().display().to_string();
     let config = dir.join("config.toml");
     std::fs::write(&config, format!("[kernel]\npython = '{python}'\n")).expect("write");
@@ -62,7 +64,46 @@ fn open(dir: &Path, notebook: Notebook) -> (Driver<LocalBackend>, PathBuf) {
     for c in ['r', ']', 'r'] {
         press(&input, c);
     }
-    (driver, path)
+    (driver, input, path)
+}
+
+/// Turn the loop until `done` holds for the session.
+async fn until(driver: &mut Driver<LocalBackend>, done: impl Fn(&Session) -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !done(driver.session()) {
+        let turn = tokio::time::timeout_at(deadline, driver.turn()).await;
+        let turn = turn.unwrap_or_else(|_| {
+            let session = driver.session();
+            panic!("{:?}: {:?}", session.phase, session.exec)
+        });
+        if turn == Turn::Draw {
+            driver.drew(tokio::time::Instant::now());
+        }
+    }
+}
+
+/// The stage and the execution count of the cell `index`.
+fn stage(session: &Session, index: usize) -> (CellExecState, Option<i64>) {
+    let cell = &session.notebook.cells[index];
+    let Cell::Code(code) = cell else {
+        panic!("no code cell");
+    };
+    (session.exec.state(cell.id()), code.execution_count)
+}
+
+/// The text on the stdout and the names of the errors of the cell `index`.
+fn printed(session: &Session, index: usize) -> Vec<&str> {
+    let Cell::Code(cell) = &session.notebook.cells[index] else {
+        panic!("no code cell");
+    };
+    fn text(output: &Output) -> &str {
+        match output {
+            Output::Stream(stream) => stream.text.text(),
+            Output::Error(error) => &error.ename,
+            output => panic!("{output:?}"),
+        }
+    }
+    cell.outputs.iter().map(text).collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -76,7 +117,7 @@ async fn real_kernel_runs_two_cells() {
         common::code_cell(slow, None, &[]),
         common::code_cell(second, None, &[]),
     ]);
-    let (mut driver, path) = open(&dir, notebook);
+    let (mut driver, _, path) = open(&dir, notebook);
     let before = contents(&dir, &path);
 
     let frames = frames_until(&mut driver, |rows| {
@@ -108,11 +149,79 @@ async fn real_kernel_output_after_the_cell_ended_is_shown() {
         common::code_cell(child, None, &[]),
         common::code_cell("1 + 1", None, &[]),
     ]);
-    let (mut driver, _) = open(&dir, notebook);
+    let (mut driver, _, _) = open(&dir, notebook);
     let frames = frames_until(&mut driver, |rows| shows(rows, "second")).await;
     let last = frames.last().expect("a frame");
     assert!(shows(last, "first"), "{last:?}");
     assert!(border(last, 1).contains(" done "), "{last:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Python with ipykernel"]
+async fn real_kernel_interrupts_and_restarts() {
+    let dir = case_dir("real-interrupt-restart");
+    let sleeping = "import time\nprint('start', flush=True)\nwhile True:\n    time.sleep(0.1)";
+    let notebook = common::notebook(&[
+        common::code_cell("x = 42", None, &[]),
+        common::code_cell(sleeping, None, &[]),
+        common::code_cell("print(x)", None, &[]),
+    ]);
+    let (mut driver, input, _) = open(&dir, notebook);
+    let asleep = |session: &Session| {
+        stage(session, 1).0 == CellExecState::Running && printed(session, 1) == ["start\n"]
+    };
+    until(&mut driver, asleep).await;
+
+    press(&input, 'i');
+    press(&input, 'i');
+    until(&mut driver, |session| {
+        stage(session, 1).0 == CellExecState::Error
+    })
+    .await;
+    assert_eq!(
+        printed(driver.session(), 1),
+        ["start\n", "KeyboardInterrupt"]
+    );
+    // The interrupt left the variable of the first cell.
+    press(&input, ']');
+    press(&input, 'r');
+    until(&mut driver, |session| {
+        stage(session, 2).0 == CellExecState::Done
+    })
+    .await;
+    assert_eq!(printed(driver.session(), 2), ["42\n"]);
+
+    press(&input, '0');
+    press(&input, '0');
+    until(&mut driver, |session| {
+        session.screen().kernel == "restarting"
+    })
+    .await;
+    until(&mut driver, |session| session.screen().kernel == "idle").await;
+    for (index, left) in [(0, Vec::new()), (2, vec!["42\n"])] {
+        assert_eq!(stage(driver.session(), index).0, CellExecState::Done);
+        assert_eq!(printed(driver.session(), index), left);
+    }
+    // The new kernel has none of the variables.
+    press(&input, 'r');
+    until(&mut driver, |session| {
+        stage(session, 2) == (CellExecState::Error, Some(1))
+    })
+    .await;
+    assert_eq!(printed(driver.session(), 2), ["NameError"]);
+
+    press(&input, '[');
+    press(&input, 'r');
+    until(&mut driver, asleep).await;
+    press(&input, '0');
+    press(&input, '0');
+    until(&mut driver, |session| {
+        session.screen().kernel == "restarting"
+    })
+    .await;
+    until(&mut driver, |session| session.screen().kernel == "idle").await;
+    assert_eq!(stage(driver.session(), 1), (CellExecState::Idle, None));
+    assert_eq!(printed(driver.session(), 1), ["start\n"]);
 }
 
 /// Set for the child of [`real_kernel_is_gone_after_a_panic`], to the place
