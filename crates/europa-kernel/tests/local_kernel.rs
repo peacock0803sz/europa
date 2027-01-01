@@ -966,8 +966,9 @@ fn run_child(name: &str, env: &[(&str, &std::ffi::OsStr)]) {
         .output()
         .expect("runs the child");
     let printed = String::from_utf8_lossy(&output.stdout);
+    // A child may end the process itself, before the summary of the tests.
     assert!(
-        output.status.success() && printed.contains("1 passed"),
+        output.status.success() && printed.contains("running 1 test"),
         "{name} failed:\n{printed}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -1915,4 +1916,125 @@ async fn a_start_that_hangs_can_be_dropped() {
     assert!(!is_gone(pid), "the old kernel did not wait out its grace");
     drop(kernel);
     assert_dropped(&[pid], before);
+}
+
+/// Set for the child of [`nothing_is_left_behind`], to the state of the kernel
+/// and the way to end it, such as `stopping drop`.
+const LEFT_BEHIND: &str = "EUROPA_KERNEL_LEFT_BEHIND";
+
+/// A kernel in every state that is hard to stop, ended in every way, leaves
+/// neither a process nor a connection file.
+#[ignore]
+#[test]
+fn nothing_is_left_behind() {
+    for state in ["stopping", "starting", "frozen"] {
+        for ending in ["shutdown", "drop", "kill_all"] {
+            let case = format!("{state} {ending}");
+            let dir = tempfile::tempdir().expect("temp dir");
+            run_child(
+                "nothing_is_left_behind_child",
+                &[
+                    (LEFT_BEHIND, case.as_ref()),
+                    ("TMPDIR", dir.path().as_os_str()),
+                ],
+            );
+            let pids = std::fs::read_to_string(dir.path().join("pids")).expect("reads");
+            let pids: Vec<u32> = pids
+                .lines()
+                .map(|pid| pid.parse().expect("a pid"))
+                .collect();
+            assert!(!pids.is_empty(), "{case}: no kernel started");
+            let connection_files = || {
+                std::fs::read_dir(dir.path())
+                    .expect("lists")
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with("europa-kernel-"))
+                    .collect::<Vec<_>>()
+            };
+            let start = Instant::now();
+            while !pids.iter().all(|&pid| is_gone(pid)) || !connection_files().is_empty() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "{case}: {:?} alive, {:?} left",
+                    pids.iter()
+                        .filter(|&&pid| !is_gone(pid))
+                        .collect::<Vec<_>>(),
+                    connection_files()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_left_behind_child() {
+    let Some(case) = std::env::var_os(LEFT_BEHIND) else {
+        return;
+    };
+    let case = case.into_string().expect("a case");
+    let (state, ending) = case.split_once(' ').expect("a state and an ending");
+    let dir = std::env::temp_dir();
+    let (pids, slow) = (dir.join("pids"), dir.join("slow"));
+    // Every interpreter notes its pid, and one started once `slow` exists hangs.
+    let wrapper = script(
+        &dir,
+        "noting-python",
+        &format!(
+            "echo $$ >> '{}'\nif [ -e '{}' ]; then exec sleep 600; fi\nexec '{}' \"$@\"",
+            pids.display(),
+            slow.display(),
+            python().display()
+        ),
+    );
+    let mut launch = KernelLaunch::new(&wrapper, "python3");
+    launch.shutdown_grace = Duration::from_secs(5);
+    let kernel = spawn(launch).await;
+    let pid = kernel.process_id().expect("running");
+    match state {
+        "stopping" => {
+            let ready = dir.join("ready");
+            kernel
+                .execute(&format!(
+                    "import pathlib, signal, time\n\
+                     signal.signal(signal.SIGINT, signal.SIG_IGN)\n\
+                     pathlib.Path(r'{}').write_text('x')\n\
+                     time.sleep(60)",
+                    ready.display()
+                ))
+                .await
+                .expect("sends");
+            wait_for_file(&ready).await;
+            drop(kernel.restart());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        "starting" => {
+            std::fs::write(&slow, "").expect("writes");
+            drop(kernel.restart());
+            let start = Instant::now();
+            while std::fs::read_to_string(&pids)
+                .expect("reads")
+                .lines()
+                .count()
+                < 2
+            {
+                assert!(start.elapsed() < Duration::from_secs(10), "no new kernel");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        "frozen" => signal(pid, libc::SIGSTOP),
+        other => panic!("no state {other}"),
+    }
+    match ending {
+        "shutdown" => kernel.shutdown().await.expect("shutdown"),
+        "drop" => drop(kernel),
+        "kill_all" => {
+            kill_all_kernels();
+            // As the signal thread of a viewer, which ends the program at once.
+            std::process::exit(0);
+        }
+        other => panic!("no ending {other}"),
+    }
 }
