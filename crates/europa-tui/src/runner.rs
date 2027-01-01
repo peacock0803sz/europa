@@ -283,6 +283,7 @@ impl<B: Backend> Runner<B> {
                     before.abort();
                 }
             }
+            Effect::Restart { .. } | Effect::Cancel => todo!(),
             // The driver ends the loop on it and then stops the runner.
             Effect::Quit { .. } => {}
         }

@@ -35,6 +35,8 @@ pub(crate) enum Phase {
     Starting,
     /// A kernel runs.
     Ready,
+    /// The kernel is restarting.
+    Restarting,
     /// The kernel died.
     Dead,
 }
@@ -63,6 +65,9 @@ pub(crate) enum Msg {
     Kernel(KernelEvent),
     /// The time of [`Effect::Timer`] passed.
     Timer(Timer),
+    /// The restart of [`Effect::Restart`] failed. One that succeeds is told by
+    /// [`KernelEvent::Restarted`].
+    RestartFailed(KernelError),
 }
 
 /// What a passed time is for.
@@ -96,6 +101,15 @@ pub(crate) enum Effect {
     },
     /// Interrupt the running cell. Nothing answers it.
     Interrupt,
+    /// Restart the kernel, answered by [`Msg::RestartFailed`] when it fails.
+    Restart {
+        /// Interrupt the running cell first, as the kernel otherwise waits out
+        /// its grace to end.
+        interrupt: bool,
+    },
+    /// Give up the search, the start or the restart, and drop the kernel.
+    /// Nothing answers it.
+    Cancel,
     /// Send one [`Msg::Timer`] after `after`, in place of one asked for before
     /// with the same `timer`.
     Timer {
@@ -171,6 +185,8 @@ pub(crate) trait CellPainter {
 /// - While `interrupt_due` is set, `sending` is set too.
 /// - While `interrupted` is set, `phase` is `Ready`, a cell is running and
 ///   `sending` is not set.
+/// - While `silent` is set, `phase` is `Ready`.
+/// - While `phase` is `Restarting`, `python` is set and `held` is empty.
 /// - `held` is empty unless `sending` is set or `phase` is `Starting`.
 /// - `exec` is never built anew. A new one would let a new kernel replace the
 ///   displays that a dead one left.
@@ -195,6 +211,8 @@ pub(crate) struct Session {
     pub(crate) interrupt_due: bool,
     /// Whether an interrupt of the running cell was asked for.
     pub(crate) interrupted: bool,
+    /// Whether the kernel does not answer its heartbeat.
+    pub(crate) silent: bool,
     /// Kernel events put aside until the result of the start or of the send
     /// is known.
     pub(crate) held: VecDeque<KernelEvent>,
@@ -245,6 +263,7 @@ impl Session {
             pending: None,
             interrupt_due: false,
             interrupted: false,
+            silent: false,
             held: VecDeque::new(),
             changed,
             notice: None,
@@ -301,6 +320,7 @@ impl Session {
             Phase::Starting => "starting",
             Phase::Ready if self.exec.running().is_some() => "busy",
             Phase::Ready => "idle",
+            Phase::Restarting => todo!(),
             Phase::Dead => "dead",
         }
     }
@@ -374,6 +394,7 @@ impl Session {
             Phase::Ready => self.send_running(),
             // Sent once the kernel runs.
             Phase::Finding | Phase::Starting => Vec::new(),
+            Phase::Restarting => todo!(),
         }
     }
 
@@ -460,6 +481,7 @@ impl Session {
                 let cancelled = self.cancel_queue();
                 self.signal_running(cancelled)
             }
+            Phase::Restarting => todo!(),
             Phase::Off | Phase::Ready | Phase::Dead => {
                 // A message keeps the keys, and nothing waits behind it.
                 if self.message.is_none() {
@@ -731,6 +753,7 @@ pub(crate) fn update(
             }
             Vec::new()
         }
+        Msg::RestartFailed(_) => todo!(),
         Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) => Vec::new(),
     }
 }
