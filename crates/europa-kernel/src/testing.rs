@@ -221,9 +221,10 @@ pub(crate) async fn fake_kernel(options: FakeOptions) -> FakeKernel {
                     }
                     tokio::time::sleep(delay).await;
                     // Published before the reply, as ipykernel does with
-                    // `busy`, and long after the subscription of the client has
-                    // reached this socket. A handshake that ends on it leaves
-                    // its request unanswered.
+                    // `busy`. After a `delay`, the subscription of the client
+                    // has long reached this socket, so a handshake that ends on
+                    // this leaves its request unanswered. Without one, this can
+                    // be lost, and the handshake asks again.
                     if answered >= silent {
                         iopub
                             .send(into_zmq(encode(&status(&request, "busy"), KEY)))

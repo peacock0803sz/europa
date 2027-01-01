@@ -247,7 +247,7 @@ pub(crate) fn ping() -> zeromq::ZmqMessage {
 pub(crate) fn into_zmq(frames: Vec<Vec<u8>>) -> zeromq::ZmqMessage {
     use bytes::Bytes;
     let parts: Vec<Bytes> = frames.into_iter().map(Bytes::from).collect();
-    zeromq::ZmqMessage::try_from(parts).expect("handshake sends frames")
+    zeromq::ZmqMessage::try_from(parts).expect("a message has frames")
 }
 
 /// Unpack a socket message into frames.

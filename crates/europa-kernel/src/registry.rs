@@ -61,8 +61,9 @@ impl Registry {
     /// Only the mark is set when the lock is held elsewhere; the rest is best
     /// effort.
     pub(crate) fn kill_all(&self) {
-        // The mark comes before the list is read, and a probe reads it after
-        // registering, so a child cannot slip between the two unnoticed.
+        // The mark comes before the list is read, and a probe and a start of a
+        // kernel read it after registering, so a child cannot slip between the
+        // two unnoticed.
         self.stopped.store(true, Ordering::SeqCst);
         let live = match self.live.try_lock() {
             Ok(live) => live,

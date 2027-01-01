@@ -1017,8 +1017,8 @@ async fn unbounded_request_timeout() {
     let mut args = launch();
     args.request_timeout = Duration::MAX;
     let kernel = spawn(args).await;
-    // Requests have no deadline here, so bound them in the test to fail
-    // rather than hang if a reply is lost.
+    // `kernel_info` has no deadline here, so bound it in the test to fail
+    // rather than hang if a reply is lost. An interrupt has one of its own.
     let bounded = Duration::from_secs(30);
     tokio::time::timeout(bounded, kernel.kernel_info())
         .await

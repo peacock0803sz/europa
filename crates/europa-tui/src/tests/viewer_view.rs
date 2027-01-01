@@ -956,8 +956,6 @@ fn the_data_of_a_kitty_image_is_in_its_first_frame() {
     }
 }
 
-/// The list decides when the screen is cleared of Sixel and iTerm2 images, so
-/// it has to name the cells that the drawing gives to them.
 #[test]
 fn an_interrupted_cell_snapshot() {
     let source = "print('start')\nwhile True:\n    time.sleep(1)";
@@ -1050,6 +1048,8 @@ fn a_restarted_session_snapshot() {
     insta::assert_snapshot!("restarted", common::session_frame(&session));
 }
 
+/// The list decides when the screen is cleared of Sixel and iTerm2 images, so
+/// it has to name the cells that the drawing gives to them.
 #[test]
 fn placements_are_the_cells_that_images_are_drawn_in() {
     let lines = common::stream("stdout", &"line\n".repeat(4));

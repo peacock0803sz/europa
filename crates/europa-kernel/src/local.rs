@@ -1843,10 +1843,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let (python, mark) = marking_python(temp.path());
         registry.kill_all();
-        let mut launch = KernelLaunch::new(&python, "python3");
-        // A start that ran would otherwise wait out its handshake.
-        launch.handshake_timeout = Duration::from_secs(2);
-        launch.port_retries = 0;
+        let launch = KernelLaunch::new(&python, "python3");
         let started = start_in(&launch, &SharedCurrent::default(), &registry, || {}).await;
         assert!(started.is_err(), "started a kernel");
         assert!(!mark.exists(), "a child was started");
@@ -1868,6 +1865,7 @@ mod tests {
         std::fs::write(&python, body).expect("writes");
         set_mode(&python, 0o755);
         let mut launch = KernelLaunch::new(&python, "python3");
+        // A start that went on would otherwise wait out its handshakes.
         launch.handshake_timeout = Duration::from_secs(2);
         launch.port_retries = 0;
         let current = SharedCurrent::default();
