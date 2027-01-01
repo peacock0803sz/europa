@@ -115,7 +115,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         &mut painter,
     );
     let (mut driver, input) = Driver::new(session, Arc::new(LocalBackend::new(path)), images);
-    watch(input, signals);
+    watch_terminal(input.clone());
+    watch_signals(input, signals);
     let end = runtime.block_on(run_loop(&mut terminal, &mut driver));
     // `ratatui::restore` prints a failure to standard error, which panics when
     // the window was closed, and the program would abort.
@@ -156,23 +157,27 @@ fn signalled(number: i32) -> ExitCode {
     ExitCode::from((128 + number) as u8)
 }
 
-/// Send what the terminal and the signals report to the loop, each from a
-/// thread of its own because both block while waiting.
-fn watch(input: UnboundedSender<Event>, mut signals: Signals) {
-    let keys = input.clone();
+/// Send what the terminal reports to the loop, from a thread of its own
+/// because reading blocks.
+fn watch_terminal(input: UnboundedSender<Event>) {
     std::thread::spawn(move || loop {
         match event::read() {
             Ok(event) => {
-                if keys.send(Event::Terminal(event)).is_err() {
+                if input.send(Event::Terminal(event)).is_err() {
                     break;
                 }
             }
             Err(error) => {
-                let _ = keys.send(Event::InputFailed(error));
+                let _ = input.send(Event::InputFailed(error));
                 break;
             }
         }
     });
+}
+
+/// Kill the kernels on a signal and tell the loop, from a thread of its own
+/// because waiting blocks.
+pub(crate) fn watch_signals(input: UnboundedSender<Event>, mut signals: Signals) {
     std::thread::spawn(move || {
         for signal in signals.forever() {
             // Killed from here, because the loop may be busy drawing.
