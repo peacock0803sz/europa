@@ -1252,6 +1252,8 @@ fn to_frames(message: zeromq::ZmqMessage) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::StderrTail;
+    use crate::testing::{fake_kernel, FakeKernel, FakeOptions, KEY};
 
     #[test]
     fn tells_missing_ipykernel_apart() {
@@ -1374,6 +1376,127 @@ mod tests {
     fn kernel_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<LocalKernel>();
+    }
+
+    /// A kernel whose sockets are those of `fake` and whose child runs `script`
+    /// in `/bin/sh`, behind the same window as a real one.
+    struct Faked {
+        kernel: LocalKernel,
+        events: std::sync::mpsc::Receiver<KernelEvent>,
+        stderr: Arc<Mutex<StderrTail>>,
+    }
+
+    /// Make a [`Faked`] kernel, once its script printed `ready`.
+    async fn faked(fake: &FakeKernel, script: &str, launch: KernelLaunch) -> Faked {
+        let mut watched = crate::process::spawn_command(
+            std::path::Path::new("/bin/sh"),
+            &[std::ffi::OsStr::new("-c"), std::ffi::OsStr::new(script)],
+            None,
+        )
+        .expect("spawns");
+        let key = String::from_utf8(KEY.to_vec()).expect("a text key");
+        let conn =
+            ConnectionFile::create(fake.ports, key.clone(), "python3").expect("writes the file");
+        let session = new_id();
+        let (sockets, info) = handshake(
+            &fake.ports,
+            key.as_bytes(),
+            &session,
+            &mut watched,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("shakes hands");
+        let current = Arc::new(Mutex::new(Some(Current {
+            pid: watched.pid,
+            path: conn.path().to_path_buf(),
+            exited: watched.exited.clone(),
+        })));
+        let stderr = Arc::clone(&watched.stderr);
+        let started = Started {
+            sockets,
+            watched,
+            conn,
+            key: key.into_bytes(),
+            session,
+            info,
+        };
+        let (mut kernel, _) = LocalKernel::own(launch, current, started);
+        let events = kernel.messages().expect("the events");
+        let faked = Faked {
+            kernel,
+            events,
+            stderr,
+        };
+        printed(&faked.stderr, "ready", 1).await;
+        faked
+    }
+
+    /// A child that runs until it is killed, and exits with 7 on an interrupt.
+    const EXITS_ON_INT: &str = "trap 'exit 7' INT; echo ready >&2; while :; do sleep 0.1; done";
+
+    /// Launch arguments of a [`Faked`] kernel, which starts nothing itself.
+    fn fake_launch() -> KernelLaunch {
+        KernelLaunch::new("/nonexistent-europa-python", "python3")
+    }
+
+    /// How many lines of `stderr` read `line`.
+    fn count(stderr: &Mutex<StderrTail>, line: &str) -> usize {
+        let tail = stderr.lock().expect("unpoisoned").tail();
+        tail.lines().filter(|read| *read == line).count()
+    }
+
+    /// Wait until `stderr` holds `line` at least `times` times.
+    async fn printed(stderr: &Mutex<StderrTail>, line: &str, times: usize) {
+        let start = Instant::now();
+        while count(stderr, line) < times {
+            assert!(start.elapsed() < Duration::from_secs(5), "no {line:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The events that arrive within `wait`, without the status ones.
+    fn heard(events: &std::sync::mpsc::Receiver<KernelEvent>, wait: Duration) -> Vec<KernelEvent> {
+        let deadline = std::time::Instant::now() + wait;
+        let mut heard = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match events.recv_timeout(left) {
+                Ok(KernelEvent::Status { .. }) => {}
+                Ok(event) => heard.push(event),
+                Err(_) => return heard,
+            }
+        }
+    }
+
+    #[test]
+    fn an_ended_generation_is_not_heard() {
+        let (events, received) = std::sync::mpsc::channel();
+        let (inbound, _inbound_rx) = mpsc::unbounded_channel();
+        let current = Arc::new(Mutex::new(None));
+        let mut owner = Owner::new(fake_launch(), current, events, inbound);
+        owner.generation = 1;
+        route(&mut owner, Inbound::Beat(0, false));
+        assert!(received.try_recv().is_err(), "an old generation was heard");
+        route(&mut owner, Inbound::Beat(1, false));
+        assert_eq!(received.try_recv(), Ok(KernelEvent::Unresponsive));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dying_kernel_is_not_reported_as_silent() {
+        let fake = fake_kernel(FakeOptions::new()).await;
+        let mut launch = fake_launch();
+        launch.heartbeat_timeout = Duration::from_millis(300);
+        let faked = faked(&fake, EXITS_ON_INT, launch).await;
+        let pid = faked.kernel.process_id().expect("running");
+        // The heartbeat can fail before the exit of the child is seen.
+        signal_group(pid, libc::SIGKILL);
+        fake.drop_heartbeat();
+        let heard = heard(&faked.events, Duration::from_millis(1500));
+        assert!(
+            matches!(heard.as_slice(), [KernelEvent::Died { .. }]),
+            "{heard:?}"
+        );
     }
 
     #[tokio::test]
