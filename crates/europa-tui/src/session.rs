@@ -11,8 +11,8 @@ use std::time::Duration;
 use europa_core::{
     abandon_run, apply_iopub, begin_run, kernel_died_message, Cell, CellExecState, CellPixels,
     Discovery, DiscoveryError, ExecEvent, ExecState, KernelError, KernelEvent, KernelLaunch, MsgId,
-    Notebook, PythonSource, Rejection, RenderOptions, RenderedCell, SourceLanguage, SpawnError,
-    WarningReason,
+    Notebook, PythonSource, Rejection, RenderOptions, RenderedCell, ReplyStatus, SourceLanguage,
+    SpawnError, WarningReason,
 };
 
 use crate::config::ConfigError;
@@ -474,8 +474,13 @@ impl Session {
     /// taken off the queue.
     fn signal_running(&mut self, cancelled: usize) -> Vec<Effect> {
         self.interrupted = true;
-        let sent = notice::INTERRUPT_SENT;
-        notice::tell(&mut self.notice, NoticeKind::Interrupt, sent, cancelled);
+        let kind = NoticeKind::Interrupt;
+        // A run that went idle has nothing left to interrupt.
+        if self.exec.unanswered().is_some() {
+            notice::tell(&mut self.notice, kind, notice::WAITING, cancelled);
+            return vec![await_reply()];
+        }
+        notice::tell(&mut self.notice, kind, notice::INTERRUPT_SENT, cancelled);
         vec![
             Effect::Interrupt,
             Effect::Timer {
@@ -525,6 +530,8 @@ impl Session {
                 }
                 if applied.effect.is_some() {
                     self.send_running()
+                } else if self.interrupted && self.exec.unanswered().is_some() {
+                    vec![await_reply()]
                 } else {
                     Vec::new()
                 }
@@ -575,6 +582,14 @@ fn skipped_venv(found: &Discovery) -> Option<String> {
         report.source,
         found.python.display()
     ))
+}
+
+/// Wait for the reply of an interrupted run that went idle.
+fn await_reply() -> Effect {
+    Effect::Timer {
+        timer: Timer::NoReply,
+        after: NO_REPLY_AFTER,
+    }
 }
 
 /// Whether a cell holds code to run.
@@ -699,7 +714,23 @@ pub(crate) fn update(
             }
             Vec::new()
         }
-        Msg::Timer(Timer::NoReply) => todo!(),
+        Msg::Timer(Timer::NoReply) => {
+            let unanswered = session.exec.unanswered().cloned();
+            if let Some(parent) = unanswered.filter(|_| session.interrupted) {
+                // ipykernel sends no reply for a run that an interrupt hit
+                // while it prepared or cleaned up the cell, so the run ends here
+                // and a reply that comes after all changes nothing.
+                let applied = session.exec.apply(ExecEvent::Reply {
+                    parent,
+                    status: ReplyStatus::Aborted,
+                });
+                session.interrupted = false;
+                let cancelled = applied.cancelled.len();
+                let kind = NoticeKind::Plain;
+                notice::tell(&mut session.notice, kind, notice::NO_RESULT, cancelled);
+            }
+            Vec::new()
+        }
         Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) => Vec::new(),
     }
 }

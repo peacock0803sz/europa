@@ -36,6 +36,10 @@ impl Notice {
 
 /// An interrupt was asked for.
 pub(crate) const INTERRUPT_SENT: &str = "Interrupt sent.";
+/// The kernel went idle, and the reply of the interrupted run is awaited.
+pub(crate) const WAITING: &str = "Waiting for the result of the cell.";
+/// That reply never came.
+pub(crate) const NO_RESULT: &str = "The kernel ended the cell without a result.";
 /// An interrupted cell runs on after a while.
 pub(crate) const STILL_RUNNING: &str = "Still running. Ctrl-C interrupts again.";
 /// An interrupt was asked for while nothing runs.

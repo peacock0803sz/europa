@@ -1411,6 +1411,117 @@ fn a_time_that_passes_for_nothing_changes_nothing() {
     assert_eq!(session.phase, Phase::Dead);
 }
 
+/// The wait for a reply that trails the idle status of an interrupted run.
+const AWAIT_REPLY: Effect = Effect::Timer {
+    timer: Timer::NoReply,
+    after: Duration::from_secs(1),
+};
+
+const NO_RESULT: &str = "The kernel ended the cell without a result.";
+
+#[test]
+fn a_run_that_ends_without_a_reply_fails_after_a_grace_period() {
+    let no_reply = Msg::Timer(Timer::NoReply);
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let input = IopubMsg::ExecuteInput {
+        parent: MsgId::new("m1"),
+        execution_count: 3,
+    };
+    for msg in [
+        Msg::Kernel(KernelEvent::Iopub(input)),
+        common::kernel_stream("m1", "partial\n"),
+    ] {
+        let _ = update(&mut session, msg, &mut painter);
+    }
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let effects = update(&mut session, common::idle("m1"), &mut painter);
+    assert_eq!(effects, [AWAIT_REPLY]);
+    assert_eq!(state(&session, 0), CellExecState::Running);
+
+    assert_eq!(update(&mut session, no_reply.clone(), &mut painter), []);
+    assert_eq!(state(&session, 0), CellExecState::Error);
+    assert_eq!(session.screen().kernel, "idle");
+    assert_eq!(notice(&session), Some(NO_RESULT));
+    assert_eq!(result(&session, 0), (1, Some(3)));
+    // A reply that comes after all changes nothing.
+    let late = common::reply("m1", ReplyStatus::Ok);
+    assert_eq!(update(&mut session, late, &mut painter), []);
+    assert_eq!(state(&session, 0), CellExecState::Error);
+    assert_eq!(run(&mut session, &mut painter), [execute("a")]);
+}
+
+#[test]
+fn a_run_without_a_reply_says_how_many_cells_were_not_run() {
+    let no_reply = Msg::Timer(Timer::NoReply);
+    let (mut session, mut painter) = two_waiting();
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let _ = update(&mut session, common::idle("m1"), &mut painter);
+    let _ = update(&mut session, no_reply.clone(), &mut painter);
+    let told = format!("{NO_RESULT} 2 queued cell(s) not run.");
+    assert_eq!(notice(&session), Some(told.as_str()));
+
+    // A cell asked for after the interrupt is cancelled with the run.
+    let (mut session, mut painter) = running(code(&["a", "b"]), 40);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let _ = update(&mut session, common::idle("m1"), &mut painter);
+    let _ = update(&mut session, no_reply, &mut painter);
+    assert_eq!(state(&session, 1), CellExecState::Idle);
+    let told = format!("{NO_RESULT} 1 queued cell(s) not run.");
+    assert_eq!(notice(&session), Some(told.as_str()));
+}
+
+#[test]
+fn a_reply_that_arrives_in_time_decides_the_result() {
+    let no_reply = Msg::Timer(Timer::NoReply);
+    for reply_first in [true, false] {
+        let (mut session, mut painter) = running(code(&["a"]), 40);
+        let _ = common::ctrl_c(&mut session, &mut painter);
+        let reply = common::reply("m1", ReplyStatus::Ok);
+        let (first, second) = if reply_first {
+            (reply, common::idle("m1"))
+        } else {
+            (common::idle("m1"), reply)
+        };
+        let _ = update(&mut session, first, &mut painter);
+        let _ = update(&mut session, second, &mut painter);
+        assert_eq!(update(&mut session, no_reply.clone(), &mut painter), []);
+        assert_eq!(state(&session, 0), CellExecState::Done);
+        assert_eq!(notice(&session), None);
+    }
+}
+
+#[test]
+fn interrupting_an_idle_run_only_waits_for_its_reply() {
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    assert_eq!(update(&mut session, common::idle("m1"), &mut painter), []);
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), [AWAIT_REPLY]);
+    let waiting = "Waiting for the result of the cell.";
+    assert_eq!(notice(&session), Some(waiting));
+
+    // The same when the idle status came before the result of the send.
+    let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let _ = update(&mut session, common::idle("m1"), &mut painter);
+    let effects = update(&mut session, common::sent("m1"), &mut painter);
+    assert_eq!(effects, [AWAIT_REPLY]);
+    let told = format!("{waiting} 1 queued cell(s) not run.");
+    assert_eq!(notice(&session), Some(told.as_str()));
+}
+
+#[test]
+fn an_idle_run_that_was_not_interrupted_waits_on() {
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    assert_eq!(update(&mut session, common::idle("m1"), &mut painter), []);
+    let no_reply = Msg::Timer(Timer::NoReply);
+    assert_eq!(update(&mut session, no_reply, &mut painter), []);
+    assert_eq!(state(&session, 0), CellExecState::Running);
+}
+
 /// A run through every branch of the session, from moves to quitting.
 fn scenario() -> Vec<Msg> {
     let key = |code: KeyCode| {
