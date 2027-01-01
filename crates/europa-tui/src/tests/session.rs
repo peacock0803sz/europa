@@ -15,6 +15,7 @@ use crate::message::Message;
 use crate::notice::Notice;
 use crate::session::{update, Effect, FindError, Msg, Phase, Session, Timer};
 use crate::tests::common::{self, TestPainter};
+use crate::tests::scripted;
 use crate::viewer::{Key, Position};
 
 /// A notebook of code cells with these sources.
@@ -1559,6 +1560,334 @@ fn an_idle_run_that_was_not_interrupted_waits_on() {
     let no_reply = Msg::Timer(Timer::NoReply);
     assert_eq!(update(&mut session, no_reply, &mut painter), []);
     assert_eq!(state(&session, 0), CellExecState::Running);
+}
+
+/// Press `00`.
+fn restart_keys(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
+    common::press_twice(session, painter, '0')
+}
+
+fn restarted() -> Msg {
+    Msg::Kernel(KernelEvent::Restarted {
+        info: scripted::info(),
+    })
+}
+
+fn spawn_error() -> SpawnError {
+    SpawnError {
+        kind: SpawnErrorKind::IpykernelMissing,
+        python: "/proj/.venv/bin/python".into(),
+        stderr_tail: String::new(),
+    }
+}
+
+fn restart_failed() -> Msg {
+    Msg::RestartFailed(KernelError::Spawn(spawn_error()))
+}
+
+const RESTARTED: &str = "The kernel restarted, and its variables are gone.";
+const STILL_STARTING: Option<&str> = Some("The kernel is still starting. Ctrl-C stops it.");
+
+#[test]
+fn a_restart_without_a_kernel_starts_one_and_runs_nothing() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    assert_eq!(restart_keys(&mut session, &mut painter), [Effect::Find]);
+    assert_eq!(session.screen().kernel, "finding python");
+    let start = update(&mut session, common::found(), &mut painter);
+    assert!(matches!(start[..], [Effect::Start(_)]), "{start:?}");
+    assert_eq!(update(&mut session, common::started(), &mut painter), []);
+    assert_eq!(session.screen().kernel, "idle");
+    assert_eq!(notice(&session), None);
+    assert_eq!(state(&session, 0), CellExecState::Idle);
+
+    // Once a Python was found, it is started without a search.
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = run(&mut session, &mut painter);
+    let start = update(&mut session, common::found(), &mut painter);
+    let failed = Msg::Started(Err(spawn_error()));
+    let _ = update(&mut session, failed.clone(), &mut painter);
+    close(&mut session, &mut painter);
+    assert_eq!(restart_keys(&mut session, &mut painter), start);
+    assert_eq!(update(&mut session, failed, &mut painter), []);
+    assert_eq!(session.phase, Phase::Off);
+    assert_eq!(text(&session), spawn_error().to_string());
+
+    // A death during the start is told after it.
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = restart_keys(&mut session, &mut painter);
+    let _ = update(&mut session, common::found(), &mut painter);
+    assert_eq!(update(&mut session, common::died(), &mut painter), []);
+    assert_eq!(update(&mut session, common::started(), &mut painter), []);
+    assert_eq!(session.phase, Phase::Dead);
+    assert!(text(&session).starts_with("The kernel died"));
+}
+
+#[test]
+fn a_restart_asks_the_kernel_to_interrupt_a_running_cell() {
+    // Idle.
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let done = common::reply("m1", ReplyStatus::Ok);
+    let _ = update(&mut session, done, &mut painter);
+    let effects = restart_keys(&mut session, &mut painter);
+    assert_eq!(effects, [Effect::Restart { interrupt: false }]);
+    assert_eq!(session.screen().kernel, "restarting");
+    assert_eq!(notice(&session), None);
+    assert_eq!(update(&mut session, restarted(), &mut painter), []);
+    assert_eq!(session.screen().kernel, "idle");
+    assert_eq!(notice(&session), Some(RESTARTED));
+
+    // Busy, and busy before the result of the send.
+    for send_ended in [true, false] {
+        let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+        let _ = common::until_execute(&mut session, &mut painter);
+        if send_ended {
+            let _ = update(&mut session, common::sent("m1"), &mut painter);
+        }
+        let effects = restart_keys(&mut session, &mut painter);
+        let interrupted = Effect::Restart { interrupt: true };
+        assert_eq!(effects, [interrupted], "sent: {send_ended}");
+        assert_eq!(session.screen().kernel, "restarting");
+    }
+
+    // Dead.
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let _ = update(&mut session, common::died(), &mut painter);
+    close(&mut session, &mut painter);
+    let effects = restart_keys(&mut session, &mut painter);
+    assert_eq!(effects, [Effect::Restart { interrupt: false }]);
+}
+
+#[test]
+fn a_restart_while_a_kernel_starts_only_says_so() {
+    // Finding, starting and restarting.
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = run(&mut session, &mut painter);
+    assert_eq!(restart_keys(&mut session, &mut painter), []);
+    assert_eq!(notice(&session), STILL_STARTING);
+    let _ = update(&mut session, common::found(), &mut painter);
+    assert_eq!(restart_keys(&mut session, &mut painter), []);
+    assert_eq!(notice(&session), STILL_STARTING);
+    assert_eq!(state(&session, 0), CellExecState::Running);
+
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let _ = restart_keys(&mut session, &mut painter);
+    assert_eq!(restart_keys(&mut session, &mut painter), []);
+    assert_eq!(notice(&session), STILL_STARTING);
+    assert_eq!(session.screen().kernel, "restarting");
+
+    let julia = with_metadata(
+        r#"{"language_info":{"name":"julia"}}"#,
+        &[common::code_cell("a", None, &[])],
+    );
+    let (mut session, mut painter) = common::session(julia, 80, 40);
+    assert_eq!(restart_keys(&mut session, &mut painter), []);
+    assert_eq!(notice(&session), Some("Europa runs Python notebooks only."));
+}
+
+#[test]
+fn zeros_pair_only_with_each_other() {
+    let (mut session, mut painter) = running(common::large_notebook(10), 40);
+    next(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    let view = (session.viewer.selected, session.viewer.position);
+    // `0`, `i`, `0` and `00` behind a message do nothing.
+    press(&mut session, &mut painter, KeyCode::Char('0'));
+    press(&mut session, &mut painter, KeyCode::Char('i'));
+    press(&mut session, &mut painter, KeyCode::Char('0'));
+    session.message = Some(Message::new("m".to_owned(), 80, 40));
+    press(&mut session, &mut painter, KeyCode::Char('0'));
+    press(&mut session, &mut painter, KeyCode::Char('0'));
+    assert_eq!(session.phase, Phase::Ready);
+    close(&mut session, &mut painter);
+    // `i`, `0`, `0` restarts.
+    press(&mut session, &mut painter, KeyCode::Char('i'));
+    let effects = restart_keys(&mut session, &mut painter);
+    assert_eq!(effects, [Effect::Restart { interrupt: true }]);
+    assert_eq!((session.viewer.selected, session.viewer.position), view);
+}
+
+#[test]
+fn a_restart_keeps_results_and_empties_the_number_of_the_running_cell() {
+    let notebook = common::notebook(&[
+        common::code_cell("a", None, &[]),
+        common::code_cell("b", None, &[]),
+        common::code_cell("c", None, &[]),
+        common::code_cell("d", Some(9), &[common::stream("stdout", "old\n")]),
+    ]);
+    let (mut session, mut painter) = common::session(notebook, 80, 40);
+    let input = |parent: &str, count| {
+        Msg::Kernel(KernelEvent::Iopub(IopubMsg::ExecuteInput {
+            parent: MsgId::new(parent),
+            execution_count: count,
+        }))
+    };
+    let _ = common::until_execute(&mut session, &mut painter);
+    for msg in [
+        common::sent("m1"),
+        input("m1", 1),
+        common::kernel_stream("m1", "one\n"),
+        common::reply("m1", ReplyStatus::Ok),
+    ] {
+        let _ = update(&mut session, msg, &mut painter);
+    }
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    for msg in [
+        common::sent("m2"),
+        input("m2", 2),
+        common::reply("m2", ReplyStatus::Error),
+    ] {
+        let _ = update(&mut session, msg, &mut painter);
+    }
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    for msg in [
+        common::sent("m3"),
+        input("m3", 3),
+        common::kernel_stream("m3", "partial\n"),
+    ] {
+        let _ = update(&mut session, msg, &mut painter);
+    }
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let _ = settled(&mut session, &mut painter);
+
+    let effects = restart_keys(&mut session, &mut painter);
+    assert_eq!(effects, [Effect::Restart { interrupt: true }]);
+    let states: Vec<_> = (0..4).map(|index| state(&session, index)).collect();
+    assert_eq!(
+        states,
+        [
+            CellExecState::Done,
+            CellExecState::Error,
+            CellExecState::Idle,
+            CellExecState::Idle
+        ]
+    );
+    assert_eq!(result(&session, 0), (1, Some(1)));
+    assert_eq!(result(&session, 1), (0, Some(2)));
+    assert_eq!(result(&session, 2), (1, None));
+    assert_eq!(result(&session, 3), (1, Some(9)));
+    assert_eq!(settled(&mut session, &mut painter), [2, 3]);
+
+    // A cell whose send is awaited keeps the result of its last run.
+    let (mut session, mut painter) = common::session(one_ran_before(), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = restart_keys(&mut session, &mut painter);
+    assert_eq!(state(&session, 0), CellExecState::Idle);
+    assert_eq!(result(&session, 0), (1, Some(3)));
+}
+
+#[test]
+fn runs_asked_for_during_a_restart_follow_it() {
+    let (mut session, mut painter) = running(code(&["a", "b", "c", "d"]), 40);
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let _ = restart_keys(&mut session, &mut painter);
+    for _ in 0..2 {
+        next(&mut session, &mut painter);
+        assert_eq!(run(&mut session, &mut painter), []);
+    }
+    let states: Vec<_> = (0..4).map(|index| state(&session, index)).collect();
+    assert_eq!(
+        states,
+        [
+            CellExecState::Idle,
+            CellExecState::Idle,
+            CellExecState::Running,
+            CellExecState::Queued
+        ]
+    );
+    assert_eq!(
+        update(&mut session, restarted(), &mut painter),
+        [execute("c")]
+    );
+    let effects = finish(&mut session, &mut painter, "m2", ReplyStatus::Ok);
+    assert_eq!(effects, [execute("d")]);
+}
+
+#[test]
+fn a_restart_that_fails_leaves_the_kernel_dead() {
+    for restart_next in [false, true] {
+        let (mut session, mut painter) = running(code(&["a", "b"]), 40);
+        let _ = restart_keys(&mut session, &mut painter);
+        next(&mut session, &mut painter);
+        let _ = run(&mut session, &mut painter);
+        assert_eq!(update(&mut session, restart_failed(), &mut painter), []);
+        assert_eq!(session.phase, Phase::Dead);
+        assert_eq!(text(&session), spawn_error().to_string());
+        assert_eq!(state(&session, 1), CellExecState::Idle);
+        close(&mut session, &mut painter);
+        if restart_next {
+            let effects = restart_keys(&mut session, &mut painter);
+            assert_eq!(effects, [Effect::Restart { interrupt: false }]);
+        } else {
+            let effects = run(&mut session, &mut painter);
+            assert!(matches!(effects[..], [Effect::Start(_)]), "{effects:?}");
+        }
+    }
+}
+
+#[test]
+fn what_the_old_kernel_still_says_is_dropped() {
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let shown = IopubMsg::DisplayData {
+        parent: MsgId::new("m1"),
+        data: bundle("before"),
+        metadata: JsonMap::new(),
+        display_id: Some("p".to_owned()),
+    };
+    let _ = update(
+        &mut session,
+        Msg::Kernel(KernelEvent::Iopub(shown)),
+        &mut painter,
+    );
+    let _ = restart_keys(&mut session, &mut painter);
+    let stale = [
+        common::kernel_stream("m1", "late\n"),
+        common::reply("m1", ReplyStatus::Ok),
+        common::died(),
+        Msg::Kernel(KernelEvent::Unresponsive),
+        Msg::Kernel(KernelEvent::Warning {
+            reason: WarningReason::BadSignature,
+            msg_type: None,
+            detail: String::new(),
+        }),
+    ];
+    let unchanged = |session: &Session| {
+        assert_eq!(state(session, 0), CellExecState::Idle);
+        assert_eq!(result(session, 0), (1, None));
+        assert_eq!(notice(session), None);
+    };
+    for msg in stale.clone() {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+        assert_eq!(session.phase, Phase::Restarting);
+        assert!(session.message.is_none());
+        unchanged(&session);
+    }
+    let _ = update(&mut session, restart_failed(), &mut painter);
+    close(&mut session, &mut painter);
+    for msg in stale {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+        assert_eq!(session.phase, Phase::Dead);
+        assert!(session.message.is_none());
+        unchanged(&session);
+    }
+
+    // A display of the old kernel is not replaced by the new one.
+    let _ = restart_keys(&mut session, &mut painter);
+    let _ = update(&mut session, restarted(), &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let _ = update(&mut session, common::sent("m2"), &mut painter);
+    let replaced = IopubMsg::UpdateDisplayData {
+        parent: MsgId::new("m2"),
+        data: bundle("after"),
+        metadata: JsonMap::new(),
+        display_id: "p".to_owned(),
+    };
+    let replaced = Msg::Kernel(KernelEvent::Iopub(replaced));
+    assert_eq!(update(&mut session, replaced, &mut painter), []);
+    assert!(!saved(&session).contains("after"));
 }
 
 /// A run through every branch of the session, from moves to quitting.

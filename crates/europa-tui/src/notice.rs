@@ -36,6 +36,8 @@ impl Notice {
     }
 }
 
+/// A run or a restart was asked for in a notebook of another language.
+pub(crate) const PYTHON_ONLY: &str = "Europa runs Python notebooks only.";
 /// An interrupt was asked for.
 pub(crate) const INTERRUPT_SENT: &str = "Interrupt sent.";
 /// The kernel went idle, and the reply of the interrupted run is awaited.
@@ -46,6 +48,10 @@ pub(crate) const NO_RESULT: &str = "The kernel ended the cell without a result."
 pub(crate) const STILL_RUNNING: &str = "Still running. Ctrl-C interrupts again.";
 /// An interrupt was asked for while nothing runs.
 pub(crate) const NOTHING_RUNS: &str = "No cell is running. Press q to quit.";
+/// A restart was asked for while a kernel already starts.
+pub(crate) const STILL_STARTING: &str = "The kernel is still starting. Ctrl-C stops it.";
+/// A restart ended.
+pub(crate) const RESTARTED: &str = "The kernel restarted, and its variables are gone.";
 
 /// The words for `count` cells that an interrupt took off the queue.
 pub(crate) fn not_run(count: usize) -> String {

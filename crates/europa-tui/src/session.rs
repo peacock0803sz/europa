@@ -205,7 +205,7 @@ pub(crate) struct Session {
     pub(crate) notebook_dir: PathBuf,
     /// Whether the result of a send is awaited.
     pub(crate) sending: bool,
-    /// The first of two presses that interrupt, `i`.
+    /// The first of two presses that interrupt, `i`, or restart, `0`.
     pub(crate) pending: Option<Key>,
     /// Whether to interrupt the cell once the result of its send is known.
     pub(crate) interrupt_due: bool,
@@ -320,7 +320,7 @@ impl Session {
             Phase::Starting => "starting",
             Phase::Ready if self.exec.running().is_some() => "busy",
             Phase::Ready => "idle",
-            Phase::Restarting => todo!(),
+            Phase::Restarting => "restarting",
             Phase::Dead => "dead",
         }
     }
@@ -340,7 +340,7 @@ impl Session {
     /// why none can run.
     fn run(&mut self, all: bool) -> Vec<Effect> {
         if self.notebook.source_language() != SourceLanguage::Python {
-            return self.refuse("Europa runs Python notebooks only.");
+            return self.refuse(notice::PYTHON_ONLY);
         }
         let selected = self.viewer.selected;
         let ids: Vec<String> = self
@@ -381,21 +381,55 @@ impl Session {
     /// See to the cell that just became the running one.
     fn promoted(&mut self) -> Vec<Effect> {
         match self.phase {
-            Phase::Off | Phase::Dead => match self.launch() {
-                Some(launch) => {
-                    self.phase = Phase::Starting;
-                    vec![Effect::Start(launch)]
-                }
-                None => {
-                    self.phase = Phase::Finding;
-                    vec![Effect::Find]
-                }
-            },
+            Phase::Off | Phase::Dead => self.start_kernel(),
             Phase::Ready => self.send_running(),
             // Sent once the kernel runs.
-            Phase::Finding | Phase::Starting => Vec::new(),
-            Phase::Restarting => todo!(),
+            Phase::Finding | Phase::Starting | Phase::Restarting => Vec::new(),
         }
+    }
+
+    /// Start a kernel, looking for a Python first unless one was found.
+    fn start_kernel(&mut self) -> Vec<Effect> {
+        match self.launch() {
+            Some(launch) => {
+                self.phase = Phase::Starting;
+                vec![Effect::Start(launch)]
+            }
+            None => {
+                self.phase = Phase::Finding;
+                vec![Effect::Find]
+            }
+        }
+    }
+
+    /// Restart the kernel that runs or died, start one when none was started,
+    /// or say that one is starting.
+    fn restart(&mut self) -> Vec<Effect> {
+        if self.notebook.source_language() != SourceLanguage::Python {
+            return self.refuse(notice::PYTHON_ONLY);
+        }
+        match self.phase {
+            Phase::Off => self.start_kernel(),
+            Phase::Ready | Phase::Dead => {
+                // Asked before the reset, which forgets the running cell.
+                let interrupt = self.exec.running().is_some();
+                self.reset();
+                self.held.clear();
+                self.phase = Phase::Restarting;
+                vec![Effect::Restart { interrupt }]
+            }
+            Phase::Finding | Phase::Starting | Phase::Restarting => {
+                self.refuse(notice::STILL_STARTING)
+            }
+        }
+    }
+
+    /// The new kernel runs: send what was asked for during the restart.
+    fn restarted(&mut self) -> Vec<Effect> {
+        self.phase = Phase::Ready;
+        let restarted = notice::RESTARTED;
+        notice::tell(&mut self.notice, NoticeKind::Plain, restarted, 0);
+        self.send_running()
     }
 
     /// How to start a kernel with the Python found, if one was found.
@@ -456,7 +490,7 @@ impl Session {
     fn interrupt(&mut self) -> Vec<Effect> {
         match self.phase {
             // The start goes on; only its cells are taken back.
-            Phase::Finding | Phase::Starting => {
+            Phase::Finding | Phase::Starting | Phase::Restarting => {
                 let cancelled =
                     self.exec.queue().count() + usize::from(self.exec.running().is_some());
                 self.reset();
@@ -481,7 +515,6 @@ impl Session {
                 let cancelled = self.cancel_queue();
                 self.signal_running(cancelled)
             }
-            Phase::Restarting => todo!(),
             Phase::Off | Phase::Ready | Phase::Dead => {
                 // A message keeps the keys, and nothing waits behind it.
                 if self.message.is_none() {
@@ -525,8 +558,24 @@ impl Session {
         effects
     }
 
-    /// Apply what the kernel reported.
+    /// Apply what the kernel reported, unless it is about a kernel that is
+    /// gone.
     fn apply_event(&mut self, event: KernelEvent) -> Vec<Effect> {
+        match self.phase {
+            // What the old kernel said comes before the Restarted event, on the
+            // same channel, while the restart answers on another one.
+            Phase::Restarting => match event {
+                KernelEvent::Restarted { .. } => self.restarted(),
+                _ => Vec::new(),
+            },
+            // Left over by a kernel that is gone.
+            Phase::Off | Phase::Finding | Phase::Dead => Vec::new(),
+            Phase::Starting | Phase::Ready => self.apply_report(event),
+        }
+    }
+
+    /// Apply what the kernel that runs reported.
+    fn apply_report(&mut self, event: KernelEvent) -> Vec<Effect> {
         match event {
             KernelEvent::Iopub(msg) => {
                 if let Some(applied) = apply_iopub(&mut self.exec, &mut self.notebook, &msg) {
@@ -559,11 +608,9 @@ impl Session {
                 }
             }
             KernelEvent::Died { exit, stderr_tail } => {
-                if self.phase == Phase::Ready {
-                    self.reset();
-                    self.phase = Phase::Dead;
-                    self.show(kernel_died_message(exit, &stderr_tail));
-                }
+                self.reset();
+                self.phase = Phase::Dead;
+                self.show(kernel_died_message(exit, &stderr_tail));
                 Vec::new()
             }
             KernelEvent::Warning { reason, detail, .. } => {
@@ -753,8 +800,14 @@ pub(crate) fn update(
             }
             Vec::new()
         }
-        Msg::RestartFailed(_) => todo!(),
-        Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) => Vec::new(),
+        Msg::RestartFailed(error) if session.phase == Phase::Restarting => {
+            // The cells asked for during the restart have no kernel to go to.
+            session.reset();
+            session.phase = Phase::Dead;
+            session.show(error.to_string());
+            Vec::new()
+        }
+        Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) | Msg::RestartFailed(_) => Vec::new(),
     }
 }
 
@@ -780,11 +833,12 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
         Key::RunCell => session.run(false),
         Key::RunAll => session.run(true),
         Key::Interrupt => session.interrupt(),
-        Key::InterruptPrefix if pending == Some(key) => session.interrupt(),
-        Key::InterruptPrefix => {
+        Key::InterruptPrefix | Key::RestartPrefix if pending != Some(key) => {
             session.pending = Some(key);
             Vec::new()
         }
+        Key::InterruptPrefix => session.interrupt(),
+        Key::RestartPrefix => session.restart(),
         _ if quit => vec![Effect::Quit {
             interrupt: session.interrupts(),
         }],

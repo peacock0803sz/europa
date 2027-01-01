@@ -31,6 +31,7 @@ pub(crate) fn key_from(event: KeyEvent) -> Option<Key> {
         KeyCode::Char('g') => Some(Key::GPrefix),
         KeyCode::Char('G') => Some(Key::Bottom),
         KeyCode::Char('i') => Some(Key::InterruptPrefix),
+        KeyCode::Char('0') => Some(Key::RestartPrefix),
         _ => Some(Key::Other),
     }
 }

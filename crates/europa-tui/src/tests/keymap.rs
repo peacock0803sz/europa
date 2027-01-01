@@ -38,6 +38,15 @@ fn ctrl_c_and_i_are_the_keys_that_interrupt() {
 }
 
 #[test]
+fn zero_is_the_key_that_restarts() {
+    assert_eq!(press(KeyCode::Char('0')), Some(Key::RestartPrefix));
+    for modifiers in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+        let event = crate::tests::common::key_with(KeyCode::Char('0'), modifiers);
+        assert_eq!(key_from(event), Some(Key::Other), "{modifiers:?}");
+    }
+}
+
+#[test]
 fn run_and_close_keys_have_their_own_meaning() {
     assert_eq!(press(KeyCode::Char('r')), Some(Key::RunCell));
     assert_eq!(press(KeyCode::Char('R')), Some(Key::RunAll));
