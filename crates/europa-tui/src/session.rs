@@ -16,6 +16,7 @@ use europa_core::{
 
 use crate::config::ConfigError;
 use crate::message::Message;
+use crate::notice::Notice;
 use crate::viewer::{self, CellRenderer, Input, Key, Shown, Viewer};
 use crate::viewer_view::{status_name, Screen};
 
@@ -162,8 +163,8 @@ pub(crate) struct Session {
     /// Ids of the cells whose outputs or execution count changed since they
     /// were drawn.
     pub(crate) changed: BTreeSet<String>,
-    /// One line to tell the user, without the leading `! `.
-    pub(crate) notice: Option<String>,
+    /// One line to tell the user.
+    pub(crate) notice: Option<Notice>,
     /// Long text shown in place of the cells.
     pub(crate) message: Option<Message>,
 }
@@ -240,7 +241,7 @@ impl Session {
             notebook: &self.notebook,
             kernel: self.kernel_label(),
             source: self.python.as_ref().map(|found| &found.source),
-            notice: self.notice.as_deref(),
+            notice: self.notice.as_ref().map(|notice| notice.text.as_str()),
             message: self.message.as_ref(),
         }
     }
@@ -300,7 +301,7 @@ impl Session {
     }
 
     fn refuse(&mut self, why: &str) -> Vec<Effect> {
-        self.notice = Some(why.to_owned());
+        self.notice = Some(Notice::plain(why));
         Vec::new()
     }
 
@@ -409,9 +410,9 @@ impl Session {
                 let applied = self.exec.apply(event);
                 if !applied.cancelled.is_empty() {
                     let count = applied.cancelled.len();
-                    self.notice = Some(format!(
+                    self.notice = Some(Notice::plain(format!(
                         "Stopped after the failure: {count} queued cell(s) not run."
-                    ));
+                    )));
                 }
                 if applied.effect.is_some() {
                     self.send_running()
@@ -438,7 +439,7 @@ impl Session {
                     // Europa has no use for the message types it does not know.
                     WarningReason::UnknownType => return Vec::new(),
                 };
-                self.notice = Some(notice);
+                self.notice = Some(Notice::plain(notice));
                 Vec::new()
             }
             KernelEvent::Restarted { .. } | KernelEvent::Unresponsive | KernelEvent::Responsive => {
@@ -520,7 +521,7 @@ pub(crate) fn update(
         }
         Msg::Found(Ok(found)) if session.phase == Phase::Finding => {
             if let Some(notice) = skipped_venv(&found) {
-                session.notice = Some(notice);
+                session.notice = Some(Notice::plain(notice));
             }
             session.python = Some(found);
             session.phase = Phase::Starting;
@@ -552,7 +553,8 @@ pub(crate) fn update(
                     session.reset();
                     // A dead kernel is told by the event of its death.
                     if !matches!(error, KernelError::Dead { .. }) {
-                        session.notice = Some(format!("Could not run the cell: {error}"));
+                        let text = format!("Could not run the cell: {error}");
+                        session.notice = Some(Notice::plain(text));
                     }
                 }
             }

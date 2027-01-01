@@ -10,6 +10,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::ConfigError;
 use crate::message::Message;
+use crate::notice::Notice;
 use crate::session::{update, Effect, FindError, Msg, Phase, Session};
 use crate::tests::common::{self, TestPainter};
 use crate::viewer::{Key, Position};
@@ -920,7 +921,7 @@ fn an_environment_that_cannot_import_ipykernel_is_named() {
 #[test]
 fn a_notice_lasts_until_the_next_key_outside_a_message() {
     let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
-    let note = |session: &mut Session| session.notice = Some("note".to_owned());
+    let note = |session: &mut Session| session.notice = Some(Notice::plain("note"));
     note(&mut session);
     let resize = Msg::Resize {
         columns: 70,
