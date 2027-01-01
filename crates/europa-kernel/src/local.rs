@@ -272,27 +272,16 @@ impl LocalKernel {
     pub async fn spawn(launch: KernelLaunch) -> Result<(Self, KernelInfo), SpawnError> {
         let current: SharedCurrent = Arc::new(Mutex::new(None));
         let started = start(&launch, &current).await?;
+        Ok(Self::own(launch, current, started))
+    }
+
+    /// Hand a generation that finished its handshake, whose child is already in
+    /// `current`, to an owner task of its own.
+    fn own(launch: KernelLaunch, current: SharedCurrent, started: Started) -> (Self, KernelInfo) {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = std::sync::mpsc::channel();
-        let mut owner = Owner {
-            state: KernelState::Ready,
-            request_timeout: launch.request_timeout,
-            shutdown_grace: launch.shutdown_grace,
-            key: Vec::new(),
-            session: String::new(),
-            launch,
-            live: None,
-            watched: None,
-            conn: None,
-            receivers: Vec::new(),
-            current: Arc::clone(&current),
-            events: events_tx,
-            inbound_tx,
-            generation: 0,
-            pending_info: HashMap::new(),
-            pending_interrupt: HashMap::new(),
-        };
+        let mut owner = Owner::new(launch, Arc::clone(&current), events_tx, inbound_tx);
         let info = owner.adopt(started);
         tokio::spawn(run_owner(owner, commands_rx, inbound_rx));
         let kernel = Self {
@@ -300,7 +289,7 @@ impl LocalKernel {
             events: Mutex::new(Some(events_rx)),
             current,
         };
-        Ok((kernel, info))
+        (kernel, info)
     }
 
     /// Current child pid, if the kernel runs.
@@ -709,6 +698,33 @@ async fn sleep_until(deadline: Option<Instant>) {
 }
 
 impl Owner {
+    /// An owner with no generation yet.
+    fn new(
+        launch: KernelLaunch,
+        current: SharedCurrent,
+        events: std::sync::mpsc::Sender<KernelEvent>,
+        inbound_tx: mpsc::UnboundedSender<Inbound>,
+    ) -> Self {
+        Self {
+            state: KernelState::Ready,
+            request_timeout: launch.request_timeout,
+            shutdown_grace: launch.shutdown_grace,
+            key: Vec::new(),
+            session: String::new(),
+            launch,
+            live: None,
+            watched: None,
+            conn: None,
+            receivers: Vec::new(),
+            current,
+            events,
+            inbound_tx,
+            generation: 0,
+            pending_info: HashMap::new(),
+            pending_interrupt: HashMap::new(),
+        }
+    }
+
     /// Earliest pending deadline, if any request has one.
     fn pending_deadline(&self) -> Option<Instant> {
         self.pending_info
