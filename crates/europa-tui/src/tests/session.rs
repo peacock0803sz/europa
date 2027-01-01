@@ -654,8 +654,16 @@ fn a_death_returns_queued_cells_to_idle_and_keeps_the_rest() {
     let _ = update(&mut session, common::started(), &mut painter);
     let _ = finish(&mut session, &mut painter, "m1", ReplyStatus::Ok);
     let _ = update(&mut session, common::sent("m2"), &mut painter);
+    let input = IopubMsg::ExecuteInput {
+        parent: MsgId::new("m2"),
+        execution_count: 7,
+    };
+    let input = Msg::Kernel(KernelEvent::Iopub(input));
+    let _ = update(&mut session, input, &mut painter);
     let partial = common::kernel_stream("m2", "partial\n");
     let _ = update(&mut session, partial, &mut painter);
+    assert_eq!(result(&session, 1), (1, Some(7)));
+    let _ = settled(&mut session, &mut painter);
 
     assert_eq!(update(&mut session, common::died(), &mut painter), []);
     assert_eq!(session.phase, Phase::Dead);
@@ -663,12 +671,27 @@ fn a_death_returns_queued_cells_to_idle_and_keeps_the_rest() {
     assert_eq!(state(&session, 0), CellExecState::Done);
     assert_eq!(state(&session, 1), CellExecState::Idle);
     assert_eq!(state(&session, 2), CellExecState::Idle);
+    // The run that the death cut off keeps its output, without a count.
     assert_eq!(result(&session, 1), (1, None));
+    assert_eq!(settled(&mut session, &mut painter), [1, 2]);
     let died = kernel_died_message(ProcessExit::Signal(9), "Killed\n");
     assert_eq!(text(&session), died);
 
     close(&mut session, &mut painter);
     assert_eq!(run(&mut session, &mut painter), start);
+}
+
+#[test]
+fn a_death_during_a_send_keeps_the_last_result() {
+    let (mut session, mut painter) = common::session(one_ran_before(), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    assert_eq!(update(&mut session, common::died(), &mut painter), []);
+    let dead = KernelError::Dead {
+        exit: ProcessExit::Signal(9),
+    };
+    assert_eq!(update(&mut session, Msg::Sent(Err(dead)), &mut painter), []);
+    assert_eq!(session.phase, Phase::Dead);
+    assert_eq!(result(&session, 0), (1, Some(3)));
 }
 
 #[test]

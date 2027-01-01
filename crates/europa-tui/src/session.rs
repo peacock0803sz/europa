@@ -8,9 +8,9 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use europa_core::{
-    apply_iopub, begin_run, kernel_died_message, Cell, CellExecState, CellPixels, Discovery,
-    DiscoveryError, ExecEvent, ExecState, KernelError, KernelEvent, KernelLaunch, MsgId, Notebook,
-    PythonSource, Rejection, RenderOptions, RenderedCell, SourceLanguage, SpawnError,
+    abandon_run, apply_iopub, begin_run, kernel_died_message, Cell, CellExecState, CellPixels,
+    Discovery, DiscoveryError, ExecEvent, ExecState, KernelError, KernelEvent, KernelLaunch, MsgId,
+    Notebook, PythonSource, Rejection, RenderOptions, RenderedCell, SourceLanguage, SpawnError,
     WarningReason,
 };
 
@@ -371,9 +371,12 @@ impl Session {
         }
     }
 
-    /// Return the queued and running cells to idle.
+    /// Return the queued and running cells to idle, emptying the count of a run
+    /// that was cut off.
     fn reset(&mut self) {
-        let _ = self.exec.apply(ExecEvent::Reset);
+        if let Some(cell_id) = abandon_run(&mut self.exec, &mut self.notebook) {
+            self.changed.insert(cell_id);
+        }
         self.sending = false;
     }
 
