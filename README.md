@@ -68,8 +68,10 @@ queued are not run. Only Python notebooks run.
 
 `Ctrl-C` or `ii` interrupts the running cell alone. The variables of the
 kernel and the output of the cell stay, and the cells still queued are not
-run. A cell that catches `KeyboardInterrupt` can go on running, and after 5
-seconds a notice says so and points to `00`.
+run. A cell that catches `KeyboardInterrupt` can go on running, and one that
+waits in a top-level `await` goes on until that ends, because of a bug of
+`ipykernel` (ipython/ipykernel#881). After 5 seconds a notice says so and points
+to `00`.
 
 `00` restarts the kernel, or starts one when none runs. Its variables are gone,
 while the outputs and the `done` and `failed` marks stay. The cells still queued
@@ -93,8 +95,8 @@ environment of the kernel, such as a `.venv`. Use `%pip` instead.
 
 A message that does not fit on one line, such as a failed search, takes the
 place of the cells. `j` and `k` scroll it, and `q` or `Esc` closes it.
-`Ctrl-C` interrupts even then. Quitting during a run interrupts the cell and
-gives the kernel 5 seconds to exit before it is killed.
+`Ctrl-C` does not. Quitting during a run interrupts the cell and gives the
+kernel 5 seconds to exit before it is killed.
 
 At startup the terminal is asked for its background color in the same
 single query as the graphics protocol. When it answers, light or dark
