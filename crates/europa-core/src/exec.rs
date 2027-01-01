@@ -610,7 +610,11 @@ impl ExecState {
     /// itself.
     #[must_use]
     pub fn unanswered(&self) -> Option<&MsgId> {
-        todo!()
+        // Invariant 3: a run that saw `status: idle` has a message id.
+        self.running
+            .as_ref()
+            .filter(|running| running.idle_seen)
+            .and_then(|running| running.msg_id.as_ref())
     }
 
     /// Look up which cell a parent message id belongs to.

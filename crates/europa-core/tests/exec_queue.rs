@@ -471,3 +471,27 @@ fn cancelling_keeps_a_pending_clear_and_ignores_an_empty_queue() {
     assert_eq!(applied, Applied::default());
     assert_eq!(state, before);
 }
+
+#[test]
+fn only_an_idle_run_without_a_reply_is_unanswered() {
+    use europa_core::ReplyStatus;
+    let m1 = MsgId::new("m1");
+    let idle = ExecEvent::Idle { parent: m1.clone() };
+
+    let mut state = ExecState::default();
+    assert_eq!(state.unanswered(), None, "nothing ran");
+    let _ = apply(&mut state, enqueue("c1"));
+    assert_eq!(state.unanswered(), None, "promoted only");
+    let _ = apply(&mut state, sent("c1", "m1"));
+    assert_eq!(state.unanswered(), None, "sent");
+    let _ = apply(&mut state, idle.clone());
+    assert_eq!(state.unanswered(), Some(&m1), "idle");
+    let _ = apply(&mut state, reply("m1", ReplyStatus::Ok));
+    assert_eq!(state.unanswered(), None, "idle and replied");
+
+    let mut state = ExecState::default();
+    let _ = apply(&mut state, enqueue("c1"));
+    let _ = apply(&mut state, sent("c1", "m1"));
+    let _ = apply(&mut state, reply("m1", ReplyStatus::Ok));
+    assert_eq!(state.unanswered(), None, "replied");
+}
