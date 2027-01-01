@@ -28,7 +28,7 @@ Open a notebook with:
 europa notebook.ipynb
 ```
 
-The first screen shows the cells from the top. Quit with `q` or `Ctrl-C`.
+The first screen shows the cells from the top. Only `q` quits, not `Ctrl-C`.
 The exit codes are 0 for success and `--help`, 64 for usage errors, 65 for
 a notebook that cannot be parsed, 66 for a file that cannot be read, 74 for
 a terminal that cannot be used, 101 for a panic, 129 for SIGHUP, 130 for
@@ -52,7 +52,8 @@ screen.
 | `R` | Run every cell with code, from the top |
 | `q` | Quit, or close a message |
 | `Esc` | Close a message |
-| `Ctrl-C` | Quit |
+| `Ctrl-C`, `ii` | Stop the running cell, or a kernel that is starting |
+| `00` | Restart the kernel |
 
 When `j` or `k` scrolls the selected cell off the screen, the nearest cell on
 screen becomes the selected one.
@@ -65,6 +66,25 @@ asked for, and their output appears as it arrives. The border of a cell says
 `queued`, `running`, `done` or `failed`. When a cell fails, the cells still
 queued are not run. Only Python notebooks run.
 
+`Ctrl-C` or `ii` interrupts the running cell alone. The variables of the
+kernel and the output of the cell stay, and the cells still queued are not
+run. A cell that catches `KeyboardInterrupt` can go on running, and one that
+waits in a top-level `await` goes on until that ends, because of a bug of
+`ipykernel` (ipython/ipykernel#881). After 5 seconds a notice says so and points
+to `00`.
+
+`00` restarts the kernel, or starts one when none runs. Its variables are gone,
+while the outputs and the `done` and `failed` marks stay. The cells still queued
+are not run, and only the cell that was running loses its execution count. A
+kernel that dies leaves the cells the same way. Runs asked for during a restart
+follow it. While a Python is looked for, or a kernel starts or restarts,
+`Ctrl-C` or `ii` gives that up. No kernel is left then, not even the one that
+was to be restarted, and the next run starts a new one.
+
+The status line says `not responding` while the process of the kernel runs but
+does not answer, as when it was suspended. A cell that computes for long does
+not cause it. Wait for it, or press `00`.
+
 The results are not saved yet, so they are lost when Europa ends. The notebook
 file is never written.
 
@@ -75,8 +95,8 @@ environment of the kernel, such as a `.venv`. Use `%pip` instead.
 
 A message that does not fit on one line, such as a failed search, takes the
 place of the cells. `j` and `k` scroll it, and `q` or `Esc` closes it.
-`Ctrl-C` quits even then. Quitting during a run interrupts the cell and gives
-the kernel 5 seconds to exit before it is killed.
+`Ctrl-C` does not. Quitting during a run interrupts the cell and gives the
+kernel 5 seconds to exit before it is killed.
 
 At startup the terminal is asked for its background color in the same
 single query as the graphics protocol. When it answers, light or dark
@@ -192,8 +212,9 @@ runs them, and so does:
 cargo test -p europa-kernel --test discover_wiring --test discover_kill
 ```
 
-The terminal UI has tests of the same kind, which run cells with a real kernel
-and panic with one running:
+The terminal UI has tests of the same kind, which run, interrupt and restart
+cells with a real kernel, and end Europa by `q`, a signal and a panic while the
+kernel is idle, busy, restarting or not responding:
 
 ```sh
 EUROPA_KERNEL_PYTHON=/path/to/python cargo test -p europa-tui --lib -- --ignored real_kernel --test-threads=1
@@ -209,8 +230,10 @@ spawn returns when a restart is still spawning it, and whenever a kernel
 ends, whatever is left of its group is killed too. `kill_all_kernels` is the
 best-effort cleanup, which `europa` calls from its panic hook and from the
 thread that receives SIGHUP, SIGINT and SIGTERM; it also kills the interpreter
-that Python discovery is trying, and no further one is left running in that
-process. From a raw signal handler, set a flag that a normal thread acts on.
+that Python discovery is trying. Nothing starts in that process afterwards,
+neither a further interpreter nor a new kernel, so a restart in progress
+leaves none behind. From a raw signal handler, set a flag that a normal thread
+acts on.
 If Europa itself is killed with `SIGKILL`, the kernel still
 ends through the Linux parent-death signal and, on both Linux and macOS, the
 `JPY_PARENT_PID` watch in `ipykernel`, which checks about once a second.

@@ -16,9 +16,12 @@ mod connection;
 mod convert;
 mod discover;
 mod handshake;
+mod heartbeat;
 mod local;
 mod process;
 mod registry;
+#[cfg(test)]
+mod testing;
 mod wire;
 
 pub use client::KernelClient;

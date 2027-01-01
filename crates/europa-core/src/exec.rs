@@ -12,6 +12,8 @@
 //!
 //! A failed or aborted run takes the rest of the queue with it: nothing is
 //! promoted, and the cancelled cells are reported in [`Applied::cancelled`].
+//! An interrupt takes the queue off with [`ExecEvent::CancelQueue`] and leaves
+//! the running cell to end with its reply.
 //!
 //! Cell status is derived from queue, running slot, and results rather than
 //! stored per cell. A correlation entry outlives its run, because output can
@@ -21,7 +23,7 @@
 //! [`ExecEvent::Reset`], [`ExecEvent::RemoveCell`] and the [`ExecEvent::Sent`]
 //! of the cell's next run drop the entry, so outputs arriving after them are
 //! not mapped. Send failures and lost kernels are recovered by the caller with
-//! [`ExecEvent::Reset`].
+//! [`crate::abandon_run`], which applies [`ExecEvent::Reset`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -122,7 +124,7 @@ pub(crate) struct Running {
 /// The state counts resets to tell the display ids bound before one from those
 /// bound after it. A state rebuilt with `Default` starts the count over, so
 /// outputs that the notebook still holds from before can match their display
-/// ids again. Send [`ExecEvent::Reset`] when the kernel restarts instead.
+/// ids again. Call [`crate::abandon_run`] when the kernel restarts instead.
 ///
 /// # Invariants
 ///
@@ -319,8 +321,9 @@ pub enum ExecEvent {
         /// Parent message id of the idle status.
         parent: MsgId,
     },
-    /// An interrupt or restart happened. The caller also sends this after a
-    /// send failure or a lost kernel to return queued and running cells to idle.
+    /// The kernel was restarted or lost, or a send to it failed, and the queued
+    /// and running cells return to idle. [`crate::abandon_run`] sends this,
+    /// after it has dropped the count of a run that was cut off.
     ///
     /// Clears the terminal results of queued and running cells, empties the
     /// queue and running slot, and drops all correlation entries and pending
@@ -328,11 +331,17 @@ pub enum ExecEvent {
     /// ignored. Results of other cells and the dirty flag are unchanged.
     ///
     /// Outputs bound to a display id before the reset are not replaced
-    /// afterwards. That holds after an interrupt too, although the kernel and
-    /// its display handles survive it, because the same event stands for a
-    /// restart, after which a fixed id such as `"progress"` may be reused for
-    /// something else.
+    /// afterwards, because a new kernel may reuse a fixed id such as
+    /// `"progress"` for something else.
     Reset,
+    /// The user asked for an interrupt: take every waiting cell off the queue.
+    ///
+    /// Their ids are listed in [`Applied::cancelled`] in queue order, and they
+    /// lose any earlier result. The running cell, the correlation entries, the
+    /// pending clears, the display ids and the dirty flag are unchanged, so the
+    /// running cell ends with its reply and what it still sends is kept. It is
+    /// listed too when it also waited for a rerun.
+    CancelQueue,
     /// A cell was deleted.
     ///
     /// Removes the cell from the queue, its terminal result, and every
@@ -368,7 +377,8 @@ pub struct Applied {
     pub effect: Option<ExecEffect>,
     /// Cell a reply or output mapped to, if any.
     pub cell: Option<String>,
-    /// Ids of the cells a failed run took off the queue, in queue order.
+    /// Ids of the cells that a failed run or [`ExecEvent::CancelQueue`] took
+    /// off the queue, in queue order.
     ///
     /// Left out of the serialized form when empty, and optional when read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -435,16 +445,11 @@ impl ExecState {
                     ReplyStatus::Ok => Outcome::Done,
                     ReplyStatus::Error | ReplyStatus::Aborted => Outcome::Error,
                 };
-                // A failure takes every waiting cell off the queue. Their
-                // earlier results go too, or a cell that was queued again
-                // while it ran, and then succeeded, would read as done.
-                let cancelled: Vec<String> = match outcome {
+                // A failure takes every waiting cell off the queue.
+                let cancelled = match outcome {
                     Outcome::Done => Vec::new(),
-                    Outcome::Error => self.queue.drain(..).collect(),
+                    Outcome::Error => self.cancel_queue(),
                 };
-                for cell_id in &cancelled {
-                    self.results.remove(cell_id);
-                }
                 // Set after the cancelled results are gone, so that a failed
                 // cell that was also waiting for a rerun keeps its error.
                 self.results.insert(running.cell_id.clone(), outcome);
@@ -522,7 +527,23 @@ impl ExecState {
                 self.dirty = false;
                 Applied::default()
             }
+            ExecEvent::CancelQueue => Applied {
+                effect: None,
+                cell: None,
+                cancelled: self.cancel_queue(),
+            },
         }
+    }
+
+    /// Take every waiting cell off the queue and return their ids in queue
+    /// order. Their earlier results go too, or a cell that was queued again
+    /// while it ran, and then succeeded, would read as done.
+    fn cancel_queue(&mut self) -> Vec<String> {
+        let cancelled: Vec<String> = self.queue.drain(..).collect();
+        for cell_id in &cancelled {
+            self.results.remove(cell_id);
+        }
+        cancelled
     }
 
     fn promote(&mut self) -> Option<ExecEffect> {
@@ -581,6 +602,21 @@ impl ExecState {
         self.running
             .as_ref()
             .map(|running| running.cell_id.as_str())
+    }
+
+    /// The message id of the running cell when `status: idle` arrived for it
+    /// and its `execute_reply` did not, or `None`.
+    ///
+    /// ipykernel sends no reply for a run that an interrupt hit while it was
+    /// preparing the cell or cleaning up after it, so such a run never ends by
+    /// itself.
+    #[must_use]
+    pub fn unanswered(&self) -> Option<&MsgId> {
+        // Invariant 3: a run that saw `status: idle` has a message id.
+        self.running
+            .as_ref()
+            .filter(|running| running.idle_seen)
+            .and_then(|running| running.msg_id.as_ref())
     }
 
     /// Look up which cell a parent message id belongs to.

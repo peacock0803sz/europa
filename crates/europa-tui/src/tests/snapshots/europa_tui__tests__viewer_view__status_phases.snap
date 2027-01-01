@@ -8,3 +8,5 @@ test.ipynb                                        starting (.venv)  cell 1  1/10
 test.ipynb                                            idle (.venv)  cell 1  1/10
 test.ipynb                                  busy (python3 on PATH)  cell 1  1/10
 test.ipynb                                            dead (.venv)  cell 1  1/10
+test.ipynb                                      restarting (.venv)  cell 1  1/10
+test.ipynb                                  not responding (.venv)  cell 1  1/10

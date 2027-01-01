@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use europa_core::{
     Discovery, DiscoveryError, IopubMsg, KernelError, KernelEvent, KernelLaunch, MsgId,
-    PythonSource,
+    PythonSource, SpawnError, SpawnErrorKind,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::Semaphore;
 
 use crate::driver::Event;
 use crate::runner::{Backend, LocalBackend, Runner};
-use crate::session::{Effect, FindError, Msg};
+use crate::session::{Effect, FindError, Msg, Timer};
 use crate::tests::scripted::{
     case_dir, entries, gate, reached, Log, ScriptedBackend, ScriptedKernel,
 };
@@ -95,7 +96,7 @@ fn runner(
 ) -> (
     Runner<ScriptedBackend>,
     UnboundedReceiver<Event>,
-    UnboundedReceiver<KernelEvent>,
+    UnboundedReceiver<(u64, Msg)>,
 ) {
     let (events, events_in) = mpsc::unbounded_channel();
     let (kernel_events, kernel_events_in) = mpsc::unbounded_channel();
@@ -111,7 +112,7 @@ async fn next<T>(channel: &mut UnboundedReceiver<T>) -> T {
 
 async fn done(events: &mut UnboundedReceiver<Event>) -> Msg {
     match next(events).await {
-        Event::Done(msg) => msg,
+        Event::Done { msg, .. } => msg,
         event => panic!("{event:?}"),
     }
 }
@@ -164,7 +165,11 @@ async fn the_events_of_the_kernel_arrive_in_order() {
         .send(stream("m1", "three"))
         .expect("the runner reads");
     for text in ["one", "two", "three"] {
-        assert_eq!(next(&mut kernel_events).await, stream("m1", text));
+        let (_, msg) = next(&mut kernel_events).await;
+        let Msg::Kernel(event) = msg else {
+            panic!("{msg:?}");
+        };
+        assert_eq!(event, stream("m1", text));
     }
 }
 
@@ -213,7 +218,10 @@ async fn a_new_kernel_replaces_the_old_one() {
         runner.run(Effect::Start(launch()));
         assert!(matches!(done(&mut events).await, Msg::Started(Ok(()))));
     }
-    assert_eq!(entries(&log), ["start", "start", "kernel dropped"]);
+    // The old kernel can be dropped before the second start begins.
+    let mut done = entries(&log);
+    done.sort();
+    assert_eq!(done, ["kernel dropped", "start", "start"]);
 }
 
 /// Stop the runner, which must not take long.
@@ -259,6 +267,371 @@ async fn stopping_interrupts_without_waiting_and_shuts_the_kernel_down() {
         stop(&mut runner, interrupt).await;
         assert_eq!(entries(&log), expected);
     }
+}
+
+#[tokio::test]
+async fn a_timer_comes_back_once() {
+    let (mut runner, _events, mut kernel_events) = runner(ScriptedBackend::new(&Log::default()));
+    let after = Duration::from_millis(50);
+    let ask = |timer, after| Effect::Timer { timer, after };
+    let start = tokio::time::Instant::now();
+    runner.run(ask(Timer::StillRunning, after));
+    runner.run(ask(Timer::NoReply, after));
+    let mut came = Vec::new();
+    for _ in 0..2 {
+        match next(&mut kernel_events).await.1 {
+            Msg::Timer(timer) => came.push(timer),
+            msg => panic!("{msg:?}"),
+        }
+        assert!(start.elapsed() >= after, "too early");
+    }
+    assert!(came.contains(&Timer::StillRunning) && came.contains(&Timer::NoReply));
+
+    // Asking for the same kind again replaces the request before.
+    let start = tokio::time::Instant::now();
+    runner.run(ask(Timer::StillRunning, after));
+    runner.run(ask(Timer::StillRunning, after * 2));
+    let (_, msg) = next(&mut kernel_events).await;
+    assert!(matches!(msg, Msg::Timer(Timer::StillRunning)), "{msg:?}");
+    assert!(start.elapsed() >= after * 2, "the first one came back");
+    let more = tokio::time::timeout(after * 3, kernel_events.recv()).await;
+    assert!(more.is_err(), "{more:?}");
+}
+
+/// A runner with `kernel` in place.
+async fn placed(
+    log: &Log,
+    kernel: ScriptedKernel,
+) -> (Runner<ScriptedBackend>, UnboundedReceiver<Event>) {
+    let backend = ScriptedBackend::new(log).starts(Ok(kernel));
+    let (mut runner, mut events, _kernel_events) = runner(backend);
+    runner.run(Effect::Start(launch()));
+    assert!(matches!(done(&mut events).await, Msg::Started(Ok(()))));
+    (runner, events)
+}
+
+/// A runner whose kernel with `runs` is in place.
+async fn started(
+    log: &Log,
+    runs: Vec<(&str, Vec<KernelEvent>)>,
+    interrupt_gates: impl IntoIterator<Item = Arc<Semaphore>>,
+) -> (Runner<ScriptedBackend>, UnboundedReceiver<Event>) {
+    let (mut kernel, _) = ScriptedKernel::new(log, runs);
+    kernel
+        .interrupt_gates
+        .get_mut()
+        .expect("gates")
+        .extend(interrupt_gates);
+    placed(log, kernel).await
+}
+
+/// A kernel with `runs` whose restarts have these results.
+fn restarting(
+    log: &Log,
+    runs: Vec<(&str, Vec<KernelEvent>)>,
+    restarts: impl IntoIterator<Item = Result<(), SpawnError>>,
+) -> ScriptedKernel {
+    let (mut kernel, _) = ScriptedKernel::new(log, runs);
+    kernel
+        .restarts
+        .get_mut()
+        .expect("restarts")
+        .extend(restarts);
+    kernel
+}
+
+fn restart(interrupt: bool) -> Effect {
+    Effect::Restart { interrupt }
+}
+
+fn spawn_error() -> SpawnError {
+    SpawnError {
+        kind: SpawnErrorKind::IpykernelMissing,
+        python: "/proj/.venv/bin/python".into(),
+        stderr_tail: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_restart_interrupts_first_and_tells_only_a_failure() {
+    for (interrupt, result) in [(true, Ok(())), (false, Err(spawn_error()))] {
+        let log = Log::default();
+        let failed = result.is_err();
+        let (mut runner, mut events) = placed(&log, restarting(&log, vec![], [result])).await;
+        runner.run(restart(interrupt));
+        reached(&log, "restart").await;
+        // The answer of the interrupt, which never comes, is not waited for.
+        let expected: &[&str] = if interrupt {
+            &["start", "interrupt", "restart"]
+        } else {
+            &["start", "restart"]
+        };
+        assert_eq!(entries(&log), expected);
+        if failed {
+            let told = done(&mut events).await;
+            assert!(
+                matches!(told, Msg::RestartFailed(KernelError::Spawn(_))),
+                "{told:?}"
+            );
+        }
+        assert!(waits(&mut events).await, "failed: {failed}");
+    }
+}
+
+#[tokio::test]
+async fn what_comes_after_a_restart_still_counts() {
+    let log = Log::default();
+    let kernel = restarting(&log, vec![], [Ok(())]);
+    let (mut runner, mut events, mut kernel_events) =
+        runner(ScriptedBackend::new(&log).starts(Ok(kernel)));
+    runner.run(Effect::Start(launch()));
+    assert!(matches!(done(&mut events).await, Msg::Started(Ok(()))));
+    runner.run(restart(false));
+    let (heard, msg) = next(&mut kernel_events).await;
+    let restarted = matches!(msg, Msg::Kernel(KernelEvent::Restarted { .. }));
+    assert!(restarted, "{msg:?}");
+    assert_eq!(runner.hears(), Some(heard));
+    runner.run(Effect::Timer {
+        timer: Timer::NoReply,
+        after: Duration::ZERO,
+    });
+    let (heard, msg) = next(&mut kernel_events).await;
+    assert!(matches!(msg, Msg::Timer(Timer::NoReply)), "{msg:?}");
+    assert_eq!(runner.hears(), Some(heard));
+}
+
+#[tokio::test]
+async fn a_restart_waits_for_a_send_that_went_out() {
+    let log = Log::default();
+    let mut kernel = restarting(&log, vec![("m1", vec![])], [Ok(())]);
+    let execute_gate = gate();
+    kernel.execute_gate = Some(Arc::clone(&execute_gate));
+    let (mut runner, _events) = placed(&log, kernel).await;
+    runner.run(execute("a"));
+    runner.run(restart(true));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(entries(&log), ["start"]);
+    execute_gate.add_permits(1);
+    reached(&log, "restart").await;
+    assert_eq!(
+        entries(&log),
+        ["start", "execute a", "interrupt", "restart"]
+    );
+}
+
+#[tokio::test]
+async fn a_restart_gives_up_a_send_that_waits_for_an_interrupt() {
+    let log = Log::default();
+    let kernel = restarting(&log, vec![("m1", vec![])], [Ok(())]);
+    let (mut runner, mut events) = placed(&log, kernel).await;
+    runner.run(Effect::Interrupt);
+    runner.run(execute("a"));
+    assert!(waits(&mut events).await);
+    runner.run(restart(true));
+    reached(&log, "restart").await;
+    assert_eq!(
+        entries(&log),
+        ["start", "interrupt", "interrupt", "restart"]
+    );
+    assert!(waits(&mut events).await, "the send was not given up");
+}
+
+#[tokio::test]
+async fn cancelling_drops_the_work_and_the_kernel_without_a_shutdown() {
+    for (effect, entry) in [(Effect::Find, "find"), (Effect::Start(launch()), "start")] {
+        let log = Log::default();
+        let mut backend = ScriptedBackend::new(&log);
+        backend.find_gate = Some(gate());
+        backend.start_gate = Some(gate());
+        let (mut runner, _events, _kernel_events) = runner(backend);
+        runner.run(effect);
+        reached(&log, entry).await;
+        runner.run(Effect::Cancel);
+        reached(&log, &format!("{entry} dropped")).await;
+    }
+
+    let log = Log::default();
+    let mut kernel = restarting(&log, vec![], [Ok(())]);
+    kernel.restart_gate = Some(gate());
+    let (mut runner, _events) = placed(&log, kernel).await;
+    runner.run(restart(false));
+    reached(&log, "restart").await;
+    runner.run(Effect::Cancel);
+    reached(&log, "kernel dropped").await;
+    assert_eq!(entries(&log), ["start", "restart", "kernel dropped"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_while_a_kernel_is_put_in_place_drops_it() {
+    let log = Log::default();
+    let (mut kernel, _) = ScriptedKernel::new(&log, vec![]);
+    kernel.messages_take = Duration::from_millis(100);
+    let backend = ScriptedBackend::new(&log).starts(Ok(kernel));
+    let (mut runner, _events, _kernel_events) = runner(backend);
+    runner.run(Effect::Start(launch()));
+    reached(&log, "start").await;
+    runner.run(Effect::Cancel);
+    reached(&log, "kernel dropped").await;
+}
+
+#[tokio::test]
+async fn cancelling_stops_every_task_that_waits_for_another() {
+    // An unanswered interrupt, a send waiting for it, and a restart.
+    let log = Log::default();
+    let kernel = restarting(&log, vec![("m1", vec![])], [Ok(())]);
+    let (mut runner, _events) = placed(&log, kernel).await;
+    for effect in [
+        Effect::Interrupt,
+        execute("a"),
+        restart(true),
+        Effect::Cancel,
+    ] {
+        runner.run(effect);
+    }
+    reached(&log, "kernel dropped").await;
+    assert!(!entries(&log).iter().any(|entry| entry == "execute a"));
+
+    // A restart waiting for a send that went out.
+    let log = Log::default();
+    let mut kernel = restarting(&log, vec![("m1", vec![])], [Ok(())]);
+    kernel.execute_gate = Some(gate());
+    let (mut runner, _events) = placed(&log, kernel).await;
+    runner.run(execute("a"));
+    runner.run(restart(true));
+    tokio::task::yield_now().await;
+    runner.run(Effect::Cancel);
+    reached(&log, "kernel dropped").await;
+    assert_eq!(entries(&log), ["start", "kernel dropped"]);
+}
+
+#[tokio::test]
+async fn stopping_waits_for_a_cancellation_to_drop_its_kernel() {
+    let log = Log::default();
+    let (kernel, _) = ScriptedKernel::new(&log, vec![]);
+    let (mut runner, _events) = placed(&log, kernel).await;
+    runner.run(Effect::Cancel);
+    stop(&mut runner, false).await;
+    assert_eq!(entries(&log), ["start", "kernel dropped"]);
+}
+
+#[tokio::test]
+async fn stopping_during_a_restart_shuts_the_kernel_down() {
+    let log = Log::default();
+    let mut kernel = restarting(&log, vec![], [Ok(())]);
+    kernel.restart_gate = Some(gate());
+    let (mut runner, _events) = placed(&log, kernel).await;
+    runner.run(restart(false));
+    reached(&log, "restart").await;
+    stop(&mut runner, false).await;
+    assert_eq!(
+        entries(&log),
+        ["start", "restart", "shutdown", "kernel dropped"]
+    );
+}
+
+#[tokio::test]
+async fn stopping_before_a_restart_went_out_interrupts_the_running_cell() {
+    let log = Log::default();
+    let mut kernel = restarting(&log, vec![("m1", vec![])], [Ok(())]);
+    let execute_gate = gate();
+    kernel.execute_gate = Some(Arc::clone(&execute_gate));
+    let (mut runner, _events) = placed(&log, kernel).await;
+    runner.run(execute("a"));
+    runner.run(restart(true));
+    let stopping = runner.stop(false);
+    tokio::pin!(stopping);
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut stopping).await;
+    assert!(early.is_err(), "stopped before the send");
+    execute_gate.add_permits(1);
+    let stopped = tokio::time::timeout(Duration::from_secs(5), stopping).await;
+    stopped.expect("stops");
+    assert_eq!(
+        entries(&log),
+        [
+            "start",
+            "execute a",
+            "interrupt",
+            "shutdown",
+            "kernel dropped"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stopping_after_a_restart_does_not_interrupt() {
+    let log = Log::default();
+    let (mut runner, _events) = placed(&log, restarting(&log, vec![], [Ok(())])).await;
+    runner.run(restart(true));
+    reached(&log, "restart").await;
+    // The restart task ends once the kernel answered.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop(&mut runner, false).await;
+    assert_eq!(
+        entries(&log),
+        [
+            "start",
+            "interrupt",
+            "restart",
+            "shutdown",
+            "kernel dropped"
+        ]
+    );
+}
+
+fn execute(code: &str) -> Effect {
+    Effect::Execute {
+        code: code.to_owned(),
+    }
+}
+
+/// Whether no result arrives for a while.
+async fn waits(events: &mut UnboundedReceiver<Event>) -> bool {
+    let short = Duration::from_millis(50);
+    tokio::time::timeout(short, events.recv()).await.is_err()
+}
+
+#[tokio::test]
+async fn a_send_waits_for_the_answer_of_an_interrupt() {
+    let log = Log::default();
+    let gates = [gate(), gate(), gate()];
+    let runs = vec![("m1", vec![]), ("m2", vec![])];
+    let (mut runner, mut events) = started(&log, runs, gates.clone()).await;
+    runner.run(Effect::Interrupt);
+    runner.run(execute("a"));
+    assert!(waits(&mut events).await);
+    assert_eq!(entries(&log), ["start", "interrupt"]);
+    gates[0].add_permits(1);
+    assert!(matches!(done(&mut events).await, Msg::Sent(Ok(_))));
+
+    // Two interrupts in a row are both waited for, even when the later one is
+    // answered first.
+    runner.run(Effect::Interrupt);
+    runner.run(Effect::Interrupt);
+    runner.run(execute("b"));
+    gates[2].add_permits(1);
+    assert!(waits(&mut events).await, "one answer was enough");
+    gates[1].add_permits(1);
+    assert!(matches!(done(&mut events).await, Msg::Sent(Ok(_))));
+}
+
+#[tokio::test]
+async fn stopping_gives_up_a_send_that_waits_for_an_interrupt() {
+    let log = Log::default();
+    let (mut runner, mut events) = started(&log, vec![("m1", vec![])], None).await;
+    runner.run(Effect::Interrupt);
+    runner.run(execute("a"));
+    assert!(waits(&mut events).await);
+    stop(&mut runner, true).await;
+    assert_eq!(
+        entries(&log),
+        [
+            "start",
+            "interrupt",
+            "interrupt",
+            "shutdown",
+            "kernel dropped"
+        ]
+    );
 }
 
 #[tokio::test]

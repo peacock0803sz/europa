@@ -30,8 +30,27 @@ pub trait KernelClient {
 
     /// Interrupt the running execution.
     ///
-    /// Sends `interrupt_request` on the control channel and waits for the
-    /// reply up to the launch `request_timeout`. The kernel keeps running.
+    /// Sends `interrupt_request` on the control channel. When no reply comes
+    /// within the launch `interrupt_wait` and the run that was unfinished at
+    /// this call still is, the process group of the kernel gets `SIGINT`,
+    /// which also reaches a kernel whose extension holds the GIL and an
+    /// `ipykernel` that does not know the request. A run is finished once its
+    /// `execute_reply` or its `status: idle` arrived.
+    ///
+    /// `Ok` means that the kernel answered the request, or was signalled and
+    /// is past it: the request stays with the kernel and may interrupt once
+    /// more when its control thread gets to it, so after a signal this returns
+    /// when that late reply arrives, even while the run goes on, or else
+    /// `interrupt_wait` after the run has finished.
+    ///
+    /// Without a reply this fails with [`KernelError::Timeout`], and sends no
+    /// signal, when there was no unfinished run or it finished within
+    /// `interrupt_wait`. The kernel keeps running in every case but the rare
+    /// ones where the signal ends it, which fails this with
+    /// [`KernelError::Dead`].
+    ///
+    /// Only the latest run is known here. Code sent before this has returned
+    /// takes the place of the run to interrupt, which then gets no signal.
     fn interrupt(&self) -> impl Future<Output = Result<(), KernelError>> + Send;
 
     /// Stop the kernel and start it again with the same launch arguments.
@@ -64,5 +83,11 @@ pub trait KernelClient {
     /// Iopub and shell events arrive in the order they were received. The
     /// channel is unbounded, so unread events are kept without blocking the
     /// receiver task.
+    ///
+    /// [`KernelEvent::Unresponsive`] comes once when the process still runs but
+    /// has not echoed a heartbeat ping for the launch `heartbeat_timeout`, as
+    /// when the whole process is stopped, and [`KernelEvent::Responsive`] once
+    /// it echoes again. A cell that computes, even while it holds the GIL,
+    /// does not make the kernel silent.
     fn messages(&mut self) -> Option<std::sync::mpsc::Receiver<KernelEvent>>;
 }

@@ -22,7 +22,7 @@ use ratatui_image::sliced::SlicedProtocol;
 
 use crate::image_protocol::ColorDepth;
 use crate::image_view::{Encoder, ImageRenderer, RatatuiEncoder};
-use crate::session::{CellPainter, Effect, Msg, Session};
+use crate::session::{self, CellPainter, Effect, Msg, Phase, Session};
 use crate::viewer_view::Screen;
 
 /// A PNG whose color follows from the coordinates.
@@ -587,6 +587,42 @@ pub(crate) fn session(notebook: Notebook, columns: u16, rows: u16) -> (Session, 
     (session, painter)
 }
 
+/// Apply `msg` to `session`, which has to keep what it promises.
+pub(crate) fn update(session: &mut Session, msg: Msg, painter: &mut TestPainter) -> Vec<Effect> {
+    let effects = session::update(session, msg, painter);
+    assert_invariants(session);
+    effects
+}
+
+/// Assert what the documentation of [`Session`] says holds between two
+/// messages.
+pub(crate) fn assert_invariants(session: &Session) {
+    let phase = session.phase;
+    let sending = session.sending;
+    let runs = session.exec.running().is_some();
+    let ready = phase == Phase::Ready && runs;
+    for (name, holds) in [
+        (
+            "python",
+            session.python.is_some() || matches!(phase, Phase::Off | Phase::Finding),
+        ),
+        ("cells", !runs || !matches!(phase, Phase::Off | Phase::Dead)),
+        ("sending", !sending || ready),
+        ("interrupt_due", !session.interrupt_due || sending),
+        ("interrupted", !session.interrupted || (ready && !sending)),
+        ("silent", !session.silent || phase == Phase::Ready),
+        (
+            "held",
+            session.held.is_empty() || sending || phase == Phase::Starting,
+        ),
+    ] {
+        assert!(
+            holds,
+            "{name} breaks in {phase:?}, sending: {sending}, a cell runs: {runs}"
+        );
+    }
+}
+
 /// Press the key `code` in `session`.
 pub(crate) fn press(
     session: &mut Session,
@@ -595,7 +631,25 @@ pub(crate) fn press(
 ) -> Vec<Effect> {
     let event = KeyEvent::new(code, KeyModifiers::NONE);
     let key = crate::keymap::key_from(event).expect("mapped");
-    crate::session::update(session, Msg::Key(key), painter)
+    update(session, Msg::Key(key), painter)
+}
+
+/// Press `Ctrl-C` in `session`.
+pub(crate) fn ctrl_c(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
+    let event = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let key = crate::keymap::key_from(event).expect("mapped");
+    update(session, Msg::Key(key), painter)
+}
+
+/// Press `c` twice in a row, as `ii` interrupts, returning what the second
+/// press asks for.
+pub(crate) fn press_twice(
+    session: &mut Session,
+    painter: &mut TestPainter,
+    c: char,
+) -> Vec<Effect> {
+    assert_eq!(press(session, painter, KeyCode::Char(c)), []);
+    press(session, painter, KeyCode::Char(c))
 }
 
 /// The search finds the Python of `/proj/.venv`.
@@ -638,8 +692,8 @@ pub(crate) fn idle(parent: &str) -> Msg {
 /// returning the effects of the start.
 pub(crate) fn until_execute(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
     assert_eq!(press(session, painter, KeyCode::Char('r')), [Effect::Find]);
-    let _ = crate::session::update(session, found(), painter);
-    crate::session::update(session, started(), painter)
+    let _ = update(session, found(), painter);
+    update(session, started(), painter)
 }
 
 /// A renderer that draws images with half-blocks.

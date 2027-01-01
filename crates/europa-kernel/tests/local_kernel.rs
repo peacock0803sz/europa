@@ -3,11 +3,11 @@
 //! These tests need a Python with `ipykernel` and never run inside plain
 //! `cargo test`: they are all `#[ignore]`d and take their interpreter from
 //! `EUROPA_KERNEL_PYTHON`. Without that variable they fail loudly instead
-//! of passing silently. The one exception is `survives_parent_sigkill_child`,
-//! the child side of the `SIGKILL` probes, which returns at once unless a
-//! probe started it. Run them with `--test-threads=1`: `kill_all` kills
-//! every kernel in the process, and several tests compare the count of
-//! connection files in the shared temporary directory.
+//! of passing silently. The exceptions are the tests named `*_child`, the
+//! child side of tests that need a process of their own, which return at once
+//! unless their parent started them. Run them with `--test-threads=1`: several
+//! tests compare the count of connection files in the shared temporary
+//! directory.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use europa_core::{
     IopubMsg, KernelError, KernelEvent, KernelLaunch, KernelOp, KernelStatus, MsgId, ProcessExit,
-    SpawnError, SpawnErrorKind,
+    ReplyStatus, SpawnError, SpawnErrorKind,
 };
 use europa_kernel::{kill_all_kernels, KernelClient, LocalKernel};
 
@@ -953,9 +953,41 @@ async fn restart_failure() {
     assert_eq!(connection_files(), before);
 }
 
+/// Set for the child of [`kill_all`].
+const KILL_ALL_CHILD: &str = "EUROPA_KERNEL_KILL_ALL_CHILD";
+
+/// Run the ignored test `name` of this binary in a process of its own with
+/// `env` set, and assert that it ran and passed.
+fn run_child(name: &str, env: &[(&str, &std::ffi::OsStr)]) {
+    let output = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .args(["--exact", name, "--ignored", "--nocapture"])
+        .envs(env.iter().copied())
+        .env("EUROPA_KERNEL_PYTHON", python())
+        .output()
+        .expect("runs the child");
+    let printed = String::from_utf8_lossy(&output.stdout);
+    // A child may end the process itself, before the summary of the tests.
+    assert!(
+        output.status.success() && printed.contains("running 1 test"),
+        "{name} failed:\n{printed}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// `kill_all_kernels` stops the process from starting kernels, so the check
+/// runs in a child of this test binary.
+#[ignore]
+#[test]
+fn kill_all() {
+    run_child("kill_all_child", &[(KILL_ALL_CHILD, "1".as_ref())]);
+}
+
 #[ignore]
 #[tokio::test(flavor = "multi_thread")]
-async fn kill_all() {
+async fn kill_all_child() {
+    if std::env::var_os(KILL_ALL_CHILD).is_none() {
+        return;
+    }
     let mut first = spawn(launch()).await;
     let mut second = spawn(launch()).await;
     let _ = first.messages();
@@ -985,8 +1017,8 @@ async fn unbounded_request_timeout() {
     let mut args = launch();
     args.request_timeout = Duration::MAX;
     let kernel = spawn(args).await;
-    // Requests have no deadline here, so bound them in the test to fail
-    // rather than hang if a reply is lost.
+    // `kernel_info` has no deadline here, so bound it in the test to fail
+    // rather than hang if a reply is lost. An interrupt has one of its own.
     let bounded = Duration::from_secs(30);
     tokio::time::timeout(bounded, kernel.kernel_info())
         .await
@@ -1417,4 +1449,596 @@ async fn interrupt_then_shutdown() {
     wait_for_file(&ready).await;
     let took = interrupt_and_shutdown(&kernel).await;
     assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_kernel_is_reported_and_so_is_its_return() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    let pid = kernel.process_id().expect("running");
+    let id = kernel
+        .execute("import time\nfor i in range(30):\n    print(i, flush=True)\n    time.sleep(0.2)")
+        .await
+        .expect("sends");
+    let mut seen = Vec::new();
+    recv_match(&events, Duration::from_secs(10), |event| {
+        seen.push(event.clone());
+        matches!(event, KernelEvent::Iopub(IopubMsg::Stream { parent, .. }) if *parent == id)
+    });
+    // A stopped process echoes nothing, unlike one that computes.
+    signal(pid, libc::SIGSTOP);
+    let stopped = Instant::now();
+    recv_match(&events, Duration::from_secs(10), |event| {
+        seen.push(event.clone());
+        *event == KernelEvent::Unresponsive
+    });
+    println!("unresponsive after {:?}", stopped.elapsed());
+    signal(pid, libc::SIGCONT);
+    let resumed = Instant::now();
+    recv_match(&events, Duration::from_secs(5), |event| {
+        seen.push(event.clone());
+        *event == KernelEvent::Responsive
+    });
+    println!("responsive after {:?}", resumed.elapsed());
+    seen.extend(collect_until(&events, &id, Duration::from_secs(20)));
+    seen.extend(drain(&events, Duration::from_millis(1500)));
+
+    let printed: String = seen
+        .iter()
+        .filter_map(|event| match event {
+            KernelEvent::Iopub(IopubMsg::Stream { parent, text, .. }) if *parent == id => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let expected: String = (0..30).map(|i| format!("{i}\n")).collect();
+    assert_eq!(printed, expected, "the cell did not go on");
+    assert_eq!(lifecycle_counts(&seen), (0, 0), "no death and no restart");
+    let silences = seen
+        .iter()
+        .filter(|event| **event == KernelEvent::Unresponsive)
+        .count();
+    assert_eq!(silences, 1, "{seen:?}");
+    kernel.shutdown().await.expect("shutdown");
+    assert_gone_now(pid);
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_kernel_is_not_reported() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    // `PyDLL` keeps the GIL for the whole call, unlike `CDLL`, so the first 20
+    // seconds run no Python thread at all; the sums after it hold it in turns.
+    let id = kernel
+        .execute(
+            "import ctypes, time\n\
+             ctypes.PyDLL(None).sleep(20)\n\
+             end = time.monotonic() + 40\n\
+             while time.monotonic() < end:\n    sum(range(10**7))",
+        )
+        .await
+        .expect("sends");
+    let got = collect_until(&events, &id, Duration::from_secs(120));
+    assert!(
+        !got.contains(&KernelEvent::Unresponsive),
+        "a busy kernel reads as silent: {got:?}"
+    );
+    assert!(got.iter().any(|event| matches!(
+        event,
+        KernelEvent::ExecuteReply {
+            status: ReplyStatus::Ok,
+            ..
+        }
+    )));
+    kernel.shutdown().await.expect("shutdown");
+}
+
+/// Wait for the run `id` to print `marker` on standard output, returning the
+/// text it printed up to then.
+fn printed_until(events: &Receiver<KernelEvent>, id: &MsgId, marker: &str) -> String {
+    let mut printed = String::new();
+    recv_match(events, Duration::from_secs(10), |event| {
+        if let KernelEvent::Iopub(IopubMsg::Stream { parent, text, .. }) = event {
+            if parent == id {
+                printed.push_str(text);
+            }
+        }
+        printed.contains(marker)
+    });
+    printed
+}
+
+/// Whether `got` holds the `KeyboardInterrupt` and the failed reply of `id`.
+fn interrupted(got: &[KernelEvent], id: &MsgId) -> bool {
+    let error = got.iter().any(|event| {
+        matches!(
+            event,
+            KernelEvent::Iopub(IopubMsg::Error { parent, ename, .. })
+                if parent == id && ename == "KeyboardInterrupt"
+        )
+    });
+    let reply = got.iter().any(|event| {
+        matches!(
+            event,
+            KernelEvent::ExecuteReply { parent, status: ReplyStatus::Error, .. } if parent == id
+        )
+    });
+    error && reply
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupts_a_sleep_loop_every_time() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    printed(&kernel, &events, "import time\nx = 42").await;
+    for round in 0..20 {
+        let id = kernel
+            .execute("print('started', flush=True)\nwhile True:\n    time.sleep(0.1)")
+            .await
+            .expect("sends");
+        printed_until(&events, &id, "started");
+        let start = Instant::now();
+        kernel
+            .interrupt()
+            .await
+            .unwrap_or_else(|error| panic!("round {round} interrupts: {error:?}"));
+        let got = collect_until(&events, &id, Duration::from_secs(10));
+        let took = start.elapsed();
+        assert!(interrupted(&got, &id), "round {round}: {got:?}");
+        assert!(took < Duration::from_secs(2), "round {round} took {took:?}");
+    }
+    assert_eq!(printed(&kernel, &events, "print(x)").await, "42\n");
+    kernel.shutdown().await.expect("shutdown");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupts_the_processes_of_a_cell() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    let id = kernel
+        .execute(
+            "import subprocess\n\
+             child = subprocess.Popen(['sleep', '60'])\n\
+             print(child.pid, flush=True)\n\
+             child.wait()",
+        )
+        .await
+        .expect("sends");
+    let printed = printed_until(&events, &id, "\n");
+    let pid: u32 = printed.trim().parse().expect("the pid of sleep");
+    let start = Instant::now();
+    kernel.interrupt().await.expect("interrupt");
+    let got = collect_until(&events, &id, Duration::from_secs(10));
+    assert!(interrupted(&got, &id), "{got:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_gone(pid);
+    kernel.shutdown().await.expect("shutdown");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupts_without_the_control_channel() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    // Without its handler, the control thread never answers the request, as
+    // when an extension holds the GIL.
+    let id = kernel
+        .execute(
+            "get_ipython().kernel.control_handlers.pop('interrupt_request')\n\
+             import subprocess\n\
+             child = subprocess.Popen(['sleep', '60'])\n\
+             print(child.pid, flush=True)\n\
+             child.wait()",
+        )
+        .await
+        .expect("sends");
+    let printed = printed_until(&events, &id, "\n");
+    let pid: u32 = printed.trim().parse().expect("the pid of sleep");
+    let interrupt = kernel.interrupt();
+    recv_match(&events, Duration::from_secs(4), |event| {
+        matches!(
+            event,
+            KernelEvent::Iopub(IopubMsg::Error { parent, ename, .. })
+                if *parent == id && ename == "KeyboardInterrupt"
+        )
+    });
+    interrupt.await.expect("interrupt");
+    // The signal reaches the processes of the cell as the request does.
+    assert_gone(pid);
+    kernel.shutdown().await.expect("shutdown");
+}
+
+/// How one run ended after it was interrupted.
+#[derive(Default)]
+struct Ending {
+    reply: bool,
+    idle: bool,
+    died: bool,
+}
+
+impl Ending {
+    fn any(&self) -> bool {
+        self.reply || self.idle || self.died
+    }
+
+    /// Read events for up to `wait`, and for up to a second more once a reply
+    /// or an idle status of `id` arrived without the other.
+    fn read(&mut self, events: &Receiver<KernelEvent>, id: &MsgId, wait: Duration) {
+        let mut deadline = Instant::now() + wait;
+        while !(self.reply && self.idle) && !self.died {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(event) = events.recv_timeout(left) else {
+                return;
+            };
+            match event {
+                KernelEvent::ExecuteReply { parent, .. } if parent == *id => self.reply = true,
+                KernelEvent::Status {
+                    parent: Some(parent),
+                    state: KernelStatus::Idle,
+                } if parent == *id => self.idle = true,
+                KernelEvent::Died { .. } => self.died = true,
+                _ => continue,
+            }
+            deadline = Instant::now() + Duration::from_secs(1);
+        }
+    }
+}
+
+/// Start a new kernel in place of one that an interrupt ended.
+async fn revive(kernel: &LocalKernel, events: &Receiver<KernelEvent>) {
+    kernel.restart().await.expect("restarts");
+    recv_match(events, Duration::from_secs(30), |event| {
+        matches!(event, KernelEvent::Restarted { .. })
+    });
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn every_interrupted_run_ends() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    let (mut only_idle, mut discarded, mut deaths) = (0, 0, 0);
+    for round in 0..200_u64 {
+        // The first half is interrupted while the kernel prepares the cell, the
+        // second half around the cleanup after it.
+        let (code, delay) = if round < 100 {
+            ("while True: pass", None)
+        } else {
+            ("pass", Some(Duration::from_millis(round % 21)))
+        };
+        let id = kernel.execute(code).await.expect("sends");
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let mut ending = Ending::default();
+        for _ in 0..5 {
+            // A kernel that the SIGINT ended fails the request, and its death
+            // is read below.
+            match kernel.interrupt().await {
+                Ok(()) | Err(KernelError::Dead { .. }) => {}
+                Err(error) => panic!("round {round} interrupts: {error:?}"),
+            }
+            ending.read(&events, &id, Duration::from_secs(1));
+            if ending.any() {
+                break;
+            }
+            discarded += 1;
+        }
+        assert!(ending.any(), "round {round}: no end after five interrupts");
+        if ending.died {
+            deaths += 1;
+            revive(&kernel, &events).await;
+        } else if !ending.reply {
+            only_idle += 1;
+        }
+    }
+    println!(
+        "runs that went idle without a reply: {only_idle}, \
+         interrupts that did nothing: {discarded}, deaths: {deaths}"
+    );
+    assert!(deaths <= 2, "{deaths} of 200 runs killed the kernel");
+    kernel.shutdown().await.expect("shutdown");
+}
+
+/// A cell that starts a `sleep` process, prints its pid, and then sleeps for
+/// good, ignoring interrupts when `ignores_int` is set.
+fn sleeping_cell(ignores_int: bool) -> String {
+    let ignore = if ignores_int {
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+    } else {
+        ""
+    };
+    format!(
+        "import signal, subprocess, time\n{ignore}\
+         child = subprocess.Popen(['sleep', '60'])\n\
+         print(child.pid, flush=True)\n\
+         while True:\n    time.sleep(0.1)"
+    )
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn restarts_a_running_kernel_in_time() {
+    for (name, ignores_int, stopped, limit) in [
+        ("sleeping", false, false, Duration::from_secs(12)),
+        ("ignoring", true, false, Duration::from_secs(16)),
+        ("stopped", false, true, Duration::from_secs(16)),
+    ] {
+        let mut kernel = spawn(launch()).await;
+        let events = kernel.messages().expect("channel");
+        let old_pid = kernel.process_id().expect("running");
+        let old_file = kernel.connection_file().expect("file");
+        let id = kernel
+            .execute(&sleeping_cell(ignores_int))
+            .await
+            .expect("sends");
+        let sleep_pid: u32 = printed_until(&events, &id, "\n")
+            .trim()
+            .parse()
+            .expect("the pid of sleep");
+        if stopped {
+            signal(old_pid, libc::SIGSTOP);
+        }
+        let start = Instant::now();
+        // As a viewer restarts a busy kernel: without waiting for the reply.
+        drop(kernel.interrupt());
+        kernel
+            .restart()
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        recv_match(&events, limit, |event| {
+            matches!(event, KernelEvent::Restarted { .. })
+        });
+        let took = start.elapsed();
+        println!("{name}: restarted after {took:?}");
+        assert!(took < limit, "{name}: {took:?}");
+        assert_gone_now(old_pid);
+        assert_gone(sleep_pid);
+        assert!(!old_file.exists(), "{name}");
+        assert_eq!(printed(&kernel, &events, "print(1)").await, "1\n");
+        kernel.shutdown().await.expect("shutdown");
+    }
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn ten_restarts_leave_one_kernel() {
+    let before = connection_files();
+    let kernel = spawn(launch()).await;
+    let mut old = Vec::new();
+    for round in 0..10 {
+        old.push(kernel.process_id().expect("running"));
+        kernel
+            .restart()
+            .await
+            .unwrap_or_else(|error| panic!("round {round}: {error}"));
+    }
+    for pid in old {
+        assert_gone_now(pid);
+    }
+    assert_eq!(connection_files(), before + 1);
+    let pid = kernel.process_id().expect("running");
+    kernel.shutdown().await.expect("shutdown");
+    assert_gone_now(pid);
+    assert_eq!(connection_files(), before);
+}
+
+/// Wait for the pid that a script writes to `path`.
+async fn written_pid(path: &Path) -> u32 {
+    let start = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if let Some(pid) = text.strip_suffix('\n').and_then(|pid| pid.parse().ok()) {
+            return pid;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no pid written");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait at most two seconds until the processes `pids` are gone and there are
+/// as many connection files as `before`.
+fn assert_dropped(pids: &[u32], before: usize) {
+    let start = Instant::now();
+    while !pids.iter().all(|&pid| is_gone(pid)) || connection_files() != before {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "left: {:?} alive, {} files",
+            pids.iter()
+                .filter(|&&pid| !is_gone(pid))
+                .collect::<Vec<_>>(),
+            connection_files() - before
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_hangs_can_be_dropped() {
+    let before = connection_files();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pid_file = dir.path().join("pid");
+    let hang = format!("echo $$ > '{}'\nexec sleep 600", pid_file.display());
+
+    // A start that hangs in its handshake.
+    let stuck = script(dir.path(), "stuck-python", &hang);
+    let pid = tokio::select! {
+        spawned = LocalKernel::spawn(KernelLaunch::new(&stuck, "python3")) => {
+            panic!("the spawn finished: {:?}", spawned.map(|_| ()))
+        }
+        pid = written_pid(&pid_file) => pid,
+    };
+    assert_dropped(&[pid], before);
+
+    // A restart that hangs in the handshake of the new kernel.
+    std::fs::remove_file(&pid_file).expect("removes");
+    let mark = dir.path().join("hang");
+    let later = script(
+        dir.path(),
+        "later-python",
+        &format!(
+            "if [ -e '{}' ]; then {hang}; fi\nexec '{}' \"$@\"",
+            mark.display(),
+            python().display()
+        ),
+    );
+    let kernel = spawn(KernelLaunch::new(&later, "python3")).await;
+    let old_pid = kernel.process_id().expect("running");
+    std::fs::write(&mark, "").expect("writes");
+    drop(kernel.restart());
+    let new_pid = written_pid(&pid_file).await;
+    drop(kernel);
+    assert_dropped(&[old_pid, new_pid], before);
+
+    // A restart that still waits for the old kernel to end.
+    let ready = dir.path().join("ready");
+    let kernel = spawn(launch()).await;
+    let pid = kernel.process_id().expect("running");
+    kernel
+        .execute(&format!(
+            "import pathlib, signal, time\n\
+             signal.signal(signal.SIGINT, signal.SIG_IGN)\n\
+             pathlib.Path(r'{}').write_text('x')\n\
+             time.sleep(60)",
+            ready.display()
+        ))
+        .await
+        .expect("sends");
+    wait_for_file(&ready).await;
+    drop(kernel.restart());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!is_gone(pid), "the old kernel did not wait out its grace");
+    drop(kernel);
+    assert_dropped(&[pid], before);
+}
+
+/// Set for the child of [`nothing_is_left_behind`], to the state of the kernel
+/// and the way to end it, such as `stopping drop`.
+const LEFT_BEHIND: &str = "EUROPA_KERNEL_LEFT_BEHIND";
+
+/// A kernel in every state that is hard to stop, ended in every way, leaves
+/// neither a process nor a connection file.
+#[ignore]
+#[test]
+fn nothing_is_left_behind() {
+    for state in ["stopping", "starting", "frozen"] {
+        for ending in ["shutdown", "drop", "kill_all"] {
+            let case = format!("{state} {ending}");
+            let dir = tempfile::tempdir().expect("temp dir");
+            run_child(
+                "nothing_is_left_behind_child",
+                &[
+                    (LEFT_BEHIND, case.as_ref()),
+                    ("TMPDIR", dir.path().as_os_str()),
+                ],
+            );
+            let pids = std::fs::read_to_string(dir.path().join("pids")).expect("reads");
+            let pids: Vec<u32> = pids
+                .lines()
+                .map(|pid| pid.parse().expect("a pid"))
+                .collect();
+            assert!(!pids.is_empty(), "{case}: no kernel started");
+            let connection_files = || {
+                std::fs::read_dir(dir.path())
+                    .expect("lists")
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with("europa-kernel-"))
+                    .collect::<Vec<_>>()
+            };
+            let start = Instant::now();
+            while !pids.iter().all(|&pid| is_gone(pid)) || !connection_files().is_empty() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "{case}: {:?} alive, {:?} left",
+                    pids.iter()
+                        .filter(|&&pid| !is_gone(pid))
+                        .collect::<Vec<_>>(),
+                    connection_files()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_left_behind_child() {
+    let Some(case) = std::env::var_os(LEFT_BEHIND) else {
+        return;
+    };
+    let case = case.into_string().expect("a case");
+    let (state, ending) = case.split_once(' ').expect("a state and an ending");
+    let dir = std::env::temp_dir();
+    let (pids, slow) = (dir.join("pids"), dir.join("slow"));
+    // Every interpreter notes its pid, and one started once `slow` exists hangs.
+    let wrapper = script(
+        &dir,
+        "noting-python",
+        &format!(
+            "echo $$ >> '{}'\nif [ -e '{}' ]; then exec sleep 600; fi\nexec '{}' \"$@\"",
+            pids.display(),
+            slow.display(),
+            python().display()
+        ),
+    );
+    let mut launch = KernelLaunch::new(&wrapper, "python3");
+    launch.shutdown_grace = Duration::from_secs(5);
+    let kernel = spawn(launch).await;
+    let pid = kernel.process_id().expect("running");
+    match state {
+        "stopping" => {
+            let ready = dir.join("ready");
+            kernel
+                .execute(&format!(
+                    "import pathlib, signal, time\n\
+                     signal.signal(signal.SIGINT, signal.SIG_IGN)\n\
+                     pathlib.Path(r'{}').write_text('x')\n\
+                     time.sleep(60)",
+                    ready.display()
+                ))
+                .await
+                .expect("sends");
+            wait_for_file(&ready).await;
+            drop(kernel.restart());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        "starting" => {
+            std::fs::write(&slow, "").expect("writes");
+            drop(kernel.restart());
+            let start = Instant::now();
+            while std::fs::read_to_string(&pids)
+                .expect("reads")
+                .lines()
+                .count()
+                < 2
+            {
+                assert!(start.elapsed() < Duration::from_secs(10), "no new kernel");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        "frozen" => signal(pid, libc::SIGSTOP),
+        other => panic!("no state {other}"),
+    }
+    match ending {
+        "shutdown" => kernel.shutdown().await.expect("shutdown"),
+        "drop" => drop(kernel),
+        "kill_all" => {
+            kill_all_kernels();
+            // As the signal thread of a viewer, which ends the program at once.
+            std::process::exit(0);
+        }
+        other => panic!("no ending {other}"),
+    }
 }

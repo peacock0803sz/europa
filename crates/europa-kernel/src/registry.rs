@@ -61,8 +61,9 @@ impl Registry {
     /// Only the mark is set when the lock is held elsewhere; the rest is best
     /// effort.
     pub(crate) fn kill_all(&self) {
-        // The mark comes before the list is read, and a probe reads it after
-        // registering, so a child cannot slip between the two unnoticed.
+        // The mark comes before the list is read, and a probe and a start of a
+        // kernel read it after registering, so a child cannot slip between the
+        // two unnoticed.
         self.stopped.store(true, Ordering::SeqCst);
         let live = match self.live.try_lock() {
             Ok(live) => live,
@@ -84,17 +85,17 @@ pub(crate) static GLOBAL: Registry = Registry::new();
 /// Best-effort `SIGKILL` of every live kernel and discovery probe process
 /// group, then removal of each connection file.
 ///
-/// Meant for panic hooks and signal handling. After it, discovery leaves no
-/// new probe running for the rest of the process: one that was already
-/// starting is killed as soon as it is listed. It never blocks: when the
-/// registry lock is held, even by the interrupted thread itself, it returns
-/// without killing anything, though new probes are still refused. Besides
-/// setting an atomic flag, it only calls `try_lock`, `kill`, and `unlink`, and
-/// it does not wait for the children to exit. A child that has just ended may
-/// stay listed until its owner forgets it, so in that short window a signal
-/// can reach its freed group id. A long connection file path makes the
-/// removal allocate, so a raw signal handler should prefer a flag that a
-/// normal thread acts on.
+/// Meant for panic hooks and signal handling. After it, neither a kernel nor a
+/// discovery probe starts for the rest of the process, restarts included: one
+/// that was already starting is stopped as soon as it is listed. It never
+/// blocks: when the registry lock is held, even by the interrupted thread
+/// itself, it returns without killing anything, though new children are still
+/// refused. Besides setting an atomic flag, it only calls `try_lock`, `kill`,
+/// and `unlink`, and it does not wait for the children to exit. A child that
+/// has just ended may stay listed until its owner forgets it, so in that short
+/// window a signal can reach its freed group id. A long connection file path
+/// makes the removal allocate, so a raw signal handler should prefer a flag
+/// that a normal thread acts on.
 pub fn kill_all_kernels() {
     GLOBAL.kill_all();
 }

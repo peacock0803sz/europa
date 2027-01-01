@@ -633,9 +633,16 @@ fn bench() {
 }
 
 #[test]
-fn run_and_close_keys_only_end_a_pending_g() {
+fn the_keys_of_the_session_only_end_a_pending_g() {
     let notebook = common::large_notebook(10);
-    for key in [Key::RunCell, Key::RunAll, Key::Close] {
+    for key in [
+        Key::RunCell,
+        Key::RunAll,
+        Key::Close,
+        Key::Interrupt,
+        Key::InterruptPrefix,
+        Key::RestartPrefix,
+    ] {
         let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
         let _ = recorder.take_calls();
         let _ = crate::viewer::update(&mut viewer, Input::Key(Key::GPrefix), &mut recorder);
@@ -647,7 +654,7 @@ fn run_and_close_keys_only_end_a_pending_g() {
         assert!(recorder.take_calls().is_empty(), "{key:?}");
     }
     let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
-    let effect = crate::viewer::update(&mut viewer, Input::Key(Key::Exit), &mut recorder);
+    let effect = crate::viewer::update(&mut viewer, Input::Key(Key::Quit), &mut recorder);
     assert_eq!(effect, Effect::Quit);
 }
 

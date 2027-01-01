@@ -413,3 +413,18 @@ fn an_empty_display_bundle_fires_a_pending_clear_too() {
     assert_eq!(shown(&book, "c1"), "display:{}");
     assert!(!exec.is_clear_pending(&m1()));
 }
+
+#[test]
+fn a_display_from_before_an_interrupt_can_still_be_updated() {
+    let (mut exec, mut book) = fresh();
+    deliver(&mut exec, &mut book, &[display("m1", Some("p"), "0%")]);
+    let _ = exec.apply(ExecEvent::CancelQueue);
+    let _ = exec.apply(ExecEvent::Reply {
+        parent: m1(),
+        status: europa_core::ReplyStatus::Error,
+    });
+    start(&mut exec, "c2", "m2");
+
+    deliver(&mut exec, &mut book, &[update("m2", "p", "100%")]);
+    assert_eq!(shown(&book, "c1"), shows("100%"));
+}

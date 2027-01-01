@@ -188,3 +188,17 @@ fn save_clears_dirty_twice() {
     ];
     insta::assert_snapshot!("exec-save", trace(&events));
 }
+
+#[test]
+fn cancelling_the_queue_keeps_the_running_cell() {
+    let events = vec![
+        enqueue("c1"),
+        enqueue("c2"),
+        enqueue("c3"),
+        sent("c1", "m1"),
+        ExecEvent::CancelQueue,
+        reply("m1", ReplyStatus::Error),
+        enqueue("c2"),
+    ];
+    insta::assert_snapshot!("exec-cancel-queue", trace(&events));
+}

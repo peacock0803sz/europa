@@ -12,7 +12,7 @@ pub(crate) fn key_from(event: KeyEvent) -> Option<Key> {
     if matches!(event.code, KeyCode::Char('c') | KeyCode::Char('C'))
         && event.modifiers.contains(KeyModifiers::CONTROL)
     {
-        return Some(Key::Exit);
+        return Some(Key::Interrupt);
     }
     if event.modifiers.contains(KeyModifiers::CONTROL)
         || event.modifiers.contains(KeyModifiers::ALT)
@@ -30,6 +30,8 @@ pub(crate) fn key_from(event: KeyEvent) -> Option<Key> {
         KeyCode::Char('[') => Some(Key::PrevCell),
         KeyCode::Char('g') => Some(Key::GPrefix),
         KeyCode::Char('G') => Some(Key::Bottom),
+        KeyCode::Char('i') => Some(Key::InterruptPrefix),
+        KeyCode::Char('0') => Some(Key::RestartPrefix),
         _ => Some(Key::Other),
     }
 }

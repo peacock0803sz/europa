@@ -13,10 +13,37 @@ fn press(code: KeyCode) -> Option<Key> {
 fn quit_keys_end_the_viewer() {
     assert_eq!(press(KeyCode::Char('q')), Some(Key::Quit));
     assert_eq!(press(KeyCode::Char('Q')), Some(Key::Quit));
-    assert_eq!(
-        key_from(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-        Some(Key::Exit)
-    );
+}
+
+#[test]
+fn ctrl_c_and_i_are_the_keys_that_interrupt() {
+    for modifiers in [
+        KeyModifiers::CONTROL,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ] {
+        for c in ['c', 'C'] {
+            let event = crate::tests::common::key_with(KeyCode::Char(c), modifiers);
+            assert_eq!(key_from(event), Some(Key::Interrupt), "{c} {modifiers:?}");
+        }
+    }
+    assert_eq!(press(KeyCode::Char('i')), Some(Key::InterruptPrefix));
+    for (code, modifiers) in [
+        (KeyCode::Char('i'), KeyModifiers::ALT),
+        (KeyCode::Char('i'), KeyModifiers::CONTROL),
+        (KeyCode::Char('I'), KeyModifiers::SHIFT),
+    ] {
+        let event = crate::tests::common::key_with(code, modifiers);
+        assert_eq!(key_from(event), Some(Key::Other), "{code:?} {modifiers:?}");
+    }
+}
+
+#[test]
+fn zero_is_the_key_that_restarts() {
+    assert_eq!(press(KeyCode::Char('0')), Some(Key::RestartPrefix));
+    for modifiers in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+        let event = crate::tests::common::key_with(KeyCode::Char('0'), modifiers);
+        assert_eq!(key_from(event), Some(Key::Other), "{modifiers:?}");
+    }
 }
 
 #[test]
