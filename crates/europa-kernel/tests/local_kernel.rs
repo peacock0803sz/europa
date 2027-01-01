@@ -1634,13 +1634,15 @@ async fn interrupts_without_the_control_channel() {
     let id = kernel
         .execute(
             "get_ipython().kernel.control_handlers.pop('interrupt_request')\n\
-             import time\n\
-             print('started', flush=True)\n\
-             while True:\n    time.sleep(0.1)",
+             import subprocess\n\
+             child = subprocess.Popen(['sleep', '60'])\n\
+             print(child.pid, flush=True)\n\
+             child.wait()",
         )
         .await
         .expect("sends");
-    printed_until(&events, &id, "started");
+    let printed = printed_until(&events, &id, "\n");
+    let pid: u32 = printed.trim().parse().expect("the pid of sleep");
     let interrupt = kernel.interrupt();
     recv_match(&events, Duration::from_secs(4), |event| {
         matches!(
@@ -1650,6 +1652,8 @@ async fn interrupts_without_the_control_channel() {
         )
     });
     interrupt.await.expect("interrupt");
+    // The signal reaches the processes of the cell as the request does.
+    assert_gone(pid);
     kernel.shutdown().await.expect("shutdown");
 }
 
