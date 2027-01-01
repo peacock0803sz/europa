@@ -409,3 +409,65 @@ fn removed_running_cell_leaves_no_trace() {
     assert_eq!(state.running(), Some("c2"));
     assert_eq!(state.state("c1"), CellExecState::Idle);
 }
+
+#[test]
+fn cancelling_the_queue_leaves_the_running_cell() {
+    use europa_core::{CellExecState, ReplyStatus};
+    let mut state = ExecState::default();
+    let _ = apply(&mut state, enqueue("c1"));
+    let _ = apply(&mut state, sent("c1", "m1"));
+    let _ = apply(&mut state, enqueue("c2"));
+    let _ = apply(&mut state, enqueue("c3"));
+    let dirty = state.is_dirty();
+
+    let applied = apply(&mut state, ExecEvent::CancelQueue);
+    assert_eq!(applied.effect, None);
+    assert_eq!(applied.cell, None);
+    assert_eq!(applied.cancelled, ["c2", "c3"]);
+    assert_eq!(state.state("c1"), CellExecState::Running);
+    assert_eq!(state.state("c2"), CellExecState::Idle);
+    assert_eq!(state.state("c3"), CellExecState::Idle);
+    assert_eq!(state.is_dirty(), dirty);
+    assert_eq!(state.cell_for(&MsgId::new("m1")), Some("c1"));
+
+    // The running cell ends as it would have without the cancellation.
+    let parent = MsgId::new("m1");
+    let applied = apply(&mut state, ExecEvent::Output { parent });
+    assert_eq!(applied.cell, Some("c1".to_owned()));
+    let applied = apply(&mut state, reply("m1", ReplyStatus::Ok));
+    assert_eq!(applied.effect, None);
+    assert_eq!(state.state("c1"), CellExecState::Done);
+}
+
+#[test]
+fn a_cell_cancelled_from_the_queue_reads_as_idle() {
+    use europa_core::{CellExecState, ReplyStatus};
+    let mut state = ExecState::default();
+    let _ = apply(&mut state, enqueue("c2"));
+    let _ = apply(&mut state, sent("c2", "m0"));
+    let _ = apply(&mut state, reply("m0", ReplyStatus::Ok));
+    let _ = apply(&mut state, enqueue("c1"));
+    let _ = apply(&mut state, sent("c1", "m1"));
+    let _ = apply(&mut state, enqueue("c2"));
+    let _ = apply(&mut state, ExecEvent::CancelQueue);
+    assert_eq!(state.state("c2"), CellExecState::Idle, "not done any more");
+
+    // The running cell waiting for a rerun only loses the rerun.
+    let _ = apply(&mut state, enqueue("c1"));
+    let applied = apply(&mut state, ExecEvent::CancelQueue);
+    assert_eq!(applied.cancelled, ["c1"]);
+    assert_eq!(state.state("c1"), CellExecState::Running);
+}
+
+#[test]
+fn cancelling_keeps_a_pending_clear_and_ignores_an_empty_queue() {
+    let pending = r#"{"queue":["c2"],"running":{"cell_id":"c1","msg_id":"m1","idle_seen":false},"results":{},"correlation":{"m1":"c1"},"dirty":false,"pending_clear":["m1"]}"#;
+    let mut state: ExecState = serde_json::from_str(pending).expect("a valid state");
+    let _ = apply(&mut state, ExecEvent::CancelQueue);
+    assert!(state.is_clear_pending(&MsgId::new("m1")));
+
+    let before = state.clone();
+    let applied = apply(&mut state, ExecEvent::CancelQueue);
+    assert_eq!(applied, Applied::default());
+    assert_eq!(state, before);
+}

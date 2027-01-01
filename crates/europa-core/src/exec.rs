@@ -443,16 +443,11 @@ impl ExecState {
                     ReplyStatus::Ok => Outcome::Done,
                     ReplyStatus::Error | ReplyStatus::Aborted => Outcome::Error,
                 };
-                // A failure takes every waiting cell off the queue. Their
-                // earlier results go too, or a cell that was queued again
-                // while it ran, and then succeeded, would read as done.
-                let cancelled: Vec<String> = match outcome {
+                // A failure takes every waiting cell off the queue.
+                let cancelled = match outcome {
                     Outcome::Done => Vec::new(),
-                    Outcome::Error => self.queue.drain(..).collect(),
+                    Outcome::Error => self.cancel_queue(),
                 };
-                for cell_id in &cancelled {
-                    self.results.remove(cell_id);
-                }
                 // Set after the cancelled results are gone, so that a failed
                 // cell that was also waiting for a rerun keeps its error.
                 self.results.insert(running.cell_id.clone(), outcome);
@@ -530,8 +525,23 @@ impl ExecState {
                 self.dirty = false;
                 Applied::default()
             }
-            ExecEvent::CancelQueue => todo!(),
+            ExecEvent::CancelQueue => Applied {
+                effect: None,
+                cell: None,
+                cancelled: self.cancel_queue(),
+            },
         }
+    }
+
+    /// Take every waiting cell off the queue and return their ids in queue
+    /// order. Their earlier results go too, or a cell that was queued again
+    /// while it ran, and then succeeded, would read as done.
+    fn cancel_queue(&mut self) -> Vec<String> {
+        let cancelled: Vec<String> = self.queue.drain(..).collect();
+        for cell_id in &cancelled {
+            self.results.remove(cell_id);
+        }
+        cancelled
     }
 
     fn promote(&mut self) -> Option<ExecEffect> {
