@@ -284,6 +284,7 @@ pub(crate) async fn frames_until<B: Backend>(
             frames.last()
         );
         let turn = tokio::time::timeout_at(deadline, driver.turn()).await;
+        common::assert_invariants(driver.session());
         match turn.unwrap_or_else(|_| panic!("no such frame: {:?}", frames.last())) {
             Turn::Draw => {
                 let (screen, images) = driver.parts();

@@ -181,6 +181,8 @@ pub(crate) trait CellPainter {
 /// These hold between any two calls of [`update`]:
 ///
 /// - `python` is set while `phase` is `Starting`, `Ready` or `Dead`.
+/// - While `phase` is `Off` or `Dead`, no cell is running or queued. The next
+///   one asked for is then the one that starts a kernel.
 /// - While `sending` is set, `phase` is `Ready` and a cell is running.
 /// - While `interrupt_due` is set, `sending` is set too.
 /// - While `interrupted` is set, `phase` is `Ready`, a cell is running and

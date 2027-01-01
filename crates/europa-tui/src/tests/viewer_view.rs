@@ -12,8 +12,8 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 
 use crate::message::Message;
-use crate::session::{update, Msg, Timer};
-use crate::tests::common::{self, halfblocks, rows_of};
+use crate::session::{Msg, Timer};
+use crate::tests::common::{self, halfblocks, rows_of, update};
 use crate::tests::scripted;
 use crate::viewer_view::Screen;
 

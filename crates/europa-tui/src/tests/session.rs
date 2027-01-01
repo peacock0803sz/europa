@@ -13,8 +13,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::config::ConfigError;
 use crate::message::Message;
 use crate::notice::Notice;
-use crate::session::{update, Effect, FindError, Msg, Phase, Session, Timer};
-use crate::tests::common::{self, TestPainter};
+use crate::session::{Effect, FindError, Msg, Phase, Session, Timer};
+use crate::tests::common::{self, update, TestPainter};
 use crate::tests::scripted;
 use crate::viewer::{Key, Position};
 
@@ -1283,6 +1283,18 @@ fn an_interrupt_during_a_send_that_ends_the_run_is_not_sent() {
     assert_eq!(update(&mut session, common::sent("m1"), &mut painter), []);
     assert_eq!(state(&session, 0), CellExecState::Done);
     assert_eq!(notice(&session), None);
+
+    // Nor is the cell interrupted that was asked for after it.
+    let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let done = common::reply("m1", ReplyStatus::Ok);
+    let _ = update(&mut session, done, &mut painter);
+    let effects = update(&mut session, common::sent("m1"), &mut painter);
+    assert_eq!(effects, [execute("b")]);
+    assert_eq!(update(&mut session, common::sent("m2"), &mut painter), []);
 }
 
 #[test]
@@ -1987,6 +1999,16 @@ fn what_the_old_kernel_still_says_is_dropped() {
     let replaced = Msg::Kernel(KernelEvent::Iopub(replaced));
     assert_eq!(update(&mut session, replaced, &mut painter), []);
     assert!(!saved(&session).contains("after"));
+
+    // What overtook the result of a send is not taken for the new kernel's.
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = update(&mut session, common::died(), &mut painter);
+    let _ = restart_keys(&mut session, &mut painter);
+    let _ = update(&mut session, restarted(), &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let _ = update(&mut session, common::sent("m2"), &mut painter);
+    assert_eq!(session.screen().kernel, "busy");
 }
 
 const NOT_RESPONDING: &str = "The kernel is not responding. 00 restarts it.";

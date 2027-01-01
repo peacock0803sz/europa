@@ -174,6 +174,7 @@ async fn sent(log: &Log) -> (Driver<ScriptedBackend>, UnboundedSender<Event>) {
 async fn turn(driver: &mut Driver<ScriptedBackend>) -> Turn {
     let turn = tokio::time::timeout(Duration::from_secs(5), driver.turn());
     let turn = turn.await.expect("a turn in time");
+    common::assert_invariants(driver.session());
     if turn == Turn::Draw {
         driver.drew(Instant::now());
     }
