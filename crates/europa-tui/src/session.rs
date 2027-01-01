@@ -415,12 +415,9 @@ impl Session {
         match self.phase {
             Phase::Off => self.start_kernel(),
             Phase::Ready | Phase::Dead => {
-                // Asked before the reset, which forgets the running cell.
+                // Asked first, as leaving the kernel forgets the running cell.
                 let interrupt = self.exec.running().is_some();
-                self.reset();
-                self.held.clear();
-                self.hear_again();
-                self.phase = Phase::Restarting;
+                self.leave_kernel(Phase::Restarting);
                 vec![Effect::Restart { interrupt }]
             }
             Phase::Finding | Phase::Starting | Phase::Restarting => {
@@ -496,6 +493,18 @@ impl Session {
         notice::tidy(&mut self.notice, NoticeKind::Silent);
     }
 
+    /// Leave the kernel behind, or the search or the start of one, for `phase`.
+    ///
+    /// Every way out goes through here, as what stayed would count for the next
+    /// kernel: a cell still running would keep it from starting, an event put
+    /// aside would read as its own, and it would never take the silence back.
+    fn leave_kernel(&mut self, phase: Phase) {
+        self.reset();
+        self.held.clear();
+        self.hear_again();
+        self.phase = phase;
+    }
+
     /// Take every waiting cell off the queue, returning how many.
     fn cancel_queue(&mut self) -> usize {
         self.exec.apply(ExecEvent::CancelQueue).cancelled.len()
@@ -511,10 +520,7 @@ impl Session {
                 let running = self.exec.running();
                 let waiting = self.exec.queue().filter(|&cell| Some(cell) != running);
                 let cancelled = waiting.count() + usize::from(running.is_some());
-                self.reset();
-                // Reported by the kernel that is given up.
-                self.held.clear();
-                self.phase = Phase::Off;
+                self.leave_kernel(Phase::Off);
                 let stopped = notice::STOPPED;
                 notice::tell(&mut self.notice, NoticeKind::Plain, stopped, cancelled);
                 vec![Effect::Cancel]
@@ -625,9 +631,7 @@ impl Session {
                 }
             }
             KernelEvent::Died { exit, stderr_tail } => {
-                self.reset();
-                self.hear_again();
-                self.phase = Phase::Dead;
+                self.leave_kernel(Phase::Dead);
                 self.show(kernel_died_message(exit, &stderr_tail));
                 Vec::new()
             }
@@ -750,8 +754,7 @@ pub(crate) fn update(
             session.launch().map(Effect::Start).into_iter().collect()
         }
         Msg::Found(Err(error)) if session.phase == Phase::Finding => {
-            session.reset();
-            session.phase = Phase::Off;
+            session.leave_kernel(Phase::Off);
             session.show(error.to_string());
             Vec::new()
         }
@@ -768,10 +771,7 @@ pub(crate) fn update(
             }
         }
         Msg::Started(Err(error)) if session.phase == Phase::Starting => {
-            session.reset();
-            // No kernel is left to have reported them.
-            session.held.clear();
-            session.phase = Phase::Off;
+            session.leave_kernel(Phase::Off);
             session.show(error.to_string());
             Vec::new()
         }
@@ -833,8 +833,7 @@ pub(crate) fn update(
         }
         Msg::RestartFailed(error) if session.phase == Phase::Restarting => {
             // The cells asked for during the restart have no kernel to go to.
-            session.reset();
-            session.phase = Phase::Dead;
+            session.leave_kernel(Phase::Dead);
             session.show(error.to_string());
             Vec::new()
         }
