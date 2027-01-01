@@ -209,8 +209,10 @@ spawn returns when a restart is still spawning it, and whenever a kernel
 ends, whatever is left of its group is killed too. `kill_all_kernels` is the
 best-effort cleanup, which `europa` calls from its panic hook and from the
 thread that receives SIGHUP, SIGINT and SIGTERM; it also kills the interpreter
-that Python discovery is trying, and no further one is left running in that
-process. From a raw signal handler, set a flag that a normal thread acts on.
+that Python discovery is trying. Nothing starts in that process afterwards,
+neither a further interpreter nor a new kernel, so a restart in progress
+leaves none behind. From a raw signal handler, set a flag that a normal thread
+acts on.
 If Europa itself is killed with `SIGKILL`, the kernel still
 ends through the Linux parent-death signal and, on both Linux and macOS, the
 `JPY_PARENT_PID` watch in `ipykernel`, which checks about once a second.
