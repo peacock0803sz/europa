@@ -1503,3 +1503,183 @@ async fn a_busy_kernel_is_not_reported() {
     )));
     kernel.shutdown().await.expect("shutdown");
 }
+
+/// Wait for the run `id` to print `marker` on standard output, returning the
+/// text it printed up to then.
+fn printed_until(events: &Receiver<KernelEvent>, id: &MsgId, marker: &str) -> String {
+    let mut printed = String::new();
+    recv_match(events, Duration::from_secs(10), |event| {
+        if let KernelEvent::Iopub(IopubMsg::Stream { parent, text, .. }) = event {
+            if parent == id {
+                printed.push_str(text);
+            }
+        }
+        printed.contains(marker)
+    });
+    printed
+}
+
+/// Whether `got` holds the `KeyboardInterrupt` and the failed reply of `id`.
+fn interrupted(got: &[KernelEvent], id: &MsgId) -> bool {
+    let error = got.iter().any(|event| {
+        matches!(
+            event,
+            KernelEvent::Iopub(IopubMsg::Error { parent, ename, .. })
+                if parent == id && ename == "KeyboardInterrupt"
+        )
+    });
+    let reply = got.iter().any(|event| {
+        matches!(
+            event,
+            KernelEvent::ExecuteReply { parent, status: ReplyStatus::Error, .. } if parent == id
+        )
+    });
+    error && reply
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupts_a_sleep_loop_every_time() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    printed(&kernel, &events, "import time\nx = 42").await;
+    for round in 0..20 {
+        let id = kernel
+            .execute("print('started', flush=True)\nwhile True:\n    time.sleep(0.1)")
+            .await
+            .expect("sends");
+        printed_until(&events, &id, "started");
+        let start = Instant::now();
+        kernel
+            .interrupt()
+            .await
+            .unwrap_or_else(|error| panic!("round {round} interrupts: {error:?}"));
+        let got = collect_until(&events, &id, Duration::from_secs(10));
+        let took = start.elapsed();
+        assert!(interrupted(&got, &id), "round {round}: {got:?}");
+        assert!(took < Duration::from_secs(2), "round {round} took {took:?}");
+    }
+    assert_eq!(printed(&kernel, &events, "print(x)").await, "42\n");
+    kernel.shutdown().await.expect("shutdown");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupts_the_processes_of_a_cell() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    let id = kernel
+        .execute(
+            "import subprocess\n\
+             child = subprocess.Popen(['sleep', '60'])\n\
+             print(child.pid, flush=True)\n\
+             child.wait()",
+        )
+        .await
+        .expect("sends");
+    let printed = printed_until(&events, &id, "\n");
+    let pid: u32 = printed.trim().parse().expect("the pid of sleep");
+    let start = Instant::now();
+    kernel.interrupt().await.expect("interrupt");
+    let got = collect_until(&events, &id, Duration::from_secs(10));
+    assert!(interrupted(&got, &id), "{got:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_gone(pid);
+    kernel.shutdown().await.expect("shutdown");
+}
+
+/// How one run ended after it was interrupted.
+#[derive(Default)]
+struct Ending {
+    reply: bool,
+    idle: bool,
+    died: bool,
+}
+
+impl Ending {
+    fn any(&self) -> bool {
+        self.reply || self.idle || self.died
+    }
+
+    /// Read events for up to `wait`, and for up to a second more once a reply
+    /// or an idle status of `id` arrived without the other.
+    fn read(&mut self, events: &Receiver<KernelEvent>, id: &MsgId, wait: Duration) {
+        let mut deadline = Instant::now() + wait;
+        while !(self.reply && self.idle) && !self.died {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(event) = events.recv_timeout(left) else {
+                return;
+            };
+            match event {
+                KernelEvent::ExecuteReply { parent, .. } if parent == *id => self.reply = true,
+                KernelEvent::Status {
+                    parent: Some(parent),
+                    state: KernelStatus::Idle,
+                } if parent == *id => self.idle = true,
+                KernelEvent::Died { .. } => self.died = true,
+                _ => continue,
+            }
+            deadline = Instant::now() + Duration::from_secs(1);
+        }
+    }
+}
+
+/// Start a new kernel in place of one that an interrupt ended.
+async fn revive(kernel: &LocalKernel, events: &Receiver<KernelEvent>) {
+    kernel.restart().await.expect("restarts");
+    recv_match(events, Duration::from_secs(30), |event| {
+        matches!(event, KernelEvent::Restarted { .. })
+    });
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn every_interrupted_run_ends() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    let (mut only_idle, mut discarded, mut deaths) = (0, 0, 0);
+    for round in 0..200_u64 {
+        // The first half is interrupted while the kernel prepares the cell, the
+        // second half around the cleanup after it.
+        let (code, delay) = if round < 100 {
+            ("while True: pass", None)
+        } else {
+            ("pass", Some(Duration::from_millis(round % 21)))
+        };
+        let id = kernel.execute(code).await.expect("sends");
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let mut ending = Ending::default();
+        for _ in 0..5 {
+            // A kernel that the SIGINT ended fails the request, and its death
+            // is read below.
+            match kernel.interrupt().await {
+                Ok(()) | Err(KernelError::Dead { .. }) => {}
+                Err(error) => panic!("round {round} interrupts: {error:?}"),
+            }
+            ending.read(&events, &id, Duration::from_secs(1));
+            if ending.any() {
+                break;
+            }
+            discarded += 1;
+        }
+        assert!(ending.any(), "round {round}: no end after five interrupts");
+        if ending.died {
+            deaths += 1;
+            revive(&kernel, &events).await;
+        } else if !ending.reply {
+            only_idle += 1;
+        }
+    }
+    println!(
+        "runs that went idle without a reply: {only_idle}, \
+         interrupts that did nothing: {discarded}, deaths: {deaths}"
+    );
+    assert!(deaths <= 2, "{deaths} of 200 runs killed the kernel");
+    kernel.shutdown().await.expect("shutdown");
+}
