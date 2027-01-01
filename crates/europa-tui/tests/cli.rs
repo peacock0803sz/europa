@@ -85,10 +85,14 @@ fn help_prints_usage_to_stdout() {
             "directory of the notebook",
             "not saved",
             "130",
-            "Ctrl-C, ii    Stop the running cell",
+            "Ctrl-C, ii    Stop the running cell, or a kernel that is starting",
+            "00            Restart the kernel",
             "only the running cell",
             "variables and its output stay",
             "cells still waiting are not run",
+            "A restart loses the variables and keeps the outputs",
+            "not responding",
+            "Wait for it, or press 00",
             "Only q quits",
         ] {
             assert!(stdout.contains(told), "no {told:?} in {stdout}");

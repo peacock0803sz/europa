@@ -15,10 +15,14 @@ const HELP: &str = r#"Keys:
   R             Run every cell with code, from the top
   q             Quit, or close a message
   Esc           Close a message
-  Ctrl-C, ii    Stop the running cell
+  Ctrl-C, ii    Stop the running cell, or a kernel that is starting
+  00            Restart the kernel
 
 Ctrl-C or ii stops only the running cell: the variables and its output stay,
 and the cells still waiting are not run. Only q quits.
+
+A restart loses the variables and keeps the outputs. The status line says
+not responding while the kernel does not answer. Wait for it, or press 00.
 
 Python:
   The first run looks for a Python with ipykernel, in order: kernel.python,
