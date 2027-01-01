@@ -9,7 +9,7 @@ use europa_core::{
 };
 use europa_kernel::{KernelClient, LocalKernel};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::config;
@@ -127,6 +127,14 @@ struct Pending {
     finished: Finished,
 }
 
+/// The send in progress.
+struct Sending {
+    /// Gives up a send that still waits for an interrupt. Taken once used, and
+    /// the send is still waited for.
+    give_up: Option<oneshot::Sender<()>>,
+    finished: Finished,
+}
+
 /// Runs `work` in `tasks`.
 fn spawn_in(tasks: &mut JoinSet<()>, work: impl Future<Output = ()> + Send + 'static) -> Pending {
     let (ending, finished) = watch::channel(());
@@ -151,7 +159,9 @@ pub(crate) struct Runner<B: Backend> {
     /// The search or the start in progress.
     starting: Option<Pending>,
     /// The send in progress.
-    sending: Option<Finished>,
+    sending: Option<Sending>,
+    /// The latest interrupt, until its reply and those before it arrived.
+    interrupting: Option<Finished>,
 }
 
 impl<B: Backend> Runner<B> {
@@ -170,6 +180,7 @@ impl<B: Backend> Runner<B> {
             tasks: JoinSet::new(),
             starting: None,
             sending: None,
+            interrupting: None,
         }
     }
 
@@ -204,16 +215,52 @@ impl<B: Backend> Runner<B> {
             }
             Effect::Execute { code } => {
                 let kernel = lock(&self.kernel).clone();
+                // An interrupt that was answered holds nothing back.
+                let interrupting = self
+                    .interrupting
+                    .clone()
+                    .filter(|interrupt| interrupt.has_changed().is_ok());
+                let (give_up, given_up) = oneshot::channel();
                 let send = async move {
+                    if let Some(interrupting) = interrupting {
+                        // An interrupt in progress would stop this cell too,
+                        // which was asked for after it. A restart or the end
+                        // gives the send up instead, so that no cancelled cell
+                        // runs after all. Only then: a send that has nothing to
+                        // wait for has to go out before the end interrupts.
+                        tokio::select! {
+                            biased;
+                            _ = given_up => return,
+                            () = ended(interrupting) => {}
+                        }
+                    }
                     let sent = match kernel {
                         Some(kernel) => kernel.execute(&code).await,
                         None => Err(KernelError::Closed),
                     };
                     let _ = events.send(Event::Done(Msg::Sent(sent)));
                 };
-                self.sending = Some(spawn_in(&mut self.tasks, send).finished);
+                self.sending = Some(Sending {
+                    give_up: Some(give_up),
+                    finished: spawn_in(&mut self.tasks, send).finished,
+                });
             }
-            Effect::Interrupt | Effect::Timer { .. } => todo!(),
+            Effect::Interrupt => {
+                let kernel = lock(&self.kernel).clone();
+                let before = self.interrupting.take();
+                let interrupt = async move {
+                    if let Some(kernel) = kernel {
+                        // The reply changes nothing that the events of the
+                        // kernel do not tell.
+                        let _ = kernel.interrupt().await;
+                    }
+                    if let Some(before) = before {
+                        ended(before).await;
+                    }
+                };
+                self.interrupting = Some(spawn_in(&mut self.tasks, interrupt).finished);
+            }
+            Effect::Timer { .. } => todo!(),
             // The driver ends the loop on it and then stops the runner.
             Effect::Quit { .. } => {}
         }
@@ -228,10 +275,15 @@ impl<B: Backend> Runner<B> {
             // runs, only once the task has ended.
             ended(starting.finished).await;
         }
-        if let Some(sending) = self.sending.take() {
-            // The interrupt would otherwise be queued ahead of the execute, and
-            // the cell that then starts would run until the kernel is killed.
-            ended(sending).await;
+        if let Some(mut sending) = self.sending.take() {
+            // A send that waits for an interrupt is given up. One that went out
+            // is waited for: the interrupt would otherwise be queued ahead of
+            // the execute, and the cell that then starts would run until the
+            // kernel is killed.
+            if let Some(give_up) = sending.give_up.take() {
+                let _ = give_up.send(());
+            }
+            ended(sending.finished).await;
         }
         let kernel = lock(&self.kernel).take();
         if let Some(kernel) = kernel {

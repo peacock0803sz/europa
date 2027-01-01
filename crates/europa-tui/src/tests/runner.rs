@@ -9,6 +9,7 @@ use europa_core::{
     PythonSource,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::Semaphore;
 
 use crate::driver::Event;
 use crate::runner::{Backend, LocalBackend, Runner};
@@ -263,6 +264,80 @@ async fn stopping_interrupts_without_waiting_and_shuts_the_kernel_down() {
         stop(&mut runner, interrupt).await;
         assert_eq!(entries(&log), expected);
     }
+}
+
+/// A runner whose kernel with `runs` is in place.
+async fn started(
+    log: &Log,
+    runs: Vec<(&str, Vec<KernelEvent>)>,
+    interrupt_gate: Option<Arc<Semaphore>>,
+) -> (Runner<ScriptedBackend>, UnboundedReceiver<Event>) {
+    let (mut kernel, _) = ScriptedKernel::new(log, runs);
+    kernel.interrupt_gate = interrupt_gate;
+    let backend = ScriptedBackend::new(log).starts(Ok(kernel));
+    let (mut runner, mut events, _kernel_events) = runner(backend);
+    runner.run(Effect::Start(launch()));
+    assert!(matches!(done(&mut events).await, Msg::Started(Ok(()))));
+    (runner, events)
+}
+
+fn execute(code: &str) -> Effect {
+    Effect::Execute {
+        code: code.to_owned(),
+    }
+}
+
+/// Whether no result arrives for a while.
+async fn waits(events: &mut UnboundedReceiver<Event>) -> bool {
+    let short = Duration::from_millis(50);
+    tokio::time::timeout(short, events.recv()).await.is_err()
+}
+
+#[tokio::test]
+async fn a_send_waits_for_the_answer_of_an_interrupt() {
+    let log = Log::default();
+    let interrupt_gate = gate();
+    let (mut runner, mut events) = started(
+        &log,
+        vec![("m1", vec![]), ("m2", vec![])],
+        Some(Arc::clone(&interrupt_gate)),
+    )
+    .await;
+    runner.run(Effect::Interrupt);
+    runner.run(execute("a"));
+    assert!(waits(&mut events).await);
+    assert_eq!(entries(&log), ["start", "interrupt"]);
+    interrupt_gate.add_permits(1);
+    assert!(matches!(done(&mut events).await, Msg::Sent(Ok(_))));
+
+    // Two interrupts in a row are both waited for.
+    runner.run(Effect::Interrupt);
+    runner.run(Effect::Interrupt);
+    runner.run(execute("b"));
+    interrupt_gate.add_permits(1);
+    assert!(waits(&mut events).await, "one answer was enough");
+    interrupt_gate.add_permits(1);
+    assert!(matches!(done(&mut events).await, Msg::Sent(Ok(_))));
+}
+
+#[tokio::test]
+async fn stopping_gives_up_a_send_that_waits_for_an_interrupt() {
+    let log = Log::default();
+    let (mut runner, mut events) = started(&log, vec![("m1", vec![])], None).await;
+    runner.run(Effect::Interrupt);
+    runner.run(execute("a"));
+    assert!(waits(&mut events).await);
+    stop(&mut runner, true).await;
+    assert_eq!(
+        entries(&log),
+        [
+            "start",
+            "interrupt",
+            "interrupt",
+            "shutdown",
+            "kernel dropped"
+        ]
+    );
 }
 
 #[tokio::test]

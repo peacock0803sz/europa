@@ -137,6 +137,8 @@ pub(crate) struct ScriptedKernel {
     receiver: Mutex<Option<mpsc::Receiver<KernelEvent>>>,
     /// Held before each send is taken.
     pub(crate) execute_gate: Option<Arc<Semaphore>>,
+    /// Held before each interrupt is answered. Without one, none is.
+    pub(crate) interrupt_gate: Option<Arc<Semaphore>>,
     /// Held before the shutdown ends.
     pub(crate) shutdown_gate: Option<Arc<Semaphore>>,
     /// How long handing over the events takes, while the kernel is put in
@@ -161,6 +163,7 @@ impl ScriptedKernel {
             sender: sender.clone(),
             receiver: Mutex::new(Some(receiver)),
             execute_gate: None,
+            interrupt_gate: None,
             shutdown_gate: None,
             messages_take: Duration::ZERO,
         };
@@ -190,11 +193,17 @@ impl KernelClient for ScriptedKernel {
         Ok(id)
     }
 
-    // Recorded when called, as a local kernel queues its request then, and
-    // never answered.
+    // Recorded when called, as a local kernel queues its request then.
     fn interrupt(&self) -> impl Future<Output = Result<(), KernelError>> + Send {
         record(&self.log, "interrupt");
-        std::future::pending()
+        let gate = self.interrupt_gate.clone();
+        async move {
+            if gate.is_none() {
+                std::future::pending::<()>().await;
+            }
+            pass(&gate).await;
+            Ok(())
+        }
     }
 
     async fn restart(&self) -> Result<KernelInfo, KernelError> {
