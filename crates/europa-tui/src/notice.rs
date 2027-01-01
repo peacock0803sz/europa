@@ -50,6 +50,8 @@ pub(crate) const STILL_RUNNING: &str = "Still running. Ctrl-C interrupts again."
 pub(crate) const NOTHING_RUNS: &str = "No cell is running. Press q to quit.";
 /// A restart was asked for while a kernel already starts.
 pub(crate) const STILL_STARTING: &str = "The kernel is still starting. Ctrl-C stops it.";
+/// An interrupt gave up a kernel that was starting.
+pub(crate) const STOPPED: &str = "Stopped starting the kernel.";
 /// A restart ended.
 pub(crate) const RESTARTED: &str = "The kernel restarted, and its variables are gone.";
 

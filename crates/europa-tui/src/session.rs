@@ -485,22 +485,21 @@ impl Session {
         self.exec.apply(ExecEvent::CancelQueue).cancelled.len()
     }
 
-    /// Interrupt the running cell and cancel the waiting ones, or say that none
-    /// runs.
+    /// Interrupt the running cell and cancel the waiting ones, give up a kernel
+    /// that is starting, or say that no cell runs.
     fn interrupt(&mut self) -> Vec<Effect> {
         match self.phase {
-            // The start goes on; only its cells are taken back.
+            // A start that hangs ends in no other way.
             Phase::Finding | Phase::Starting | Phase::Restarting => {
                 let cancelled =
                     self.exec.queue().count() + usize::from(self.exec.running().is_some());
                 self.reset();
-                if cancelled > 0 {
-                    self.notice = Some(Notice {
-                        cancelled,
-                        ..Notice::plain(notice::not_run(cancelled))
-                    });
-                }
-                Vec::new()
+                // Reported by the kernel that is given up.
+                self.held.clear();
+                self.phase = Phase::Off;
+                let stopped = notice::STOPPED;
+                notice::tell(&mut self.notice, NoticeKind::Plain, stopped, cancelled);
+                vec![Effect::Cancel]
             }
             // Asked of the kernel once the send has a result, which may end
             // the run.
@@ -731,8 +730,8 @@ pub(crate) fn update(
             if session.exec.running().is_some() {
                 session.send_running()
             } else {
-                // An interrupt took the cells back, so no send holds back what
-                // the kernel reported meanwhile.
+                // `00` started the kernel with no cell to run, so no send holds
+                // back what it reported meanwhile.
                 session.release()
             }
         }

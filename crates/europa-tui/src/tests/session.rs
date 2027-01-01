@@ -1355,38 +1355,89 @@ fn ctrl_c_interrupts_behind_a_message_and_never_quits() {
     assert_eq!(effects, [Effect::Quit { interrupt: false }]);
 }
 
-#[test]
-fn an_interrupt_before_the_kernel_runs_takes_the_cells_back() {
-    // The search or the start itself goes on until a restart can stop it.
-    for starting in [false, true] {
+const STOPPED: &str = "Stopped starting the kernel.";
+
+/// A session of two cells whose kernel is in `phase` while one starts, with
+/// `cells` of them asked for.
+fn starting(phase: Phase, cells: usize) -> (Session, TestPainter) {
+    let (mut session, mut painter) = if phase == Phase::Restarting {
+        let (mut session, mut painter) = running(code(&["a", "b"]), 40);
+        let done = common::reply("m1", ReplyStatus::Ok);
+        let _ = update(&mut session, done, &mut painter);
+        let _ = restart_keys(&mut session, &mut painter);
+        (session, painter)
+    } else {
         let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
-        let _ = run_all(&mut session, &mut painter);
-        if starting {
+        let _ = restart_keys(&mut session, &mut painter);
+        if phase == Phase::Starting {
             let _ = update(&mut session, common::found(), &mut painter);
         }
-        assert_eq!(common::ctrl_c(&mut session, &mut painter), []);
-        assert_eq!(state(&session, 0), CellExecState::Idle);
-        assert_eq!(state(&session, 1), CellExecState::Idle);
-        assert_eq!(notice(&session), Some("2 queued cell(s) not run."));
-        if !starting {
-            let effects = update(&mut session, common::found(), &mut painter);
-            assert!(matches!(effects[..], [Effect::Start(_)]), "{effects:?}");
+        (session, painter)
+    };
+    for _ in 0..cells {
+        let _ = run(&mut session, &mut painter);
+        next(&mut session, &mut painter);
+    }
+    assert_eq!(session.phase, phase);
+    (session, painter)
+}
+
+#[test]
+fn an_interrupt_stops_a_kernel_that_is_starting() {
+    type Interrupt = fn(&mut Session, &mut TestPainter) -> Vec<Effect>;
+    let interrupts: [Interrupt; 2] = [common::ctrl_c, |session, painter| {
+        common::press_twice(session, painter, 'i')
+    }];
+    for interrupt in interrupts {
+        for phase in [Phase::Finding, Phase::Starting, Phase::Restarting] {
+            for cells in [0, 2] {
+                let case = format!("{phase:?} with {cells}");
+                let (mut session, mut painter) = starting(phase, cells);
+                let effects = interrupt(&mut session, &mut painter);
+                assert_eq!(effects, [Effect::Cancel], "{case}");
+                assert_eq!(session.screen().kernel, "no kernel");
+                let told = match cells {
+                    0 => STOPPED.to_owned(),
+                    n => format!("{STOPPED} {n} queued cell(s) not run."),
+                };
+                assert_eq!(notice(&session), Some(told.as_str()), "{case}");
+                // A restart keeps the result of the cell that ran before it.
+                let first = match (phase, cells) {
+                    (Phase::Restarting, 0) => CellExecState::Done,
+                    _ => CellExecState::Idle,
+                };
+                assert_eq!(state(&session, 0), first, "{case}");
+                assert_eq!(state(&session, 1), CellExecState::Idle, "{case}");
+                // The next start goes on from where the search got.
+                let again = run(&mut session, &mut painter);
+                if phase == Phase::Finding {
+                    assert_eq!(again, [Effect::Find], "{case}");
+                } else {
+                    assert!(matches!(again[..], [Effect::Start(_)]), "{case}");
+                }
+            }
         }
-        assert_eq!(update(&mut session, common::started(), &mut painter), []);
-        assert_eq!(session.screen().kernel, "idle");
     }
 }
 
 #[test]
-fn a_death_during_a_start_without_a_cell_is_told() {
-    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
-    let _ = run(&mut session, &mut painter);
-    let _ = update(&mut session, common::found(), &mut painter);
-    let _ = common::ctrl_c(&mut session, &mut painter);
+fn a_cancelled_start_forgets_what_its_kernel_said() {
+    let (mut session, mut painter) = starting(Phase::Starting, 1);
     assert_eq!(update(&mut session, common::died(), &mut painter), []);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    assert!(session.held.is_empty());
+    let effects = restart_keys(&mut session, &mut painter);
+    assert!(matches!(effects[..], [Effect::Start(_)]), "{effects:?}");
     assert_eq!(update(&mut session, common::started(), &mut painter), []);
-    assert_eq!(session.phase, Phase::Dead);
-    assert!(text(&session).starts_with("The kernel died"));
+    assert_eq!(session.screen().kernel, "idle");
+}
+
+#[test]
+fn ctrl_c_stops_a_start_behind_a_message() {
+    let (mut session, mut painter) = starting(Phase::Restarting, 0);
+    session.message = Some(Message::new("m".to_owned(), 80, 40));
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), [Effect::Cancel]);
+    assert!(session.message.is_some());
 }
 
 #[test]
