@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use europa_core::{
     IopubMsg, KernelError, KernelEvent, KernelLaunch, KernelOp, KernelStatus, MsgId, ProcessExit,
-    SpawnError, SpawnErrorKind,
+    ReplyStatus, SpawnError, SpawnErrorKind,
 };
 use europa_kernel::{kill_all_kernels, KernelClient, LocalKernel};
 
@@ -1417,4 +1417,89 @@ async fn interrupt_then_shutdown() {
     wait_for_file(&ready).await;
     let took = interrupt_and_shutdown(&kernel).await;
     assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_kernel_is_reported_and_so_is_its_return() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    let pid = kernel.process_id().expect("running");
+    let id = kernel
+        .execute("import time\nfor i in range(30):\n    print(i, flush=True)\n    time.sleep(0.2)")
+        .await
+        .expect("sends");
+    let mut seen = Vec::new();
+    recv_match(&events, Duration::from_secs(10), |event| {
+        seen.push(event.clone());
+        matches!(event, KernelEvent::Iopub(IopubMsg::Stream { parent, .. }) if *parent == id)
+    });
+    // A stopped process echoes nothing, unlike one that computes.
+    signal(pid, libc::SIGSTOP);
+    let stopped = Instant::now();
+    recv_match(&events, Duration::from_secs(10), |event| {
+        seen.push(event.clone());
+        *event == KernelEvent::Unresponsive
+    });
+    println!("unresponsive after {:?}", stopped.elapsed());
+    signal(pid, libc::SIGCONT);
+    let resumed = Instant::now();
+    recv_match(&events, Duration::from_secs(5), |event| {
+        seen.push(event.clone());
+        *event == KernelEvent::Responsive
+    });
+    println!("responsive after {:?}", resumed.elapsed());
+    seen.extend(collect_until(&events, &id, Duration::from_secs(20)));
+    seen.extend(drain(&events, Duration::from_millis(1500)));
+
+    let printed: String = seen
+        .iter()
+        .filter_map(|event| match event {
+            KernelEvent::Iopub(IopubMsg::Stream { parent, text, .. }) if *parent == id => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let expected: String = (0..30).map(|i| format!("{i}\n")).collect();
+    assert_eq!(printed, expected, "the cell did not go on");
+    assert_eq!(lifecycle_counts(&seen), (0, 0), "no death and no restart");
+    let silences = seen
+        .iter()
+        .filter(|event| **event == KernelEvent::Unresponsive)
+        .count();
+    assert_eq!(silences, 1, "{seen:?}");
+    kernel.shutdown().await.expect("shutdown");
+    assert_gone_now(pid);
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_kernel_is_not_reported() {
+    let mut kernel = spawn(launch()).await;
+    let events = kernel.messages().expect("channel");
+    // `PyDLL` keeps the GIL for the whole call, unlike `CDLL`, so the first 20
+    // seconds run no Python thread at all; the sums after it hold it in turns.
+    let id = kernel
+        .execute(
+            "import ctypes, time\n\
+             ctypes.PyDLL(None).sleep(20)\n\
+             end = time.monotonic() + 40\n\
+             while time.monotonic() < end:\n    sum(range(10**7))",
+        )
+        .await
+        .expect("sends");
+    let got = collect_until(&events, &id, Duration::from_secs(120));
+    assert!(
+        !got.contains(&KernelEvent::Unresponsive),
+        "a busy kernel reads as silent: {got:?}"
+    );
+    assert!(got.iter().any(|event| matches!(
+        event,
+        KernelEvent::ExecuteReply {
+            status: ReplyStatus::Ok,
+            ..
+        }
+    )));
+    kernel.shutdown().await.expect("shutdown");
 }
