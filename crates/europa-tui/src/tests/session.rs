@@ -1497,9 +1497,19 @@ fn a_time_that_passes_for_nothing_changes_nothing() {
     let _ = common::ctrl_c(&mut session, &mut painter);
     let _ = update(&mut session, common::died(), &mut painter);
     close(&mut session, &mut painter);
-    assert_eq!(update(&mut session, still, &mut painter), []);
+    assert_eq!(update(&mut session, still.clone(), &mut painter), []);
     assert_eq!(notice(&session), None);
     assert_eq!(session.phase, Phase::Dead);
+
+    // After a restart, while the new kernel runs the cell again.
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let _ = restart_keys(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    let _ = update(&mut session, restarted(), &mut painter);
+    let told = notice(&session).map(str::to_owned);
+    assert_eq!(update(&mut session, still, &mut painter), []);
+    assert_eq!(notice(&session), told.as_deref());
 }
 
 /// The wait for a reply that trails the idle status of an interrupted run.
