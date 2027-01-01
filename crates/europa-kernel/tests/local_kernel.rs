@@ -3,11 +3,11 @@
 //! These tests need a Python with `ipykernel` and never run inside plain
 //! `cargo test`: they are all `#[ignore]`d and take their interpreter from
 //! `EUROPA_KERNEL_PYTHON`. Without that variable they fail loudly instead
-//! of passing silently. The one exception is `survives_parent_sigkill_child`,
-//! the child side of the `SIGKILL` probes, which returns at once unless a
-//! probe started it. Run them with `--test-threads=1`: `kill_all` kills
-//! every kernel in the process, and several tests compare the count of
-//! connection files in the shared temporary directory.
+//! of passing silently. The exceptions are the tests named `*_child`, the
+//! child side of tests that need a process of their own, which return at once
+//! unless their parent started them. Run them with `--test-threads=1`: several
+//! tests compare the count of connection files in the shared temporary
+//! directory.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -953,9 +953,40 @@ async fn restart_failure() {
     assert_eq!(connection_files(), before);
 }
 
+/// Set for the child of [`kill_all`].
+const KILL_ALL_CHILD: &str = "EUROPA_KERNEL_KILL_ALL_CHILD";
+
+/// Run the ignored test `name` of this binary in a process of its own with
+/// `env` set, and assert that it ran and passed.
+fn run_child(name: &str, env: &[(&str, &std::ffi::OsStr)]) {
+    let output = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .args(["--exact", name, "--ignored", "--nocapture"])
+        .envs(env.iter().copied())
+        .env("EUROPA_KERNEL_PYTHON", python())
+        .output()
+        .expect("runs the child");
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && printed.contains("1 passed"),
+        "{name} failed:\n{printed}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// `kill_all_kernels` stops the process from starting kernels, so the check
+/// runs in a child of this test binary.
+#[ignore]
+#[test]
+fn kill_all() {
+    run_child("kill_all_child", &[(KILL_ALL_CHILD, "1".as_ref())]);
+}
+
 #[ignore]
 #[tokio::test(flavor = "multi_thread")]
-async fn kill_all() {
+async fn kill_all_child() {
+    if std::env::var_os(KILL_ALL_CHILD).is_none() {
+        return;
+    }
     let mut first = spawn(launch()).await;
     let mut second = spawn(launch()).await;
     let _ = first.messages();
