@@ -52,7 +52,8 @@ screen.
 | `R` | Run every cell with code, from the top |
 | `q` | Quit, or close a message |
 | `Esc` | Close a message |
-| `Ctrl-C`, `ii` | Stop the running cell |
+| `Ctrl-C`, `ii` | Stop the running cell, or a kernel that is starting |
+| `00` | Restart the kernel |
 
 When `j` or `k` scrolls the selected cell off the screen, the nearest cell on
 screen becomes the selected one.
@@ -68,7 +69,17 @@ queued are not run. Only Python notebooks run.
 `Ctrl-C` or `ii` interrupts the running cell alone. The variables of the
 kernel and the output of the cell stay, and the cells still queued are not
 run. A cell that catches `KeyboardInterrupt` goes on running, and after 5
-seconds a notice says that it does.
+seconds a notice says so and points to `00`.
+
+`00` restarts the kernel. Its variables are gone, while the outputs and the
+`done` and `failed` marks stay. The cells still queued are not run, and only
+the cell that was running loses its execution count. A kernel that dies leaves
+the cells the same way. Runs asked for during a restart follow it. While a
+Python is looked for, or a kernel starts or restarts, `Ctrl-C` or `ii` gives
+that up, and the next run starts anew.
+
+The status line says `not responding` while the kernel does not answer. Wait
+for it, or press `00`.
 
 The results are not saved yet, so they are lost when Europa ends. The notebook
 file is never written.
@@ -197,8 +208,9 @@ runs them, and so does:
 cargo test -p europa-kernel --test discover_wiring --test discover_kill
 ```
 
-The terminal UI has tests of the same kind, which run cells with a real kernel
-and panic with one running:
+The terminal UI has tests of the same kind, which run, interrupt and restart
+cells with a real kernel, and end Europa in every way from every state of the
+kernel:
 
 ```sh
 EUROPA_KERNEL_PYTHON=/path/to/python cargo test -p europa-tui --lib -- --ignored real_kernel --test-threads=1
