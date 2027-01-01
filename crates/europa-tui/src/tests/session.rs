@@ -2111,6 +2111,27 @@ fn scenario() -> Vec<Msg> {
         type_key('R'),
         common::started(),
         common::sent("m4"),
+        unresponsive(),
+        responsive(),
+        type_key('i'),
+        type_key('i'),
+        Msg::Timer(Timer::StillRunning),
+        common::idle("m4"),
+        Msg::Timer(Timer::NoReply),
+        type_key('0'),
+        type_key('0'),
+        type_key('r'),
+        restarted(),
+        common::sent("m5"),
+        type_key('0'),
+        type_key('0'),
+        restart_failed(),
+        key(KeyCode::Esc),
+        type_key('r'),
+        Msg::Key(Key::Interrupt),
+        type_key('r'),
+        common::started(),
+        common::sent("m6"),
         type_key('G'),
         type_key('q'),
     ]
@@ -2143,7 +2164,17 @@ fn the_same_messages_give_the_same_state_and_effects() {
             _ => None,
         })
         .collect();
-    assert_eq!(sources, ["b", "a", "b", "a"]);
+    assert_eq!(sources, ["b", "a", "b", "a", "b", "b"]);
+    // Every kind of effect came up, so the run took the paths it means to.
+    for effect in [
+        Effect::Interrupt,
+        AWAIT_REPLY,
+        Effect::Restart { interrupt: false },
+        Effect::Restart { interrupt: true },
+        Effect::Cancel,
+    ] {
+        assert!(first_effects.contains(&effect), "{effect:?}");
+    }
     let quit = Effect::Quit { interrupt: true };
     assert_eq!(first_effects.last(), Some(&quit));
 
