@@ -40,13 +40,17 @@ pub trait KernelClient {
     /// `Ok` means that the kernel answered the request, or was signalled and
     /// is past it: the request stays with the kernel and may interrupt once
     /// more when its control thread gets to it, so after a signal this returns
-    /// only when that late reply arrives, or `interrupt_wait` after the run
-    /// has finished, and never while the run goes on.
+    /// when that late reply arrives, even while the run goes on, or else
+    /// `interrupt_wait` after the run has finished.
     ///
-    /// Fails with [`KernelError::Timeout`], without a signal, when there was no
-    /// unfinished run or it finished within `interrupt_wait`. The kernel keeps
-    /// running in every case but the rare ones where the signal ends it, which
-    /// fails this with [`KernelError::Dead`].
+    /// Without a reply this fails with [`KernelError::Timeout`], and sends no
+    /// signal, when there was no unfinished run or it finished within
+    /// `interrupt_wait`. The kernel keeps running in every case but the rare
+    /// ones where the signal ends it, which fails this with
+    /// [`KernelError::Dead`].
+    ///
+    /// Only the latest run is known here. Code sent before this has returned
+    /// takes the place of the run to interrupt, which then gets no signal.
     fn interrupt(&self) -> impl Future<Output = Result<(), KernelError>> + Send;
 
     /// Stop the kernel and start it again with the same launch arguments.

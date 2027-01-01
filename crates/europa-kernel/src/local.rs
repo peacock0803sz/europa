@@ -808,7 +808,8 @@ impl Owner {
         Instant::now().checked_add(self.request_timeout)
     }
 
-    /// When an interrupt stops waiting, counted from now.
+    /// When an interrupt signals the kernel, or stops waiting after that,
+    /// counted from now.
     fn interrupt_deadline(&self) -> Option<Instant> {
         Instant::now().checked_add(self.launch.interrupt_wait)
     }
@@ -852,7 +853,8 @@ impl Owner {
                     current.signal(libc::SIGINT);
                 }
                 // The request cannot be taken back, and could interrupt once
-                // more later, so the caller is answered only after the run.
+                // more later, so the caller is answered by its late reply, or
+                // some time after the run.
                 pending.signalled = true;
                 pending.deadline = None;
                 self.pending_interrupt.insert(id, pending);
