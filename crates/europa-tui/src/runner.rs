@@ -14,7 +14,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::config;
 use crate::driver::Event;
-use crate::session::{Effect, FindError, Msg};
+use crate::session::{Effect, FindError, Msg, Timer};
 
 /// Finds a Python and starts its kernel, so that tests can stand in for both.
 pub(crate) trait Backend: Send + Sync + 'static {
@@ -162,6 +162,9 @@ pub(crate) struct Runner<B: Backend> {
     sending: Option<Sending>,
     /// The latest interrupt, until its reply and those before it arrived.
     interrupting: Option<Finished>,
+    /// The time last asked for of each kind.
+    still_running: Option<AbortHandle>,
+    no_reply: Option<AbortHandle>,
 }
 
 impl<B: Backend> Runner<B> {
@@ -181,6 +184,8 @@ impl<B: Backend> Runner<B> {
             starting: None,
             sending: None,
             interrupting: None,
+            still_running: None,
+            no_reply: None,
         }
     }
 
@@ -260,7 +265,24 @@ impl<B: Backend> Runner<B> {
                 };
                 self.interrupting = Some(spawn_in(&mut self.tasks, interrupt).finished);
             }
-            Effect::Timer { .. } => todo!(),
+            Effect::Timer { timer, after } => {
+                let kernel_events = self.kernel_events.clone();
+                // Behind the events of the kernel, which are read after the
+                // inputs: on the input channel, the time would pass a reply
+                // that arrived before it.
+                let time = async move {
+                    tokio::time::sleep(after).await;
+                    let _ = kernel_events.send(Msg::Timer(timer));
+                };
+                let asked = spawn_in(&mut self.tasks, time).abort;
+                let slot = match timer {
+                    Timer::StillRunning => &mut self.still_running,
+                    Timer::NoReply => &mut self.no_reply,
+                };
+                if let Some(before) = slot.replace(asked) {
+                    before.abort();
+                }
+            }
             // The driver ends the loop on it and then stops the runner.
             Effect::Quit { .. } => {}
         }

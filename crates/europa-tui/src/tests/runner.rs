@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 
 use crate::driver::Event;
 use crate::runner::{Backend, LocalBackend, Runner};
-use crate::session::{Effect, FindError, Msg};
+use crate::session::{Effect, FindError, Msg, Timer};
 use crate::tests::scripted::{
     case_dir, entries, gate, reached, Log, ScriptedBackend, ScriptedKernel,
 };
@@ -264,6 +264,35 @@ async fn stopping_interrupts_without_waiting_and_shuts_the_kernel_down() {
         stop(&mut runner, interrupt).await;
         assert_eq!(entries(&log), expected);
     }
+}
+
+#[tokio::test]
+async fn a_timer_comes_back_once() {
+    let (mut runner, _events, mut kernel_events) = runner(ScriptedBackend::new(&Log::default()));
+    let after = Duration::from_millis(50);
+    let ask = |timer, after| Effect::Timer { timer, after };
+    let start = tokio::time::Instant::now();
+    runner.run(ask(Timer::StillRunning, after));
+    runner.run(ask(Timer::NoReply, after));
+    let mut came = Vec::new();
+    for _ in 0..2 {
+        match next(&mut kernel_events).await {
+            Msg::Timer(timer) => came.push(timer),
+            msg => panic!("{msg:?}"),
+        }
+        assert!(start.elapsed() >= after, "too early");
+    }
+    assert!(came.contains(&Timer::StillRunning) && came.contains(&Timer::NoReply));
+
+    // Asking for the same kind again replaces the request before.
+    let start = tokio::time::Instant::now();
+    runner.run(ask(Timer::StillRunning, after));
+    runner.run(ask(Timer::StillRunning, after * 2));
+    let msg = next(&mut kernel_events).await;
+    assert!(matches!(msg, Msg::Timer(Timer::StillRunning)), "{msg:?}");
+    assert!(start.elapsed() >= after * 2, "the first one came back");
+    let more = tokio::time::timeout(after * 3, kernel_events.recv()).await;
+    assert!(more.is_err(), "{more:?}");
 }
 
 /// A runner whose kernel with `runs` is in place.
