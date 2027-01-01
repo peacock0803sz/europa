@@ -28,7 +28,7 @@ Open a notebook with:
 europa notebook.ipynb
 ```
 
-The first screen shows the cells from the top. Quit with `q`.
+The first screen shows the cells from the top. Only `q` quits, not `Ctrl-C`.
 The exit codes are 0 for success and `--help`, 64 for usage errors, 65 for
 a notebook that cannot be parsed, 66 for a file that cannot be read, 74 for
 a terminal that cannot be used, 101 for a panic, 129 for SIGHUP, 130 for
@@ -68,18 +68,20 @@ queued are not run. Only Python notebooks run.
 
 `Ctrl-C` or `ii` interrupts the running cell alone. The variables of the
 kernel and the output of the cell stay, and the cells still queued are not
-run. A cell that catches `KeyboardInterrupt` goes on running, and after 5
+run. A cell that catches `KeyboardInterrupt` can go on running, and after 5
 seconds a notice says so and points to `00`.
 
-`00` restarts the kernel. Its variables are gone, while the outputs and the
-`done` and `failed` marks stay. The cells still queued are not run, and only
-the cell that was running loses its execution count. A kernel that dies leaves
-the cells the same way. Runs asked for during a restart follow it. While a
-Python is looked for, or a kernel starts or restarts, `Ctrl-C` or `ii` gives
-that up, and the next run starts anew.
+`00` restarts the kernel, or starts one when none runs. Its variables are gone,
+while the outputs and the `done` and `failed` marks stay. The cells still queued
+are not run, and only the cell that was running loses its execution count. A
+kernel that dies leaves the cells the same way. Runs asked for during a restart
+follow it. While a Python is looked for, or a kernel starts or restarts,
+`Ctrl-C` or `ii` gives that up. No kernel is left then, not even the one that
+was to be restarted, and the next run starts a new one.
 
-The status line says `not responding` while the kernel does not answer. Wait
-for it, or press `00`.
+The status line says `not responding` while the process of the kernel runs but
+does not answer, as when it was suspended. A cell that computes for long does
+not cause it. Wait for it, or press `00`.
 
 The results are not saved yet, so they are lost when Europa ends. The notebook
 file is never written.
@@ -209,8 +211,8 @@ cargo test -p europa-kernel --test discover_wiring --test discover_kill
 ```
 
 The terminal UI has tests of the same kind, which run, interrupt and restart
-cells with a real kernel, and end Europa in every way from every state of the
-kernel:
+cells with a real kernel, and end Europa by `q`, a signal and a panic while the
+kernel is idle, busy, restarting or not responding:
 
 ```sh
 EUROPA_KERNEL_PYTHON=/path/to/python cargo test -p europa-tui --lib -- --ignored real_kernel --test-threads=1
