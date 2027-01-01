@@ -15,7 +15,10 @@ const HELP: &str = r#"Keys:
   R             Run every cell with code, from the top
   q             Quit, or close a message
   Esc           Close a message
-  Ctrl-C        Quit
+  Ctrl-C, ii    Stop the running cell
+
+Ctrl-C or ii stops only the running cell: the variables and its output stay,
+and the cells still waiting are not run. Only q quits.
 
 Python:
   The first run looks for a Python with ipykernel, in order: kernel.python,

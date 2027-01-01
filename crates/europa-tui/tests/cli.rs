@@ -85,9 +85,15 @@ fn help_prints_usage_to_stdout() {
             "directory of the notebook",
             "not saved",
             "130",
+            "Ctrl-C, ii    Stop the running cell",
+            "only the running cell",
+            "variables and its output stay",
+            "cells still waiting are not run",
+            "Only q quits",
         ] {
             assert!(stdout.contains(told), "no {told:?} in {stdout}");
         }
+        assert!(!stdout.contains("Ctrl-C        Quit"), "{stdout}");
         assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     }
 }
