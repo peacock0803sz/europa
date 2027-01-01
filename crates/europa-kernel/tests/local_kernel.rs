@@ -1712,3 +1712,176 @@ async fn every_interrupted_run_ends() {
     assert!(deaths <= 2, "{deaths} of 200 runs killed the kernel");
     kernel.shutdown().await.expect("shutdown");
 }
+
+/// A cell that starts a `sleep` process, prints its pid, and then sleeps for
+/// good, ignoring interrupts when `ignores_int` is set.
+fn sleeping_cell(ignores_int: bool) -> String {
+    let ignore = if ignores_int {
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+    } else {
+        ""
+    };
+    format!(
+        "import signal, subprocess, time\n{ignore}\
+         child = subprocess.Popen(['sleep', '60'])\n\
+         print(child.pid, flush=True)\n\
+         while True:\n    time.sleep(0.1)"
+    )
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn restarts_a_running_kernel_in_time() {
+    for (name, ignores_int, stopped, limit) in [
+        ("sleeping", false, false, Duration::from_secs(12)),
+        ("ignoring", true, false, Duration::from_secs(16)),
+        ("stopped", false, true, Duration::from_secs(16)),
+    ] {
+        let mut kernel = spawn(launch()).await;
+        let events = kernel.messages().expect("channel");
+        let old_pid = kernel.process_id().expect("running");
+        let old_file = kernel.connection_file().expect("file");
+        let id = kernel
+            .execute(&sleeping_cell(ignores_int))
+            .await
+            .expect("sends");
+        let sleep_pid: u32 = printed_until(&events, &id, "\n")
+            .trim()
+            .parse()
+            .expect("the pid of sleep");
+        if stopped {
+            signal(old_pid, libc::SIGSTOP);
+        }
+        let start = Instant::now();
+        // As a viewer restarts a busy kernel: without waiting for the reply.
+        drop(kernel.interrupt());
+        kernel
+            .restart()
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        recv_match(&events, limit, |event| {
+            matches!(event, KernelEvent::Restarted { .. })
+        });
+        let took = start.elapsed();
+        println!("{name}: restarted after {took:?}");
+        assert!(took < limit, "{name}: {took:?}");
+        assert_gone_now(old_pid);
+        assert_gone(sleep_pid);
+        assert!(!old_file.exists(), "{name}");
+        assert_eq!(printed(&kernel, &events, "print(1)").await, "1\n");
+        kernel.shutdown().await.expect("shutdown");
+    }
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn ten_restarts_leave_one_kernel() {
+    let before = connection_files();
+    let kernel = spawn(launch()).await;
+    let mut old = Vec::new();
+    for round in 0..10 {
+        old.push(kernel.process_id().expect("running"));
+        kernel
+            .restart()
+            .await
+            .unwrap_or_else(|error| panic!("round {round}: {error}"));
+    }
+    for pid in old {
+        assert_gone_now(pid);
+    }
+    assert_eq!(connection_files(), before + 1);
+    let pid = kernel.process_id().expect("running");
+    kernel.shutdown().await.expect("shutdown");
+    assert_gone_now(pid);
+    assert_eq!(connection_files(), before);
+}
+
+/// Wait for the pid that a script writes to `path`.
+async fn written_pid(path: &Path) -> u32 {
+    let start = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if let Some(pid) = text.strip_suffix('\n').and_then(|pid| pid.parse().ok()) {
+            return pid;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no pid written");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait at most two seconds until the processes `pids` are gone and there are
+/// as many connection files as `before`.
+fn assert_dropped(pids: &[u32], before: usize) {
+    let start = Instant::now();
+    while !pids.iter().all(|&pid| is_gone(pid)) || connection_files() != before {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "left: {:?} alive, {} files",
+            pids.iter()
+                .filter(|&&pid| !is_gone(pid))
+                .collect::<Vec<_>>(),
+            connection_files() - before
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_hangs_can_be_dropped() {
+    let before = connection_files();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pid_file = dir.path().join("pid");
+    let hang = format!("echo $$ > '{}'\nexec sleep 600", pid_file.display());
+
+    // A start that hangs in its handshake.
+    let stuck = script(dir.path(), "stuck-python", &hang);
+    let pid = tokio::select! {
+        spawned = LocalKernel::spawn(KernelLaunch::new(&stuck, "python3")) => {
+            panic!("the spawn finished: {:?}", spawned.map(|_| ()))
+        }
+        pid = written_pid(&pid_file) => pid,
+    };
+    assert_dropped(&[pid], before);
+
+    // A restart that hangs in the handshake of the new kernel.
+    std::fs::remove_file(&pid_file).expect("removes");
+    let mark = dir.path().join("hang");
+    let later = script(
+        dir.path(),
+        "later-python",
+        &format!(
+            "if [ -e '{}' ]; then {hang}; fi\nexec '{}' \"$@\"",
+            mark.display(),
+            python().display()
+        ),
+    );
+    let kernel = spawn(KernelLaunch::new(&later, "python3")).await;
+    let old_pid = kernel.process_id().expect("running");
+    std::fs::write(&mark, "").expect("writes");
+    drop(kernel.restart());
+    let new_pid = written_pid(&pid_file).await;
+    drop(kernel);
+    assert_dropped(&[old_pid, new_pid], before);
+
+    // A restart that still waits for the old kernel to end.
+    let ready = dir.path().join("ready");
+    let kernel = spawn(launch()).await;
+    let pid = kernel.process_id().expect("running");
+    kernel
+        .execute(&format!(
+            "import pathlib, signal, time\n\
+             signal.signal(signal.SIGINT, signal.SIG_IGN)\n\
+             pathlib.Path(r'{}').write_text('x')\n\
+             time.sleep(60)",
+            ready.display()
+        ))
+        .await
+        .expect("sends");
+    wait_for_file(&ready).await;
+    drop(kernel.restart());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!is_gone(pid), "the old kernel did not wait out its grace");
+    drop(kernel);
+    assert_dropped(&[pid], before);
+}
