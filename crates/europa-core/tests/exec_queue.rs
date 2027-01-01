@@ -443,20 +443,21 @@ fn cancelling_the_queue_leaves_the_running_cell() {
 fn a_cell_cancelled_from_the_queue_reads_as_idle() {
     use europa_core::{CellExecState, ReplyStatus};
     let mut state = ExecState::default();
-    let _ = apply(&mut state, enqueue("c2"));
-    let _ = apply(&mut state, sent("c2", "m0"));
-    let _ = apply(&mut state, reply("m0", ReplyStatus::Ok));
     let _ = apply(&mut state, enqueue("c1"));
     let _ = apply(&mut state, sent("c1", "m1"));
     let _ = apply(&mut state, enqueue("c2"));
-    let _ = apply(&mut state, ExecEvent::CancelQueue);
-    assert_eq!(state.state("c2"), CellExecState::Idle, "not done any more");
-
-    // The running cell waiting for a rerun only loses the rerun.
+    // Queued while it runs, so its rerun still waits once it has a result.
     let _ = apply(&mut state, enqueue("c1"));
+    let _ = apply(&mut state, reply("m1", ReplyStatus::Ok));
     let applied = apply(&mut state, ExecEvent::CancelQueue);
     assert_eq!(applied.cancelled, ["c1"]);
-    assert_eq!(state.state("c1"), CellExecState::Running);
+    assert_eq!(state.state("c1"), CellExecState::Idle, "not done any more");
+
+    // The running cell waiting for a rerun only loses the rerun.
+    let _ = apply(&mut state, enqueue("c2"));
+    let applied = apply(&mut state, ExecEvent::CancelQueue);
+    assert_eq!(applied.cancelled, ["c2"]);
+    assert_eq!(state.state("c2"), CellExecState::Running);
 }
 
 #[test]
