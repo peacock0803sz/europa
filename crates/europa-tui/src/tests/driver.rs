@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use europa_core::{
     Cell, CellExecState, Discovery, IopubMsg, KernelEvent, KernelStatus, MsgId, Notebook, Output,
-    PythonSource, ReplyStatus,
+    ProcessExit, PythonSource, ReplyStatus,
 };
 use ratatui::crossterm::event::Event as TerminalEvent;
 use tokio::sync::mpsc::UnboundedSender;
@@ -222,20 +222,28 @@ async fn a_timer_does_not_overtake_a_reply() {
     assert_eq!(session.notice, None);
 }
 
+/// A driver of a notebook taller than the screen, so that `j` moves it, whose
+/// first cell runs on `kernel`, with the result of its send applied.
+async fn tall(
+    log: &Log,
+    kernel: ScriptedKernel,
+) -> (Driver<ScriptedBackend>, UnboundedSender<Event>) {
+    let backend = ScriptedBackend::new(log)
+        .finds(Ok(discovery()))
+        .starts(Ok(kernel));
+    let (mut driver, input) = driver(common::large_notebook(10), Arc::new(backend));
+    press(&input, 'r');
+    while driver.session().phase != Phase::Ready || driver.session().sending {
+        turn(&mut driver).await;
+    }
+    (driver, input)
+}
+
 #[tokio::test]
 async fn keys_are_answered_while_an_interrupt_is_not() {
     let log = Log::default();
     let (kernel, _) = ScriptedKernel::new(&log, vec![("m1", vec![])]);
-    let backend = ScriptedBackend::new(&log)
-        .finds(Ok(discovery()))
-        .starts(Ok(kernel));
-    // Taller than the screen, so that `j` moves it.
-    let (mut driver, input) = driver(common::large_notebook(10), Arc::new(backend));
-    press(&input, 'r');
-    // Until the send of the first cell has its result.
-    while driver.session().phase != Phase::Ready || driver.session().sending {
-        turn(&mut driver).await;
-    }
+    let (mut driver, input) = tall(&log, kernel).await;
     press(&input, 'i');
     press(&input, 'i');
     turn(&mut driver).await;
@@ -244,6 +252,119 @@ async fn keys_are_answered_while_an_interrupt_is_not() {
     press(&input, 'j');
     assert_eq!(turn(&mut driver).await, Turn::Draw);
     assert_ne!(driver.session().viewer.position, before);
+}
+
+#[tokio::test]
+async fn keys_are_answered_while_a_restart_is_not() {
+    let log = Log::default();
+    let (mut kernel, _) = ScriptedKernel::new(&log, vec![("m1", vec![])]);
+    kernel.restart_gate = Some(gate());
+    let (mut driver, input) = tall(&log, kernel).await;
+    press(&input, '0');
+    press(&input, '0');
+    turn(&mut driver).await;
+    reached(&log, "restart").await;
+    let before = driver.session().viewer.position;
+    press(&input, 'j');
+    assert_eq!(turn(&mut driver).await, Turn::Draw);
+    assert_ne!(driver.session().viewer.position, before);
+    assert_eq!(driver.session().phase, Phase::Restarting);
+}
+
+/// Let the tasks, and the thread that reads a kernel, hand over what they have.
+async fn handed_over() {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn results_of_a_cancelled_start_are_dropped() {
+    for cancelled in ["search", "start", "restart"] {
+        let log = Log::default();
+        let (mut old, old_events) = ScriptedKernel::new(&log, vec![("m1", vec![])]);
+        let restart_gate = gate();
+        old.restart_gate = Some(Arc::clone(&restart_gate));
+        old.restarts.lock().expect("restarts").push_back(Ok(()));
+        let (new, _new_events) = ScriptedKernel::new(&log, vec![("m1", vec![])]);
+        let mut backend = ScriptedBackend::new(&log)
+            .finds(Ok(discovery()))
+            .starts(Ok(old));
+        backend = match cancelled {
+            // The search is done twice, and only one kernel is started.
+            "search" => backend.finds(Ok(discovery())),
+            _ => backend.starts(Ok(new)),
+        };
+        let (find_gate, start_gate) = (gate(), gate());
+        if cancelled == "search" {
+            backend.find_gate = Some(Arc::clone(&find_gate));
+        }
+        if cancelled == "start" {
+            backend.start_gate = Some(Arc::clone(&start_gate));
+        }
+        let (mut driver, input) = driver(printing(), Arc::new(backend));
+        press(&input, 'r');
+        let (phase, work) = match cancelled {
+            "search" => (Phase::Finding, "find"),
+            "start" => (Phase::Starting, "start"),
+            _ => {
+                while driver.session().phase != Phase::Ready || driver.session().sending {
+                    turn(&mut driver).await;
+                }
+                press(&input, '0');
+                press(&input, '0');
+                (Phase::Restarting, "restart")
+            }
+        };
+        while driver.session().phase != phase {
+            turn(&mut driver).await;
+        }
+        reached(&log, work).await;
+
+        // Cancel and run again, and only then let the old work end, so that
+        // what it reports is read after the keys.
+        for c in ['i', 'i', 'r'] {
+            press(&input, c);
+        }
+        let died = KernelEvent::Died {
+            exit: ProcessExit::Signal(9),
+            stderr_tail: String::new(),
+        };
+        match cancelled {
+            "search" => find_gate.add_permits(1),
+            "start" => {
+                old_events.send(died).expect("read");
+                start_gate.add_permits(1);
+            }
+            _ => {
+                restart_gate.add_permits(1);
+                old_events.send(died).expect("read");
+            }
+        }
+        handed_over().await;
+        turn(&mut driver).await;
+        // The new search or start is still awaited.
+        let awaited = match cancelled {
+            "search" => Phase::Finding,
+            _ => Phase::Starting,
+        };
+        assert_eq!(driver.session().phase, awaited, "{cancelled}");
+        match cancelled {
+            "search" => find_gate.add_permits(1),
+            "start" => start_gate.add_permits(1),
+            _ => {}
+        }
+        while driver.session().phase != Phase::Ready || driver.session().sending {
+            turn(&mut driver).await;
+        }
+        handed_over().await;
+
+        let session = driver.session();
+        assert_eq!(session.screen().kernel, "busy", "{cancelled}");
+        assert!(session.message.is_none(), "{cancelled}");
+        let entries = entries(&log);
+        let count = |what| entries.iter().filter(|&entry| entry == what).count();
+        let left = count("start") - count("kernel dropped");
+        assert_eq!(left, 1, "{cancelled}: {entries:?}");
+    }
 }
 
 #[test]
@@ -409,6 +530,52 @@ async fn bench_live() {
         println!("{name}: key to frame at most {key:?}, output to frame at most {output:?}");
         assert!(key <= Duration::from_millis(100), "{name}: {key:?}");
         assert!(output <= Duration::from_millis(100), "{name}: {output:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement for release builds"]
+async fn bench_keys_while_waiting() {
+    for state in ["idle", "busy", "restarting", "not responding", "dead"] {
+        let log = Log::default();
+        let (mut kernel, _) = ScriptedKernel::new(&log, vec![("m1", vec![])]);
+        kernel.restart_gate = Some(gate());
+        let (mut driver, input) = tall(&log, kernel).await;
+        let kernel = driver.kernel_sender();
+        let say = |msg| kernel.send(msg).expect("read");
+        match state {
+            "idle" => say(Msg::Kernel(reply("m1"))),
+            "restarting" => {
+                press(&input, '0');
+                press(&input, '0');
+            }
+            "not responding" => say(Msg::Kernel(KernelEvent::Unresponsive)),
+            "dead" => say(common::died()),
+            _ => {}
+        }
+        if state != "busy" {
+            turn(&mut driver).await;
+        }
+        if state == "dead" {
+            // Closes the message, which would take the keys.
+            press(&input, 'q');
+            turn(&mut driver).await;
+        }
+        assert_eq!(driver.session().screen().kernel, state);
+
+        let mut worst = Duration::ZERO;
+        for _ in 0..100 {
+            let pressed = Instant::now();
+            press(&input, 'j');
+            assert_eq!(driver.turn().await, Turn::Draw);
+            let (screen, images) = driver.parts();
+            let _ = common::rows_with(&screen, images);
+            let ended = Instant::now();
+            driver.drew(ended);
+            worst = worst.max(ended - pressed);
+        }
+        println!("{state}: key to frame at most {worst:?}");
+        assert!(worst <= Duration::from_millis(100), "{state}: {worst:?}");
     }
 }
 
