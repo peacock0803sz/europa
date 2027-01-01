@@ -1746,6 +1746,44 @@ fn a_restart_while_a_kernel_starts_only_says_so() {
 }
 
 #[test]
+fn what_is_told_of_a_start_ends_with_it() {
+    // `Ctrl-C` would stop the cell, and no longer the start.
+    for (phase, end, kernel) in [
+        (
+            Phase::Finding,
+            Msg::Found(Err(FindError::Config(config_error()))),
+            "no kernel",
+        ),
+        (Phase::Starting, common::started(), "busy"),
+        (
+            Phase::Starting,
+            Msg::Started(Err(spawn_error())),
+            "no kernel",
+        ),
+        (Phase::Restarting, restart_failed(), "dead"),
+    ] {
+        let (mut session, mut painter) = starting(phase, 1);
+        assert_eq!(restart_keys(&mut session, &mut painter), []);
+        assert_eq!(notice(&session), STILL_STARTING);
+        let _ = update(&mut session, end, &mut painter);
+        if session.message.is_some() {
+            close(&mut session, &mut painter);
+        }
+        assert_eq!(session.screen().kernel, kernel, "{phase:?}");
+        assert_eq!(notice(&session), None, "{phase:?}, {kernel}");
+    }
+
+    // That the kernel restarted is no news of one that died since.
+    let (mut session, mut painter) = starting(Phase::Restarting, 1);
+    let _ = update(&mut session, restarted(), &mut painter);
+    let _ = update(&mut session, common::sent("m2"), &mut painter);
+    assert_eq!(notice(&session), Some(RESTARTED));
+    let _ = update(&mut session, common::died(), &mut painter);
+    close(&mut session, &mut painter);
+    assert_eq!(notice(&session), None);
+}
+
+#[test]
 fn zeros_pair_only_with_each_other() {
     let (mut session, mut painter) = running(common::large_notebook(10), 40);
     next(&mut session, &mut painter);

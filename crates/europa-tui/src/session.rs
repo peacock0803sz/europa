@@ -421,7 +421,9 @@ impl Session {
                 vec![Effect::Restart { interrupt }]
             }
             Phase::Finding | Phase::Starting | Phase::Restarting => {
-                self.refuse(notice::STILL_STARTING)
+                let starting = notice::STILL_STARTING;
+                notice::tell(&mut self.notice, NoticeKind::Start, starting, 0);
+                Vec::new()
             }
         }
     }
@@ -430,7 +432,7 @@ impl Session {
     fn restarted(&mut self) -> Vec<Effect> {
         self.phase = Phase::Ready;
         let restarted = notice::RESTARTED;
-        notice::tell(&mut self.notice, NoticeKind::Plain, restarted, 0);
+        notice::tell(&mut self.notice, NoticeKind::Start, restarted, 0);
         self.send_running()
     }
 
@@ -480,6 +482,7 @@ impl Session {
         self.interrupt_due = false;
         self.interrupted = false;
         notice::tidy(&mut self.notice, NoticeKind::Interrupt);
+        notice::tidy(&mut self.notice, NoticeKind::Start);
     }
 
     /// The kernel answers its heartbeat again, or is left behind. A reset
@@ -747,6 +750,8 @@ pub(crate) fn update(
         }
         Msg::Started(Ok(())) if session.phase == Phase::Starting => {
             session.phase = Phase::Ready;
+            // `Ctrl-C` would stop the cell from here on, and not the start.
+            notice::tidy(&mut session.notice, NoticeKind::Start);
             if session.exec.running().is_some() {
                 session.send_running()
             } else {

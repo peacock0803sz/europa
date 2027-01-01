@@ -9,6 +9,9 @@ pub(crate) enum NoticeKind {
     /// An interrupt that was asked for: it was sent, its result is awaited, or
     /// the cell still runs.
     Interrupt,
+    /// The start of a kernel: one still starts, or the one that runs was
+    /// restarted.
+    Start,
     /// The kernel does not answer.
     Silent,
 }
