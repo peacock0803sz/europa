@@ -32,7 +32,8 @@ pub struct KernelLaunch {
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     /// How long an interrupt request may go unanswered before the process group
-    /// of the kernel is signalled directly.
+    /// of the kernel is signalled directly, and how long after the signalled
+    /// run ends the late reply is still waited for.
     #[serde(default = "default_interrupt_wait")]
     pub interrupt_wait: Duration,
     /// Pause after an answered heartbeat ping before the next one.

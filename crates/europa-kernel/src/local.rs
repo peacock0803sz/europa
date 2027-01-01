@@ -284,7 +284,9 @@ impl LocalKernel {
     /// Retries port conflicts and handshake timeouts up to
     /// `launch.port_retries` times with fresh ports. On success the
     /// returned info is the handshake `kernel_info_reply`. Dropping the
-    /// future during the handshake stops the child.
+    /// future during the handshake stops the child. Once
+    /// [`kill_all_kernels`](crate::kill_all_kernels) was called, neither this
+    /// nor a restart starts a child.
     pub async fn spawn(launch: KernelLaunch) -> Result<(Self, KernelInfo), SpawnError> {
         let current: SharedCurrent = Arc::new(Mutex::new(None));
         let started = start(&launch, &current).await?;
