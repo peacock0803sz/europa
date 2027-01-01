@@ -736,6 +736,8 @@ pub(crate) fn update(
 }
 
 fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -> Vec<Effect> {
+    // Any key parts the two presses of a pair, except the second one.
+    let pending = session.pending.take();
     // A message takes the keys for itself, and the notice waits behind it.
     if let Some(message) = &mut session.message {
         match key {
@@ -755,6 +757,11 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
         Key::RunCell => session.run(false),
         Key::RunAll => session.run(true),
         Key::Interrupt => session.interrupt(),
+        Key::InterruptPrefix if pending == Some(key) => session.interrupt(),
+        Key::InterruptPrefix => {
+            session.pending = Some(key);
+            Vec::new()
+        }
         _ if quit => vec![Effect::Quit {
             interrupt: session.interrupts(),
         }],

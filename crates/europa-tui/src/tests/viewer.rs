@@ -633,9 +633,15 @@ fn bench() {
 }
 
 #[test]
-fn run_and_close_keys_only_end_a_pending_g() {
+fn run_interrupt_and_close_keys_only_end_a_pending_g() {
     let notebook = common::large_notebook(10);
-    for key in [Key::RunCell, Key::RunAll, Key::Close] {
+    for key in [
+        Key::RunCell,
+        Key::RunAll,
+        Key::Close,
+        Key::Interrupt,
+        Key::InterruptPrefix,
+    ] {
         let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
         let _ = recorder.take_calls();
         let _ = crate::viewer::update(&mut viewer, Input::Key(Key::GPrefix), &mut recorder);

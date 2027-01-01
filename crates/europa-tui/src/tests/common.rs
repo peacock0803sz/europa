@@ -605,6 +605,17 @@ pub(crate) fn ctrl_c(session: &mut Session, painter: &mut TestPainter) -> Vec<Ef
     crate::session::update(session, Msg::Key(key), painter)
 }
 
+/// Press `c` twice in a row, as `ii` interrupts, returning what the second
+/// press asks for.
+pub(crate) fn press_twice(
+    session: &mut Session,
+    painter: &mut TestPainter,
+    c: char,
+) -> Vec<Effect> {
+    assert_eq!(press(session, painter, KeyCode::Char(c)), []);
+    press(session, painter, KeyCode::Char(c))
+}
+
 /// The search finds the Python of `/proj/.venv`.
 pub(crate) fn found() -> Msg {
     Msg::Found(Ok(Discovery {

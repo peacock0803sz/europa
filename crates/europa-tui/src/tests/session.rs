@@ -1169,6 +1169,45 @@ fn interrupting_asks_the_kernel_and_waits_for_the_reply() {
 }
 
 #[test]
+fn ii_interrupts_like_ctrl_c() {
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let effects = common::press_twice(&mut session, &mut painter, 'i');
+    assert_eq!(effects, interrupts());
+    assert_eq!(notice(&session), Some("Interrupt sent."));
+    // The next `i` is the first of a new pair.
+    press(&mut session, &mut painter, KeyCode::Char('i'));
+}
+
+#[test]
+fn keys_between_two_presses_part_them() {
+    let (mut session, mut painter) = running(common::large_notebook(10), 40);
+    next(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    let view = (session.viewer.selected, session.viewer.position);
+
+    // `i`, `k`, `i` interrupts nothing, and `g`, `i`, `g` goes nowhere.
+    press(&mut session, &mut painter, KeyCode::Char('i'));
+    press(&mut session, &mut painter, KeyCode::Char('j'));
+    press(&mut session, &mut painter, KeyCode::Char('k'));
+    press(&mut session, &mut painter, KeyCode::Char('i'));
+    press(&mut session, &mut painter, KeyCode::Char('g'));
+    press(&mut session, &mut painter, KeyCode::Char('i'));
+    press(&mut session, &mut painter, KeyCode::Char('g'));
+    assert_eq!((session.viewer.selected, session.viewer.position), view);
+    assert!(!session.interrupted);
+
+    // A message between them parts them too, and takes `ii` itself.
+    press(&mut session, &mut painter, KeyCode::Char('i'));
+    session.message = Some(Message::new("m".to_owned(), 80, 40));
+    press(&mut session, &mut painter, KeyCode::Char('i'));
+    press(&mut session, &mut painter, KeyCode::Char('i'));
+    close(&mut session, &mut painter);
+    press(&mut session, &mut painter, KeyCode::Char('i'));
+    assert!(!session.interrupted);
+    assert_eq!((session.viewer.selected, session.viewer.position), view);
+}
+
+#[test]
 fn each_interrupt_asks_again() {
     let (mut session, mut painter) = running(code(&["a"]), 40);
     for _ in 0..2 {
