@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use europa_core::{
-    Cell, Discovery, IopubMsg, KernelEvent, MsgId, Notebook, Output, PythonSource, ReplyStatus,
+    Cell, CellExecState, Discovery, IopubMsg, KernelEvent, KernelStatus, MsgId, Notebook, Output,
+    PythonSource, ReplyStatus,
 };
 use ratatui::crossterm::event::Event as TerminalEvent;
 use tokio::sync::mpsc::UnboundedSender;
@@ -14,7 +15,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::driver::{Driver, Event, Pace, Turn};
-use crate::session::Msg;
+use crate::session::{Msg, Phase};
 use crate::tests::common;
 use crate::tests::scripted::{
     border, driver, entries, frames_until, gate, press, reached, shows, status, Log,
@@ -187,6 +188,60 @@ fn output(driver: &Driver<ScriptedBackend>) -> &str {
         [Output::Stream(stream)] => stream.text.text(),
         outputs => panic!("{outputs:?}"),
     }
+}
+
+/// The kernel is idle again after the request `parent`.
+fn idle(parent: &str) -> KernelEvent {
+    KernelEvent::Status {
+        parent: Some(MsgId::new(parent)),
+        state: KernelStatus::Idle,
+    }
+}
+
+#[tokio::test]
+async fn a_timer_does_not_overtake_a_reply() {
+    let log = Log::default();
+    let (mut driver, input) = sent(&log).await;
+    press(&input, 'i');
+    press(&input, 'i');
+    let kernel = driver.kernel_sender();
+    kernel.send(Msg::Kernel(idle("m1"))).expect("read");
+    // Until the session asks for the time that the reply may take.
+    while driver.session().exec.unanswered().is_none() || !driver.session().interrupted {
+        turn(&mut driver).await;
+    }
+    kernel.send(Msg::Kernel(reply("m1"))).expect("read");
+    // The time passes before the next turn, as when a frame blocks.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    turn(&mut driver).await;
+    let session = driver.session();
+    let first = session.notebook.cells[0].id();
+    assert_eq!(session.exec.state(first), CellExecState::Done);
+    assert_eq!(session.notice, None);
+}
+
+#[tokio::test]
+async fn keys_are_answered_while_an_interrupt_is_not() {
+    let log = Log::default();
+    let (kernel, _) = ScriptedKernel::new(&log, vec![("m1", vec![])]);
+    let backend = ScriptedBackend::new(&log)
+        .finds(Ok(discovery()))
+        .starts(Ok(kernel));
+    // Taller than the screen, so that `j` moves it.
+    let (mut driver, input) = driver(common::large_notebook(10), Arc::new(backend));
+    press(&input, 'r');
+    // Until the send of the first cell has its result.
+    while driver.session().phase != Phase::Ready || driver.session().sending {
+        turn(&mut driver).await;
+    }
+    press(&input, 'i');
+    press(&input, 'i');
+    turn(&mut driver).await;
+    reached(&log, "interrupt").await;
+    let before = driver.session().viewer.position;
+    press(&input, 'j');
+    assert_eq!(turn(&mut driver).await, Turn::Draw);
+    assert_ne!(driver.session().viewer.position, before);
 }
 
 #[test]
