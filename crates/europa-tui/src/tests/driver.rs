@@ -271,6 +271,32 @@ async fn keys_are_answered_while_a_restart_is_not() {
     assert_eq!(driver.session().phase, Phase::Restarting);
 }
 
+#[tokio::test]
+async fn a_restart_ends_in_a_kernel_that_runs_cells() {
+    let log = Log::default();
+    let new = vec![stream("m2", "new\n"), reply("m2")];
+    let (kernel, _) = ScriptedKernel::new(&log, vec![("m1", vec![]), ("m2", new)]);
+    kernel.restarts.lock().expect("restarts").push_back(Ok(()));
+    let backend = ScriptedBackend::new(&log)
+        .finds(Ok(discovery()))
+        .starts(Ok(kernel));
+    let (mut driver, input) = driver(printing(), Arc::new(backend));
+    press(&input, 'r');
+    while driver.session().phase != Phase::Ready || driver.session().sending {
+        turn(&mut driver).await;
+    }
+    // The cell goes on after the interrupt, which is never answered.
+    for c in ['i', 'i', '0', '0', 'r'] {
+        press(&input, c);
+    }
+    frames_until(&mut driver, |rows| {
+        shows(rows, "new")
+            && border(rows, 1).contains(" done ")
+            && status(rows).contains("idle (.venv)")
+    })
+    .await;
+}
+
 /// Let the tasks, and the thread that reads a kernel, hand over what they have.
 async fn handed_over() {
     tokio::time::sleep(Duration::from_millis(50)).await;

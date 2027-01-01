@@ -375,6 +375,28 @@ async fn a_restart_interrupts_first_and_tells_only_a_failure() {
 }
 
 #[tokio::test]
+async fn what_comes_after_a_restart_still_counts() {
+    let log = Log::default();
+    let kernel = restarting(&log, vec![], [Ok(())]);
+    let (mut runner, mut events, mut kernel_events) =
+        runner(ScriptedBackend::new(&log).starts(Ok(kernel)));
+    runner.run(Effect::Start(launch()));
+    assert!(matches!(done(&mut events).await, Msg::Started(Ok(()))));
+    runner.run(restart(false));
+    let (heard, msg) = next(&mut kernel_events).await;
+    let restarted = matches!(msg, Msg::Kernel(KernelEvent::Restarted { .. }));
+    assert!(restarted, "{msg:?}");
+    assert_eq!(runner.hears(), Some(heard));
+    runner.run(Effect::Timer {
+        timer: Timer::NoReply,
+        after: Duration::ZERO,
+    });
+    let (heard, msg) = next(&mut kernel_events).await;
+    assert!(matches!(msg, Msg::Timer(Timer::NoReply)), "{msg:?}");
+    assert_eq!(runner.hears(), Some(heard));
+}
+
+#[tokio::test]
 async fn a_restart_waits_for_a_send_that_went_out() {
     let log = Log::default();
     let mut kernel = restarting(&log, vec![("m1", vec![])], [Ok(())]);
