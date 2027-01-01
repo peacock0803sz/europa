@@ -124,7 +124,7 @@ pub(crate) struct Running {
 /// The state counts resets to tell the display ids bound before one from those
 /// bound after it. A state rebuilt with `Default` starts the count over, so
 /// outputs that the notebook still holds from before can match their display
-/// ids again. Send [`ExecEvent::Reset`] when the kernel restarts instead.
+/// ids again. Call [`crate::abandon_run`] when the kernel restarts instead.
 ///
 /// # Invariants
 ///
@@ -339,7 +339,8 @@ pub enum ExecEvent {
     /// Their ids are listed in [`Applied::cancelled`] in queue order, and they
     /// lose any earlier result. The running cell, the correlation entries, the
     /// pending clears, the display ids and the dirty flag are unchanged, so the
-    /// running cell ends with its reply and what it still sends is kept.
+    /// running cell ends with its reply and what it still sends is kept. It is
+    /// listed too when it also waited for a rerun.
     CancelQueue,
     /// A cell was deleted.
     ///
@@ -376,7 +377,8 @@ pub struct Applied {
     pub effect: Option<ExecEffect>,
     /// Cell a reply or output mapped to, if any.
     pub cell: Option<String>,
-    /// Ids of the cells a failed run took off the queue, in queue order.
+    /// Ids of the cells that a failed run or [`ExecEvent::CancelQueue`] took
+    /// off the queue, in queue order.
     ///
     /// Left out of the serialized form when empty, and optional when read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

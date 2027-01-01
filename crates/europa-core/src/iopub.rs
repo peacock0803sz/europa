@@ -41,12 +41,11 @@
 //! - An `execute_result` carries no display id. The protocol allows one, but
 //!   ipykernel never sends it and JupyterLab and nbclient disagree on how to
 //!   treat it, so the kernel layer drops it.
-//! - The execution count of a cell changes on `execute_input` only. The count
-//!   on an `execute_result` stays on its output and may differ.
-//! - When the kernel restarts, send [`ExecEvent::Reset`] rather than building
-//!   a new [`ExecState`]. A new state starts the generation over, so outputs
-//!   that the notebook still holds from before can match their display ids
-//!   again.
+//! - Of the messages, only `execute_input` changes the execution count of a
+//!   cell. The count on an `execute_result` stays on its output and may differ.
+//! - When the kernel restarts, call [`abandon_run`] rather than building a new
+//!   [`ExecState`]. A new state starts the generation over, so outputs that
+//!   the notebook still holds from before can match their display ids again.
 
 use crate::exec::{ExecEvent, ExecState, MsgId};
 use crate::json::JsonMap;
