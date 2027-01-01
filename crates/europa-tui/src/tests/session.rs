@@ -1941,6 +1941,139 @@ fn what_the_old_kernel_still_says_is_dropped() {
     assert!(!saved(&session).contains("after"));
 }
 
+const NOT_RESPONDING: &str = "The kernel is not responding. 00 restarts it.";
+
+fn unresponsive() -> Msg {
+    Msg::Kernel(KernelEvent::Unresponsive)
+}
+
+fn responsive() -> Msg {
+    Msg::Kernel(KernelEvent::Responsive)
+}
+
+/// The first of two cells runs, or ran when not `busy`.
+fn idle_or_busy(busy: bool) -> (Session, TestPainter) {
+    let (mut session, mut painter) = running(code(&["a", "b"]), 40);
+    if !busy {
+        let done = common::reply("m1", ReplyStatus::Ok);
+        let _ = update(&mut session, done, &mut painter);
+    }
+    (session, painter)
+}
+
+#[test]
+fn a_silent_kernel_is_shown_and_changes_nothing_else() {
+    for (busy, usual) in [(false, "idle"), (true, "busy")] {
+        let (mut session, mut painter) = idle_or_busy(busy);
+        let before = (state(&session, 0), saved(&session));
+        assert_eq!(update(&mut session, unresponsive(), &mut painter), []);
+        assert_eq!(session.screen().kernel, "not responding");
+        assert_eq!(notice(&session), Some(NOT_RESPONDING));
+        assert_eq!((state(&session, 0), saved(&session)), before);
+        assert_eq!(update(&mut session, responsive(), &mut painter), []);
+        assert_eq!(session.screen().kernel, usual);
+        assert_eq!(notice(&session), None);
+    }
+}
+
+#[test]
+fn a_kernel_that_answers_again_takes_only_its_own_notice_along() {
+    // Another notice came in between.
+    let (mut session, mut painter) = idle_or_busy(true);
+    let _ = update(&mut session, unresponsive(), &mut painter);
+    let warning = Msg::Kernel(KernelEvent::Warning {
+        reason: WarningReason::BadSignature,
+        msg_type: None,
+        detail: String::new(),
+    });
+    let _ = update(&mut session, warning, &mut painter);
+    let warned = notice(&session).map(str::to_owned);
+    let _ = update(&mut session, responsive(), &mut painter);
+    assert_eq!(notice(&session), warned.as_deref());
+
+    // The count of the cancelled cells stays.
+    let (mut session, mut painter) = two_waiting();
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let _ = update(&mut session, unresponsive(), &mut painter);
+    let told = format!("{NOT_RESPONDING} 2 queued cell(s) not run.");
+    assert_eq!(notice(&session), Some(told.as_str()));
+    let _ = update(&mut session, responsive(), &mut painter);
+    assert_eq!(notice(&session), Some("2 queued cell(s) not run."));
+}
+
+#[test]
+fn silence_ends_with_the_kernel() {
+    let (mut session, mut painter) = idle_or_busy(true);
+    let _ = update(&mut session, unresponsive(), &mut painter);
+    let _ = update(&mut session, common::died(), &mut painter);
+    assert_eq!(session.screen().kernel, "dead");
+    assert!(text(&session).starts_with("The kernel died"));
+    assert_eq!(update(&mut session, responsive(), &mut painter), []);
+    assert_eq!(session.phase, Phase::Dead);
+    close(&mut session, &mut painter);
+    assert_eq!(notice(&session), None);
+    let _ = run(&mut session, &mut painter);
+    let _ = update(&mut session, common::started(), &mut painter);
+    assert_eq!(session.screen().kernel, "busy");
+
+    let (mut session, mut painter) = idle_or_busy(false);
+    let _ = update(&mut session, unresponsive(), &mut painter);
+    let _ = restart_keys(&mut session, &mut painter);
+    assert_eq!(session.screen().kernel, "restarting");
+    let _ = update(&mut session, restarted(), &mut painter);
+    assert_eq!(session.screen().kernel, "idle");
+}
+
+#[test]
+fn a_failed_send_leaves_the_kernel_silent() {
+    let (mut session, mut painter) = idle_or_busy(false);
+    let _ = update(&mut session, unresponsive(), &mut painter);
+    let effects = run(&mut session, &mut painter);
+    assert!(matches!(effects[..], [Effect::Execute { .. }]));
+    let failed = Msg::Sent(Err(KernelError::Io {
+        message: "broken".to_owned(),
+    }));
+    let _ = update(&mut session, failed, &mut painter);
+    assert_eq!(session.screen().kernel, "not responding");
+    let _ = update(&mut session, responsive(), &mut painter);
+    assert_eq!(session.screen().kernel, "idle");
+}
+
+#[test]
+fn a_silent_kernel_takes_the_keys_as_before() {
+    type Press = fn(&mut Session, &mut TestPainter) -> Vec<Effect>;
+    let keys: [(&str, Press); 4] = [
+        ("r", run),
+        ("00", restart_keys),
+        ("Ctrl-C", common::ctrl_c),
+        ("q", |session, painter| {
+            common::press(session, painter, KeyCode::Char('q'))
+        }),
+    ];
+    for (name, press) in keys {
+        for busy in [false, true] {
+            let (mut session, mut painter) = idle_or_busy(busy);
+            let usual = press(&mut session, &mut painter);
+            let (mut session, mut painter) = idle_or_busy(busy);
+            let _ = update(&mut session, unresponsive(), &mut painter);
+            let effects = press(&mut session, &mut painter);
+            assert_eq!(effects, usual, "{name}, busy: {busy}");
+        }
+    }
+}
+
+#[test]
+fn only_a_key_starts_a_kernel_anew() {
+    let (mut session, mut painter) = two_waiting();
+    for msg in [unresponsive(), responsive(), common::died()] {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+    }
+    let (mut session, mut painter) = idle_or_busy(true);
+    let _ = restart_keys(&mut session, &mut painter);
+    let _ = run(&mut session, &mut painter);
+    assert_eq!(update(&mut session, restart_failed(), &mut painter), []);
+}
+
 /// A run through every branch of the session, from moves to quitting.
 fn scenario() -> Vec<Msg> {
     let key = |code: KeyCode| {

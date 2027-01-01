@@ -318,6 +318,7 @@ impl Session {
             Phase::Off => "no kernel",
             Phase::Finding => "finding python",
             Phase::Starting => "starting",
+            Phase::Ready if self.silent => "not responding",
             Phase::Ready if self.exec.running().is_some() => "busy",
             Phase::Ready => "idle",
             Phase::Restarting => "restarting",
@@ -415,6 +416,7 @@ impl Session {
                 let interrupt = self.exec.running().is_some();
                 self.reset();
                 self.held.clear();
+                self.hear_again();
                 self.phase = Phase::Restarting;
                 vec![Effect::Restart { interrupt }]
             }
@@ -478,6 +480,14 @@ impl Session {
         self.interrupt_due = false;
         self.interrupted = false;
         notice::tidy(&mut self.notice, NoticeKind::Interrupt);
+    }
+
+    /// The kernel answers its heartbeat again, or is left behind. A reset
+    /// keeps the silence: a send can fail while the kernel stays silent, and it
+    /// does not report that twice.
+    fn hear_again(&mut self) {
+        self.silent = false;
+        notice::tidy(&mut self.notice, NoticeKind::Silent);
     }
 
     /// Take every waiting cell off the queue, returning how many.
@@ -608,6 +618,7 @@ impl Session {
             }
             KernelEvent::Died { exit, stderr_tail } => {
                 self.reset();
+                self.hear_again();
                 self.phase = Phase::Dead;
                 self.show(kernel_died_message(exit, &stderr_tail));
                 Vec::new()
@@ -626,9 +637,18 @@ impl Session {
                 notice::tell_unbounded(&mut self.notice, &notice);
                 Vec::new()
             }
-            KernelEvent::Restarted { .. } | KernelEvent::Unresponsive | KernelEvent::Responsive => {
+            KernelEvent::Unresponsive => {
+                self.silent = true;
+                let words = notice::NOT_RESPONDING;
+                notice::tell(&mut self.notice, NoticeKind::Silent, words, 0);
                 Vec::new()
             }
+            KernelEvent::Responsive => {
+                self.hear_again();
+                Vec::new()
+            }
+            // Only a restart, which drops the rest, waits for it.
+            KernelEvent::Restarted { .. } => Vec::new(),
         }
     }
 

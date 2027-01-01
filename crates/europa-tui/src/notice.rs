@@ -47,6 +47,8 @@ pub(crate) const NO_RESULT: &str = "The kernel ended the cell without a result."
 /// An interrupted cell runs on after a while.
 pub(crate) const STILL_RUNNING: &str =
     "Still running. Ctrl-C interrupts again, 00 restarts the kernel.";
+/// The kernel does not answer its heartbeat.
+pub(crate) const NOT_RESPONDING: &str = "The kernel is not responding. 00 restarts it.";
 /// An interrupt was asked for while nothing runs.
 pub(crate) const NOTHING_RUNS: &str = "No cell is running. Press q to quit.";
 /// A restart was asked for while a kernel already starts.

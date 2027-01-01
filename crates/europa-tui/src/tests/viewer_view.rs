@@ -603,13 +603,15 @@ fn a_wide_file_name_leaves_the_range_whole() {
 fn status_phases_snapshot() {
     let notebook = common::large_notebook(10);
     let (viewer, _) = common::open(&notebook, 80, 12);
-    let phases: [(&str, Option<PythonSource>); 6] = [
+    let phases: [(&str, Option<PythonSource>); 8] = [
         ("no kernel", None),
         ("finding python", None),
         ("starting", Some(PythonSource::DotVenv)),
         ("idle", Some(PythonSource::DotVenv)),
         ("busy", Some(PythonSource::PathPython3)),
         ("dead", Some(PythonSource::DotVenv)),
+        ("restarting", Some(PythonSource::DotVenv)),
+        ("not responding", Some(PythonSource::DotVenv)),
     ];
     let lines: Vec<String> = phases
         .iter()
