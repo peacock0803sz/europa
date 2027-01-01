@@ -12,8 +12,9 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 
 use crate::message::Message;
-use crate::session::{update, Msg};
+use crate::session::{update, Msg, Timer};
 use crate::tests::common::{self, halfblocks, rows_of};
+use crate::tests::scripted;
 use crate::viewer_view::Screen;
 
 fn opts_40_12() -> (u16, u16) {
@@ -995,6 +996,56 @@ fn an_interrupt_notice_snapshot() {
     let told = "! Interrupt sent. 2 queued cell(s) not run.";
     assert!(rows.iter().any(|row| row.trim_end() == told), "{rows:?}");
     insta::assert_snapshot!("notice_interrupt", common::session_frame(&session));
+}
+
+#[test]
+fn a_still_running_notice_snapshot() {
+    let notebook = common::notebook(&[common::code_cell("time.sleep(99)", None, &[])]);
+    let (mut session, mut painter) = common::session(notebook, 80, 12);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = update(&mut session, common::sent("m1"), &mut painter);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let _ = update(&mut session, Msg::Timer(Timer::StillRunning), &mut painter);
+    session.settle(&mut painter);
+    let rows = common::rows_of(&session.screen());
+    let told = "! Still running. Ctrl-C interrupts again, 00 restarts the kernel.";
+    assert!(rows.iter().any(|row| row.trim_end() == told), "{rows:?}");
+    insta::assert_snapshot!("notice_still_running", common::session_frame(&session));
+}
+
+#[test]
+fn a_restarted_session_snapshot() {
+    let cells: Vec<String> = ["x = 1", "print('waiting')\ntime.sleep(99)"]
+        .iter()
+        .map(|source| common::code_cell(source, None, &[]))
+        .collect();
+    let (mut session, mut painter) = common::session(common::notebook(&cells), 80, 12);
+    let _ = common::press(&mut session, &mut painter, KeyCode::Char('R'));
+    let counted = |parent, execution_count| {
+        Msg::Kernel(KernelEvent::Iopub(IopubMsg::ExecuteInput {
+            parent: MsgId::new(parent),
+            execution_count,
+        }))
+    };
+    for msg in [
+        common::found(),
+        common::started(),
+        common::sent("m1"),
+        counted("m1", 1),
+        common::reply("m1", ReplyStatus::Ok),
+        common::sent("m2"),
+        counted("m2", 2),
+        common::kernel_stream("m2", "waiting\n"),
+    ] {
+        let _ = update(&mut session, msg, &mut painter);
+    }
+    let _ = common::press_twice(&mut session, &mut painter, '0');
+    let restarted = Msg::Kernel(KernelEvent::Restarted {
+        info: scripted::info(),
+    });
+    let _ = update(&mut session, restarted, &mut painter);
+    session.settle(&mut painter);
+    insta::assert_snapshot!("restarted", common::session_frame(&session));
 }
 
 #[test]

@@ -1446,7 +1446,7 @@ fn an_interrupted_cell_that_goes_on_is_told_after_a_while() {
     let (mut session, mut painter) = two_waiting();
     let _ = common::ctrl_c(&mut session, &mut painter);
     assert_eq!(update(&mut session, still.clone(), &mut painter), []);
-    let going = "Still running. Ctrl-C interrupts again.";
+    let going = "Still running. Ctrl-C interrupts again, 00 restarts the kernel.";
     assert_eq!(notice(&session), Some(going));
     let done = common::reply("m1", ReplyStatus::Error);
     let _ = update(&mut session, done, &mut painter);
