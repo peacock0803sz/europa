@@ -2,6 +2,7 @@
 //! temporary directory.
 
 use std::fs::{File, Permissions};
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -338,4 +339,78 @@ fn a_save_keeps_the_mode() {
     set_mode(&path, 0o600);
     file.save(&ran(), &base, false).expect("saves");
     assert_eq!(mode(&path), 0o600, "made private after it was read");
+}
+
+/// Why a save of `file` failed, which has to name the file.
+fn failure(saved: Result<Baseline, SaveError>, path: &Path) -> String {
+    let error = saved.expect_err("the save fails");
+    assert!(matches!(error, SaveError::Failed { .. }), "{error:?}");
+    let words = error.to_string();
+    let named = format!("Cannot save {}:\n", path.display());
+    assert!(words.starts_with(&named), "{words}");
+    words
+}
+
+#[test]
+fn a_save_that_is_not_allowed_changes_nothing() {
+    let (dir, path, file, base) = opened("save-refused");
+    if ignores_permissions(&dir) {
+        return;
+    }
+    set_mode(&path, 0o444);
+    let before = listing(&dir);
+    let words = failure(file.save(&ran(), &base, false), &path);
+    assert!(words.contains("Permission denied"), "{words}");
+    assert_eq!(listing(&dir), before);
+    set_mode(&path, 0o644);
+
+    let before = listing(&dir);
+    set_mode(&dir, 0o555);
+    let words = failure(file.save(&ran(), &base, false), &path);
+    let reason = format!("{}: Permission denied", dir.display());
+    assert!(words.contains(&reason), "{words}");
+    set_mode(&dir, 0o755);
+    assert_eq!(listing(&dir), before);
+
+    let base = file.save(&ran(), &base, false).expect("allowed again");
+    std::fs::remove_dir_all(&dir).expect("removes");
+    let words = failure(file.save(&ran(), &base, true), &path);
+    let reason = format!("{}: No such file", dir.display());
+    assert!(words.contains(&reason), "{words}");
+    assert!(!dir.exists(), "the directory was made");
+}
+
+#[test]
+fn what_is_no_regular_file_is_not_replaced() {
+    for name in ["pipe", "directory"] {
+        let (dir, path, file, base) = opened("save-no-file");
+        std::fs::remove_file(&path).expect("removes");
+        if name == "pipe" {
+            let made = Command::new("mkfifo").arg(&path).status();
+            assert!(made.expect("runs mkfifo").success());
+        } else {
+            std::fs::create_dir(&path).expect("creates");
+        }
+        let before = listing(&dir);
+        // Opening a pipe that nothing reads would block.
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || sender.send(file.save(&ran(), &base, true)));
+        let saved = receiver.recv_timeout(Duration::from_secs(5));
+        let words = failure(saved.expect("in time"), &path);
+        assert!(words.contains("not a regular file"), "{words}");
+        assert_eq!(listing(&dir), before, "{name}");
+    }
+}
+
+#[test]
+fn a_write_that_fails_halfway_leaves_the_old_file() {
+    let (dir, path, file, base) = opened("save-halfway");
+    let before = listing(&dir);
+    let saved = file.save_with(&ran(), &base, false, |file, bytes| {
+        file.write_all(&bytes[..bytes.len() / 2])?;
+        Err(ErrorKind::StorageFull.into())
+    });
+    let words = failure(saved, &path);
+    assert!(words.contains("no storage space"), "{words}");
+    assert_eq!(listing(&dir), before);
 }

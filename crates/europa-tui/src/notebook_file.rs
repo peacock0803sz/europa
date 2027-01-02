@@ -71,6 +71,24 @@ pub(crate) enum SaveError {
     },
 }
 
+impl std::fmt::Display for SaveError {
+    /// Write the message that is shown in place of the cells when the file
+    /// cannot be written. The other two are asked about instead.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Changed => f.write_str("Another program changed the file."),
+            Self::Gone => f.write_str("The file is gone."),
+            Self::Failed { path, reason } => write!(
+                f,
+                "Cannot save {}:\n{reason}\n\n\
+                 Nothing was written, and any unsaved results are still only in \
+                 memory. Fix the cause, then press s to save again.",
+                path.display()
+            ),
+        }
+    }
+}
+
 /// Why the notebook was not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReadError {
@@ -176,11 +194,25 @@ impl NotebookFile {
         base: &Baseline,
         overwrite: bool,
     ) -> Result<Baseline, SaveError> {
+        self.save_with(notebook, base, overwrite, |file, bytes| {
+            file.write_all(bytes)
+        })
+    }
+
+    /// [`NotebookFile::save`] with `fill` to write the bytes, which tests let
+    /// fail or stop halfway. That otherwise takes a disk that is full or stuck.
+    pub(crate) fn save_with(
+        &self,
+        notebook: &Notebook,
+        base: &Baseline,
+        overwrite: bool,
+        fill: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<Baseline, SaveError> {
         if !overwrite {
             self.check(base)?;
         }
         let bytes = europa_core::serialize(notebook).into_bytes();
-        self.replace(base, &bytes)
+        self.replace(base, &bytes, fill)
             .map_err(|error| self.failed(error.to_string()))
     }
 
@@ -188,7 +220,12 @@ impl NotebookFile {
     ///
     /// Renaming over the old file is a single step to everyone who looks, while
     /// writing into it could stop halfway.
-    fn replace(&self, base: &Baseline, bytes: &[u8]) -> io::Result<Baseline> {
+    fn replace(
+        &self,
+        base: &Baseline,
+        bytes: &[u8],
+        fill: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> io::Result<Baseline> {
         // A link would be replaced itself, and its target left as it was.
         let target = follow(&self.path)?;
         let old = match std::fs::metadata(&target) {
@@ -196,17 +233,32 @@ impl NotebookFile {
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
+        if let Some(old) = &old {
+            // Asked first, as opening a pipe would wait for its reader.
+            if !old.is_file() {
+                return Err(io::Error::other(NO_REGULAR_FILE));
+            }
+            // Renaming only asks whether the directory may be written, and
+            // would replace a file that is read only.
+            OpenOptions::new().write(true).open(&target)?;
+        }
+        let dir = target.parent().unwrap_or(&target);
         // A name of its own, as the name of the notebook with something added
         // could be longer than a name may be.
         let (mut file, temp) = tempfile::Builder::new()
             .prefix(".europa-")
             .suffix(".tmp")
-            .make_in(target.parent().unwrap_or(&target), |path| {
+            .make_in(dir, |path| {
                 let mut private = OpenOptions::new();
                 private.write(true).create_new(true).mode(0o600).open(path)
+            })
+            .map_err(|error| {
+                // The user knows nothing of this file, but can tell what is
+                // wrong with the directory.
+                io::Error::new(error.kind(), format!("{}: {error}", dir.display()))
             })?
             .into_parts();
-        file.write_all(bytes)?;
+        fill(&mut file, bytes)?;
         if let Some(old) = &old {
             // Only root may give a file away. The group alone still keeps a
             // shared notebook readable for the others.
