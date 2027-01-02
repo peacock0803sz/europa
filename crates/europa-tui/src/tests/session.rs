@@ -2369,7 +2369,7 @@ fn saving_without_results_only_looks_at_the_file() {
     };
     let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
     let effects = press_save(&mut session, &mut painter);
-    assert_eq!(effects, [check.clone()]);
+    assert_eq!(effects, std::slice::from_ref(&check));
     let same = Msg::Saved(Ok(written()));
     assert_eq!(update(&mut session, same, &mut painter), []);
     assert_eq!(notice(&session), Some("No changes to save."));
