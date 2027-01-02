@@ -1,11 +1,12 @@
 //! Execution state for one notebook.
 //!
 //! Tracks queue, running cell, terminal results, message correlation, pending
-//! clears, a count of resets that retires display ids, and the dirty flag as a
-//! pure state machine. Advance it with [`ExecState::apply`]; the caller
-//! performs the returned [`ExecEffect`] and feeds observed message ids back as
-//! [`ExecEvent::Sent`]. This keeps the creation of message ids and IO outside
-//! the transition, so the same event sequence always yields the same state.
+//! clears, a count of resets that retires display ids, the dirty flag and
+//! whether a save misses a change as a pure state machine. Advance it with
+//! [`ExecState::apply`]; the caller performs the returned [`ExecEffect`] and
+//! feeds observed message ids back as [`ExecEvent::Sent`]. This keeps the
+//! creation of message ids and IO outside the transition, so the same event
+//! sequence always yields the same state.
 //! Pending clears are the exception: [`crate::apply_iopub`] records and ends
 //! them, and events only drop them, when their run ends or together with their
 //! correlation entries.
@@ -139,6 +140,8 @@ pub(crate) struct Running {
 ///    entry.
 /// 6. The correlation map has at most one entry for each cell, that of its last
 ///    run.
+/// 7. If something changed since the copy of a save was taken, the dirty flag
+///    is set.
 ///
 /// ```
 /// use europa_core::{CellExecState, ExecEvent, ExecState, MsgId, ReplyStatus};
@@ -170,6 +173,11 @@ pub struct ExecState {
     // Skipped when zero so states that never saw a reset serialize as before.
     #[serde(skip_serializing_if = "is_zero")]
     pub(crate) display_generation: u64,
+    /// Whether something changed since the last [`ExecEvent::SaveStarted`], or
+    /// `None` when none came since the last [`ExecEvent::Saved`].
+    // Skipped when unset so states outside of a save serialize as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) changed_since_copy: Option<bool>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -192,6 +200,8 @@ impl<'de> serde::Deserialize<'de> for ExecState {
             pending_clear: BTreeSet<MsgId>,
             #[serde(default)]
             display_generation: u64,
+            #[serde(default)]
+            changed_since_copy: Option<bool>,
         }
         let fields = Fields::deserialize(deserializer)?;
         let mut seen = std::collections::BTreeSet::new();
@@ -238,6 +248,11 @@ impl<'de> serde::Deserialize<'de> for ExecState {
                 "invariant 6 violated: correlation must hold one message id per cell",
             ));
         }
+        if fields.changed_since_copy == Some(true) && !fields.dirty {
+            return Err(serde::de::Error::custom(
+                "invariant 7 violated: a change since the copy of a save requires the dirty flag",
+            ));
+        }
         Ok(Self {
             queue: fields.queue,
             running: fields.running,
@@ -246,6 +261,7 @@ impl<'de> serde::Deserialize<'de> for ExecState {
             dirty: fields.dirty,
             pending_clear: fields.pending_clear,
             display_generation: fields.display_generation,
+            changed_since_copy: fields.changed_since_copy,
         })
     }
 }
@@ -353,7 +369,16 @@ pub enum ExecEvent {
         /// Deleted cell id.
         cell_id: String,
     },
+    /// A copy of the notebook was taken to be written to its file.
+    ///
+    /// What changes from here on is not in the copy, so it stays unsaved after
+    /// [`ExecEvent::Saved`]. The dirty flag itself is unchanged, and a save
+    /// that failed needs no event: of several copies only the last one counts.
+    SaveStarted,
     /// A save succeeded. Do not send on failure.
+    ///
+    /// Clears the dirty flag, unless something changed since the copy of
+    /// [`ExecEvent::SaveStarted`] was taken.
     Saved,
 }
 
@@ -485,6 +510,7 @@ impl ExecState {
                 Some(cell_id) => {
                     let cell_id = cell_id.clone();
                     self.dirty = true;
+                    self.changed_since_copy = self.changed_since_copy.map(|_| true);
                     Applied {
                         effect: None,
                         cell: Some(cell_id),
@@ -523,8 +549,12 @@ impl ExecState {
                 self.display_generation = self.display_generation.wrapping_add(1);
                 Applied::default()
             }
+            ExecEvent::SaveStarted => {
+                self.changed_since_copy = Some(false);
+                Applied::default()
+            }
             ExecEvent::Saved => {
-                self.dirty = false;
+                self.dirty = self.changed_since_copy.take().unwrap_or(false);
                 Applied::default()
             }
             ExecEvent::CancelQueue => Applied {
@@ -667,6 +697,7 @@ mod tests {
             dirty,
             pending_clear: BTreeSet::new(),
             display_generation: 0,
+            changed_since_copy: None,
         }
     }
 
@@ -801,6 +832,25 @@ mod tests {
         // Invariant 6: entries of two runs of one cell.
         let two_runs = r#"{"queue":[],"running":null,"results":{},"correlation":{"m1":"c1","m2":"c1"},"dirty":false}"#;
         assert_violates(two_runs, 6);
+        // Invariant 7: a change after the copy without the dirty flag.
+        let clean_change = r#"{"queue":[],"running":null,"results":{},"correlation":{},"dirty":false,"changed_since_copy":true}"#;
+        assert_violates(clean_change, 7);
+    }
+
+    #[test]
+    fn round_trips_a_save_in_progress() {
+        for changed in [true, false] {
+            let state = ExecState {
+                dirty: true,
+                changed_since_copy: Some(changed),
+                ..ExecState::default()
+            };
+            let text = serde_json::to_string(&state).expect("serializes");
+            assert_eq!(
+                serde_json::from_str::<ExecState>(&text).expect("loads"),
+                state
+            );
+        }
     }
 
     #[test]

@@ -197,3 +197,47 @@ fn output_after_reset_changes_nothing() {
     assert_eq!(apply(&mut state, output("m2")), Applied::default());
     assert_eq!(state, before);
 }
+
+/// A state with unsaved output of the run `m1` in `c1`.
+fn unsaved() -> ExecState {
+    let mut state = ExecState::default();
+    let _ = apply(&mut state, enqueue("c1"));
+    let _ = apply(&mut state, sent("c1", "m1"));
+    let _ = apply(&mut state, output("m1"));
+    state
+}
+
+#[test]
+fn a_save_without_a_later_change_clears_dirty() {
+    let mut state = unsaved();
+    let applied = apply(&mut state, ExecEvent::SaveStarted);
+    assert_eq!(applied, Applied::default());
+    assert!(state.is_dirty(), "only the end of the save clears it");
+    // An output of a run that is not known changes nothing either.
+    let _ = apply(&mut state, output("mx0"));
+    let _ = apply(&mut state, ExecEvent::Saved);
+    assert!(!state.is_dirty());
+}
+
+#[test]
+fn a_change_after_the_copy_outlives_the_save() {
+    let mut state = unsaved();
+    let _ = apply(&mut state, ExecEvent::SaveStarted);
+    let _ = apply(&mut state, output("m1"));
+    let _ = apply(&mut state, ExecEvent::Saved);
+    assert!(state.is_dirty());
+    let _ = apply(&mut state, ExecEvent::SaveStarted);
+    let _ = apply(&mut state, ExecEvent::Saved);
+    assert!(!state.is_dirty());
+}
+
+#[test]
+fn a_save_that_failed_does_not_count_for_the_next() {
+    let mut state = unsaved();
+    let _ = apply(&mut state, ExecEvent::SaveStarted);
+    let _ = apply(&mut state, output("m1"));
+    // No event tells the failure.
+    let _ = apply(&mut state, ExecEvent::SaveStarted);
+    let _ = apply(&mut state, ExecEvent::Saved);
+    assert!(!state.is_dirty());
+}

@@ -199,3 +199,13 @@ fn nothing_but_the_result_of_the_cell_changes() {
     assert_eq!(notebook.cells[1], before.cells[1]);
     assert_eq!(notebook.metadata, before.metadata);
 }
+
+#[test]
+fn a_result_dropped_after_the_copy_of_a_save_stays_unsaved() {
+    let mut notebook = notebook();
+    let mut exec = enqueued("c1");
+    let _ = exec.apply(ExecEvent::SaveStarted);
+    assert!(begin_run(&mut exec, &mut notebook, "c1", MsgId::new("m1")));
+    let _ = exec.apply(ExecEvent::Saved);
+    assert!(exec.is_dirty());
+}

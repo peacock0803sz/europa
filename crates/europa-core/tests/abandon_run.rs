@@ -154,3 +154,15 @@ fn nothing_of_the_abandoned_run_counts_afterwards() {
     deliver(&mut exec, &mut notebook, &[update("m2")]);
     assert_eq!(notebook, before);
 }
+
+#[test]
+fn a_count_dropped_after_the_copy_of_a_save_stays_unsaved() {
+    let mut exec = ExecState::default();
+    let mut notebook = notebook();
+    start(&mut exec, &mut notebook, "c1", "m1");
+    deliver(&mut exec, &mut notebook, &[input("m1", 5)]);
+    let _ = exec.apply(ExecEvent::SaveStarted);
+    assert_eq!(abandon_run(&mut exec, &mut notebook), Some("c1".to_owned()));
+    let _ = exec.apply(ExecEvent::Saved);
+    assert!(exec.is_dirty());
+}
