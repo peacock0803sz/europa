@@ -2545,19 +2545,29 @@ fn a_change_on_disk_asks_before_overwriting() {
 
 #[test]
 fn a_question_takes_only_the_keys_it_names() {
-    for error in [SaveError::Changed, SaveError::Gone] {
+    // What a save runs into, or none for the question before quitting.
+    let cases: [(Option<SaveError>, &[Key]); 3] = [
+        (
+            Some(SaveError::Changed),
+            &[Key::Overwrite, Key::Reload, Key::Close],
+        ),
+        (Some(SaveError::Gone), &[Key::Overwrite, Key::Close]),
+        (None, &[Key::Save, Key::Discard, Key::Close]),
+    ];
+    for (error, named) in cases {
         let (mut session, mut painter) = unsaved();
         next(&mut session, &mut painter);
-        let gone = error == SaveError::Gone;
-        conflict(&mut session, &mut painter, error);
-        let asked = question(&session).map(str::to_owned);
-        let view = (session.viewer.selected, session.viewer.position);
-        let mut named = vec![Key::Overwrite, Key::Close, Key::Interrupt];
-        if !gone {
-            named.push(Key::Reload);
+        match error {
+            Some(error) => conflict(&mut session, &mut painter, error),
+            None => assert_eq!(press_quit(&mut session, &mut painter), []),
         }
+        let asked = question(&session).map(str::to_owned);
+        assert!(asked.is_some());
+        let view = (session.viewer.selected, session.viewer.position);
+        // An interrupt goes on working behind each of them.
+        let silent = |key: &Key| *key != Key::Interrupt && !named.contains(key);
         // Twice each, as some keys count only in pairs.
-        for key in every_key().filter(|key| !named.contains(key)) {
+        for key in every_key().filter(silent) {
             for _ in 0..2 {
                 let effects = update(&mut session, Msg::Key(key), &mut painter);
                 assert_eq!(effects, [], "{key:?}");
@@ -2624,6 +2634,12 @@ fn an_interrupt_reaches_behind_a_question() {
     conflict(&mut session, &mut painter, SaveError::Changed);
     assert_eq!(common::ctrl_c(&mut session, &mut painter), [Effect::Cancel]);
     assert_eq!(question(&session), Some(CHANGED));
+
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    late_output(&mut session, &mut painter);
+    assert_eq!(press_quit(&mut session, &mut painter), []);
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), interrupts());
+    assert_eq!(question(&session), Some(UNSAVED));
 }
 
 #[test]
@@ -3379,6 +3395,25 @@ fn what_a_failure_stopped_is_told_after_a_reload_or_a_save() {
     let _ = save_ends(&mut session, &mut painter, Ok(written()));
     let told = "Saved. 2 queued cell(s) not run.";
     assert_eq!(notice(&session), Some(told));
+}
+
+#[test]
+fn overwriting_after_a_refused_reload_does_what_the_save_was_for() {
+    for quits in [false, true] {
+        let (mut session, mut painter) = two_waiting();
+        late_output(&mut session, &mut painter);
+        if quits {
+            assert_eq!(press_quit(&mut session, &mut painter), []);
+        }
+        conflict(&mut session, &mut painter, SaveError::Changed);
+        assert_eq!(press_reload(&mut session, &mut painter), []);
+        assert_eq!(question(&session), Some(REFUSED));
+        let effects = overwrite(&mut session, &mut painter);
+        assert_eq!(effects, [write(&session, common::base(), true)]);
+        let effects = save_ends(&mut session, &mut painter, Ok(written()));
+        let quit = quits.then_some(Effect::Quit { interrupt: true });
+        assert_eq!(effects, Vec::from_iter(quit));
+    }
 }
 
 #[test]
