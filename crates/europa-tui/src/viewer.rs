@@ -53,6 +53,8 @@ pub(crate) enum Key {
     Overwrite,
     /// End without saving, `d`, when asked.
     Discard,
+    /// Show what another program wrote, `l`, when asked.
+    Reload,
     /// Any other key.
     Other,
 }
@@ -177,11 +179,53 @@ impl Viewer {
             self.visible.remove(index);
         }
         if redraw_top {
-            let rendered = renderer.render(top, &self.options);
-            let height = rendered.cell.lines.len();
-            self.visible.insert(top, rendered);
-            self.position.row = self.position.row.min(height.saturating_sub(1));
+            self.draw_top(renderer);
         }
+        self.fill_from_top(renderer);
+    }
+
+    /// Show another notebook of `cell_count` cells in place of this one, with
+    /// the cell `selected` selected and `position` at the top, rendering only
+    /// visible cells.
+    ///
+    /// The row stays inside the top cell, and the view moves up when the cells
+    /// from there do not fill it. Without cells, the selection and the position
+    /// are 0. The size, the file name and the options stay as they are.
+    pub(crate) fn reopen(
+        &mut self,
+        cell_count: usize,
+        selected: usize,
+        position: Position,
+        renderer: &mut dyn CellRenderer,
+    ) {
+        self.visible.clear();
+        self.cell_count = cell_count;
+        self.selected = selected.min(cell_count.saturating_sub(1));
+        self.position = Position {
+            cell: position.cell.min(cell_count.saturating_sub(1)),
+            row: position.row,
+        };
+        if self.can_move() {
+            self.draw_top(renderer);
+        } else {
+            // Nothing is drawn that tells how tall the cell is.
+            self.position.row = 0;
+        }
+        self.fill_from_top(renderer);
+    }
+
+    /// Draw the top cell, and keep the row inside it.
+    fn draw_top(&mut self, renderer: &mut dyn CellRenderer) {
+        let top = self.position.cell;
+        let rendered = renderer.render(top, &self.options);
+        let height = rendered.cell.lines.len();
+        self.visible.insert(top, rendered);
+        self.position.row = self.position.row.min(height.saturating_sub(1));
+    }
+
+    /// Draw what the view misses from the top line down, moving up when the
+    /// cells from there no longer fill it.
+    fn fill_from_top(&mut self, renderer: &mut dyn CellRenderer) {
         self.fill_visible(renderer);
         if needs_bottom(self) {
             self.position = self.bottom(renderer);
@@ -335,6 +379,7 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                 | Key::SaveChord
                 | Key::Overwrite
                 | Key::Discard
+                | Key::Reload
                 | Key::Close => {
                     viewer.pending_g = false;
                     Effect::None

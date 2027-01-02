@@ -2510,7 +2510,8 @@ fn every_key() -> impl Iterator<Item = Key> {
             Key::Save => Key::SaveChord,
             Key::SaveChord => Key::Overwrite,
             Key::Overwrite => Key::Discard,
-            Key::Discard => Key::Other,
+            Key::Discard => Key::Reload,
+            Key::Reload => Key::Other,
             Key::Other => return None,
         })
     })

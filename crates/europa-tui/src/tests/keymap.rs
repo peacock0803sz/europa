@@ -171,7 +171,11 @@ fn s_and_ctrl_s_are_the_keys_that_save() {
 
 #[test]
 fn the_keys_that_answer_a_question_are_lowercase_and_plain() {
-    for (c, key) in [('o', Key::Overwrite), ('d', Key::Discard)] {
+    for (c, key) in [
+        ('o', Key::Overwrite),
+        ('d', Key::Discard),
+        ('l', Key::Reload),
+    ] {
         assert_eq!(press(KeyCode::Char(c)), Some(key));
         for (code, modifiers) in [
             (KeyCode::Char(c.to_ascii_uppercase()), KeyModifiers::SHIFT),

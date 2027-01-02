@@ -32,6 +32,7 @@ pub(crate) fn key_from(event: KeyEvent) -> Option<Key> {
         KeyCode::Char('s') => Some(Key::Save),
         KeyCode::Char('o') => Some(Key::Overwrite),
         KeyCode::Char('d') => Some(Key::Discard),
+        KeyCode::Char('l') => Some(Key::Reload),
         KeyCode::Esc => Some(Key::Close),
         KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Down => Some(Key::Down),
         KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Up => Some(Key::Up),
