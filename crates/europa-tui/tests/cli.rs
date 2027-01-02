@@ -90,7 +90,7 @@ fn help_prints_usage_to_stdout() {
             "says unsaved",
             "another program changed the file",
             "o overwrites it, which loses that change",
-            "q, Ctrl-C and signals do not save",
+            "Signals end Europa without asking",
             "130",
             "Ctrl-C, ii    Stop the running cell, or a kernel that is starting",
             "00            Restart the kernel",
@@ -100,11 +100,13 @@ fn help_prints_usage_to_stdout() {
             "A restart loses the variables and keeps the outputs",
             "not responding",
             "Wait for it, or press 00",
-            "Only q quits",
+            "q quits, and Ctrl-C does not",
+            "Quitting then asks first: s saves and quits, d quits without saving",
+            "Esc goes back",
         ] {
             assert!(stdout.contains(told), "no {told:?} in {stdout}");
         }
-        for gone in ["Ctrl-C        Quit", "not saved yet"] {
+        for gone in ["Ctrl-C        Quit", "not saved yet", "Only q quits"] {
             assert!(!stdout.contains(gone), "{gone:?} in {stdout}");
         }
         for line in stdout.lines() {

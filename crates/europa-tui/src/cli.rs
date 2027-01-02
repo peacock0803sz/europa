@@ -20,7 +20,7 @@ const HELP: &str = r#"Keys:
   00            Restart the kernel
 
 Ctrl-C or ii stops only the running cell: the variables and its output stay,
-and the cells still waiting are not run. Only q quits.
+and the cells still waiting are not run. q quits, and Ctrl-C does not.
 
 A restart loses the variables and keeps the outputs. The status line says
 not responding while the kernel does not answer. Wait for it, or press 00.
@@ -28,9 +28,11 @@ not responding while the kernel does not answer. Wait for it, or press 00.
 Saving:
   The file is written only when asked to, with s or Ctrl-S. Outputs and
   execution counts are all that changes, but the first save of a file that
-  Jupyter did not write formats all of it as Jupyter does. The status line
-  says unsaved while results are not in the file, and ending Europa loses
-  them: q, Ctrl-C and signals do not save.
+  Jupyter did not write formats all of it as Jupyter does.
+
+  The status line says unsaved while results are not in the file.
+  Quitting then asks first: s saves and quits, d quits without saving, and
+  Esc goes back. Signals end Europa without asking, which loses the results.
 
   When another program changed the file, Europa asks before it writes:
   o overwrites it, which loses that change, and Esc leaves the file alone.
