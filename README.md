@@ -36,8 +36,8 @@ SIGINT and 143 for SIGTERM.
 
 One cell is selected. Its border line is in reversed colors and starts with
 `>>`, and stays on the first line of the screen while the cell scrolls under
-it. The status line shows the file name, `unsaved` while results are not in the
-file, the state of the kernel and where its Python came from, the number of the
+it. The status line shows the file name, `unsaved` while results have not been
+saved, the state of the kernel and where its Python came from, the number of the
 selected cell and the range of cells on screen.
 
 | Keys | Action |
@@ -123,18 +123,21 @@ save asks first. `o` overwrites it, which loses the other change, `l` reloads
 it, and `Esc` leaves both as they are. A file that was only touched, and holds
 the same, is no reason to ask. When the file is gone, `o` writes it again.
 
-Reloading is the way to run a source that was edited elsewhere: it loses only
-the unsaved results, while the kernel and its variables stay. It is refused
-while cells run, so wait for them or press `Ctrl-C`. Nothing watches the file,
-and without a change by another program there is nothing to reload.
+Reloading is the way to run a source that was edited elsewhere: press `s`, which
+asks even when nothing is unsaved, and then `l`. The file takes the place of
+everything on screen, so results that it does not hold are lost, even ones that
+were saved before the other program wrote it. The kernel and its variables stay.
+Reloading is refused while cells run, so wait for them or press `Ctrl-C`.
+Nothing watches the file, and without a change by another program there is
+nothing to reload.
 
 A save that fails leaves the old file whole and says why. The new one is
 written beside it, to a file whose name starts with `.europa-`, and then
 renamed over it, so Europa has to be allowed to write in that directory.
 SIGKILL and a power cut can leave that file behind, and so can quitting while a
-disk does not answer or is very slow. Links and permissions stay as they are.
-Owners stay where the system allows it, while extended attributes, ACLs and hard
-links are not kept.
+disk does not answer or is very slow. Symbolic links and permissions stay as
+they are. Owners stay where the system allows it, while extended attributes,
+ACLs and hard links are not kept.
 
 ## Python discovery
 

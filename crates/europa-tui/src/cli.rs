@@ -30,14 +30,14 @@ Saving:
   execution counts are all that changes, but the first save of a file that
   Jupyter did not write formats all of it as Jupyter does.
 
-  The status line says unsaved while results are not in the file.
+  The status line says unsaved while results have not been saved.
   Quitting then asks first: s saves and quits, d quits without saving, and
   Esc goes back. Signals end Europa without asking, which loses the results.
 
   When another program changed the file, Europa asks before it writes:
   o overwrites it, which loses that change, and Esc leaves the file alone.
-  l reloads it, which loses unsaved results but keeps the variables, though
-  not while cells run.
+  l reloads it, which keeps the variables but loses every result that is not
+  in the file. It is refused while cells run.
 
 Python:
   The first run looks for a Python with ipykernel, in order: kernel.python,
