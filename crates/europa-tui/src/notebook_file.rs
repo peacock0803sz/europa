@@ -1,12 +1,12 @@
-//! The file of the open notebook: reading it, and noticing what other programs
-//! do to it.
+//! The file of the open notebook: reading and writing it, and noticing what
+//! other programs do to it.
 //!
 //! Nothing else in this crate touches that file. These calls block, so the
 //! runner makes them from a thread of their own.
 
-use std::fs::{File, Metadata};
-use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{File, Metadata, OpenOptions, Permissions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -160,12 +160,94 @@ impl NotebookFile {
         }
     }
 
+    /// Write `notebook` to the file, and return what tells a later change.
+    ///
+    /// Nothing is written when another program changed the file since `base`,
+    /// unless `overwrite` is set. The file holds either what it held or the
+    /// whole notebook, whatever stops the save.
+    pub(crate) fn save(
+        &self,
+        notebook: &Notebook,
+        base: &Baseline,
+        overwrite: bool,
+    ) -> Result<Baseline, SaveError> {
+        if !overwrite {
+            self.check(base)?;
+        }
+        let bytes = europa_core::serialize(notebook).into_bytes();
+        self.replace(base, &bytes)
+            .map_err(|error| self.failed(error.to_string()))
+    }
+
+    /// Put a new file that holds `bytes` in place of the notebook file.
+    ///
+    /// Renaming over the old file is a single step to everyone who looks, while
+    /// writing into it could stop halfway.
+    fn replace(&self, base: &Baseline, bytes: &[u8]) -> io::Result<Baseline> {
+        // A link would be replaced itself, and its target left as it was.
+        let target = follow(&self.path)?;
+        let old = match std::fs::metadata(&target) {
+            Ok(old) => Some(old),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        // A name of its own, as the name of the notebook with something added
+        // could be longer than a name may be.
+        let (mut file, temp) = tempfile::Builder::new()
+            .prefix(".europa-")
+            .suffix(".tmp")
+            .make_in(target.parent().unwrap_or(&target), |path| {
+                let mut private = OpenOptions::new();
+                private.write(true).create_new(true).mode(0o600).open(path)
+            })?
+            .into_parts();
+        file.write_all(bytes)?;
+        if let Some(old) = &old {
+            // Only root may give a file away. The group alone still keeps a
+            // shared notebook readable for the others.
+            let (owner, group) = (Some(old.uid()), Some(old.gid()));
+            if fchown(&file, owner, group).is_err() {
+                let _ = fchown(&file, None, group);
+            }
+        }
+        // After the owner, as changing that clears some of the bits.
+        let wanted = old.as_ref().map_or(base.mode, mode);
+        file.set_permissions(Permissions::from_mode(wanted))?;
+        // Renaming can reach the disk before the bytes do, and a power cut in
+        // between would leave an empty file.
+        file.sync_all()?;
+        let saved = Baseline::new(&file.metadata()?, bytes)?;
+        temp.persist(&target).map_err(|error| error.error)?;
+        Ok(saved)
+    }
+
     fn failed(&self, reason: impl Into<String>) -> SaveError {
         SaveError::Failed {
             path: self.path.clone(),
             reason: reason.into(),
         }
     }
+}
+
+/// The most links that are followed to the notebook file, as Linux does.
+const MAX_LINKS: usize = 40;
+
+/// Follow the links at `path` to where its file is, or was before it was
+/// deleted, which `std::fs::canonicalize` does not tell.
+fn follow(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        match std::fs::read_link(&path) {
+            // One that is not absolute starts at the directory of the link.
+            Ok(link) => path = path.parent().unwrap_or(&path).join(link),
+            // Not a link, or nothing there.
+            Err(error) if matches!(error.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound) => {
+                return Ok(path)
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("Too many levels of symbolic links"))
 }
 
 /// Why a pipe, a directory or a device is not written.

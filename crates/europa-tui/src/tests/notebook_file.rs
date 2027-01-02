@@ -1,12 +1,15 @@
-//! Reading the notebook file and noticing changes, on files of a temporary
-//! directory.
+//! Reading and writing the notebook file and noticing changes, on files of a
+//! temporary directory.
 
 use std::fs::{File, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
+
+use europa_core::{Cell, Notebook};
+use ratatui::crossterm::event::KeyCode;
 
 use crate::notebook_file::{Baseline, NotebookFile, ReadCause, SaveError};
 use crate::tests::common;
@@ -208,4 +211,131 @@ fn what_is_no_regular_file_is_refused_at_once() {
         assert_eq!(named, path, "{name}");
         assert_eq!(listing(&dir), before, "{name}");
     }
+}
+
+/// The notebook of `bytes("a")` after its cell ran, with outputs that the
+/// screen cuts or cannot show.
+fn ran() -> Notebook {
+    let long: String = (0..5000).map(|n| format!("line {n}\n")).collect();
+    let unknown = r#"{"output_type":"display_data","metadata":{},"data":{"application/x-europa":{"z":1,"a":[2]}}}"#;
+    let outputs = [common::stream("stdout", &long), unknown.to_owned()];
+    common::notebook(&[common::code_cell("a", Some(3), &outputs)])
+}
+
+#[test]
+fn a_saved_notebook_reads_back() {
+    let (_, path, file, base) = opened("save");
+    let notebook = ran();
+    let saved = file.save(&notebook, &base, false).expect("saves");
+    let text = europa_core::serialize(&notebook);
+    assert_eq!(std::fs::read(&path).expect("reads"), text.as_bytes());
+    let (read, now) = file.read().expect("reads");
+    assert_eq!(europa_core::serialize(&read), text);
+    assert_eq!(saved, now);
+}
+
+#[test]
+fn a_save_changes_only_the_cell_that_ran() {
+    let (_, path, file, _) = opened("save-one");
+    let cells: Vec<String> = ["a", "b", "c"]
+        .iter()
+        .map(|source| {
+            let old = common::stream("stdout", "old\n");
+            common::code_cell(source, Some(1), &[old])
+        })
+        .collect();
+    let before = europa_core::serialize(&common::notebook(&cells));
+    std::fs::write(&path, &before).expect("writes");
+    let (notebook, base) = file.read().expect("reads");
+
+    let (mut session, mut painter) = common::session(notebook, 80, 24);
+    let _ = common::press(&mut session, &mut painter, KeyCode::Char(']'));
+    let _ = common::until_execute(&mut session, &mut painter);
+    for msg in [common::sent("m1"), common::kernel_stream("m1", "new\n")] {
+        let _ = common::update(&mut session, msg, &mut painter);
+    }
+    file.save(&session.notebook, &base, false).expect("saves");
+
+    let (mut saved, _) = file.read().expect("reads");
+    let original = europa_core::parse(before.as_bytes()).expect("loads");
+    let (Cell::Code(new), Cell::Code(old)) = (&mut saved.cells[1], &original.cells[1]) else {
+        panic!("no code cells");
+    };
+    assert_ne!(new.outputs, old.outputs);
+    new.outputs = old.outputs.clone();
+    new.execution_count = old.execution_count;
+    assert_eq!(europa_core::serialize(&saved), before);
+}
+
+#[test]
+fn a_save_stops_at_a_change_by_another_program() {
+    let (dir, path, file, mut base) = opened("save-changed");
+    for n in 0..20 {
+        // The length changes along, as the time may not within a clock tick.
+        std::fs::write(&path, bytes(&"b".repeat(n + 2))).expect("writes");
+        let before = listing(&dir);
+        let refused = file.save(&ran(), &base, false);
+        assert_eq!(refused, Err(SaveError::Changed), "{n}");
+        assert_eq!(listing(&dir), before, "{n}");
+    }
+    base = file.save(&ran(), &base, true).expect("overwrites");
+    assert_eq!(file.check(&base), Ok(base.clone()));
+
+    std::fs::remove_file(&path).expect("removes");
+    assert_eq!(file.save(&ran(), &base, false), Err(SaveError::Gone));
+    assert_eq!(listing(&dir), []);
+    base = file.save(&ran(), &base, true).expect("writes it again");
+    assert_eq!(file.check(&base), Ok(base.clone()));
+    let names: Vec<String> = listing(&dir).into_iter().map(|entry| entry.0).collect();
+    assert_eq!(names, ["nb.ipynb"]);
+}
+
+#[test]
+fn a_link_stays_a_link() {
+    let (dir, path, _, _) = opened("save-link");
+    std::fs::create_dir(dir.join("links")).expect("creates");
+    // A relative link starts at its own directory, and can lead to another.
+    let (first, second) = (dir.join("links/first"), dir.join("second"));
+    symlink("../nb.ipynb", &first).expect("links");
+    symlink("links/first", &second).expect("links");
+    let file = NotebookFile::new(second.clone());
+    let (_, base) = file.read().expect("reads");
+
+    let base = file.save(&ran(), &base, false).expect("saves");
+    let text = europa_core::serialize(&ran());
+    assert_eq!(std::fs::read(&path).expect("reads"), text.as_bytes());
+    std::fs::write(&path, bytes("elsewhere")).expect("writes");
+    assert_eq!(file.check(&base), Err(SaveError::Changed));
+    std::fs::remove_file(&path).expect("removes");
+    assert_eq!(file.check(&base), Err(SaveError::Gone));
+    file.save(&ran(), &base, true).expect("writes it again");
+    assert_eq!(std::fs::read(&path).expect("reads"), text.as_bytes());
+    for link in [first, second] {
+        let data = std::fs::symlink_metadata(&link).expect("metadata");
+        assert!(data.is_symlink(), "{link:?}");
+    }
+    assert!(std::fs::symlink_metadata(&path).expect("there").is_file());
+}
+
+#[test]
+fn a_save_keeps_the_mode() {
+    let mode = |path: &Path| {
+        let data = std::fs::metadata(path).expect("metadata");
+        data.permissions().mode() & 0o7777
+    };
+    for wanted in [0o600, 0o644, 0o664] {
+        let (_, path, file, _) = opened("save-mode");
+        set_mode(&path, wanted);
+        let (_, base) = file.read().expect("reads");
+        file.save(&ran(), &base, false).expect("saves");
+        assert_eq!(mode(&path), wanted);
+        // The mode it had when it was read, as there is none to keep.
+        std::fs::remove_file(&path).expect("removes");
+        file.save(&ran(), &base, true).expect("writes it again");
+        assert_eq!(mode(&path), wanted);
+    }
+    let (_, path, file, base) = opened("save-mode");
+    set_mode(&path, 0o600);
+    file.save(&ran(), &base, false).expect("saves");
+    assert_eq!(mode(&path), 0o600, "made private after it was read");
 }
