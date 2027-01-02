@@ -9,6 +9,7 @@ use europa_core::{ImageProtocolChoice, RenderOptions};
 use ratatui::crossterm::event;
 use ratatui::{DefaultTerminal, Terminal};
 use signal_hook::iterator::Signals;
+use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
 
@@ -78,7 +79,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     };
     // Before `try_init`, whose hook then restores the terminal before a panic
     // is written.
-    crate::panic_hook::install();
+    let saving = file.clone();
+    crate::panic_hook::install(move || saving.abandon());
     let mut terminal = match ratatui::try_init() {
         Ok(terminal) => terminal,
         Err(error) => {
@@ -113,7 +115,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         options,
         &mut painter,
     );
-    let (mut driver, input) = Driver::new(session, Arc::new(LocalBackend::new(file)), images);
+    let backend = Arc::new(LocalBackend::new(file.clone()));
+    let (mut driver, input) = Driver::new(session, backend, images);
     watch_terminal(input.clone());
     watch_signals(input, signals);
     let end = runtime.block_on(run_loop(&mut terminal, &mut driver));
@@ -126,6 +129,15 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         // Dropping it would try again, and print the failure too.
         std::mem::forget(terminal);
     }
+    let code = leave(&runtime, &mut driver, end);
+    // However the loop ended, a save can be under way, whose thread ends with
+    // the program and would leave its file behind.
+    file.abandon();
+    code
+}
+
+/// Shut the kernel down after `end` ended the loop, and return the exit code.
+fn leave<B: Backend>(runtime: &Runtime, driver: &mut Driver<B>, end: Turn) -> ExitCode {
     let (interrupt, code) = match end {
         Turn::Quit { interrupt } => (interrupt, ExitCode::SUCCESS),
         // The signal thread has killed the kernels, so nothing is waited for.

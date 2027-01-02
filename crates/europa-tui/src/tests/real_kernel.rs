@@ -292,7 +292,7 @@ async fn panic_probe() {
     let Some(place) = std::env::var_os(PANIC_PROBE) else {
         return;
     };
-    crate::panic_hook::install();
+    crate::panic_hook::install(|| {});
     let launch = KernelLaunch::new(python(), "python3");
     let (kernel, _) = LocalKernel::spawn(launch).await.expect("starts");
     let kernel = Box::leak(Box::new(kernel));
@@ -331,7 +331,7 @@ async fn ending_probe() {
     };
     let case = case.into_string().expect("a case");
     let (state, end) = case.split_once(' ').expect("a state and an end");
-    crate::panic_hook::install();
+    crate::panic_hook::install(|| {});
     let (mut driver, input) = reach(&std::env::temp_dir(), state).await;
     match end {
         "quit" => {
