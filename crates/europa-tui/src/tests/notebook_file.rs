@@ -463,7 +463,11 @@ fn abandoning_a_save_removes_its_file() {
         })
     });
     starting.recv().expect("starts");
-    assert_eq!(others(&dir).len(), 1);
+    let unfinished = others(&dir);
+    assert_eq!(unfinished.len(), 1);
+    // A kill can leave it, with a notebook in it that nobody else may read.
+    let data = std::fs::metadata(dir.join(&unfinished[0])).expect("metadata");
+    assert_eq!(data.permissions().mode() & 0o7777, 0o600);
     file.abandon();
     assert_eq!(listing(&dir), before);
     go_on.send(()).expect("held");
