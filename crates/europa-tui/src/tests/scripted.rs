@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::driver::{Driver, Event, Turn};
-use crate::notebook_file::{Baseline, NotebookFile, SaveError};
+use crate::notebook_file::{Baseline, NotebookFile, ReadError, SaveError};
 use crate::runner::Backend;
 use crate::session::FindError;
 use crate::tests::common;
@@ -78,7 +78,11 @@ pub(crate) struct ScriptedBackend {
     /// Held before each of them until the test sends a value, as a disk that
     /// does not answer would.
     pub(crate) save_gate: Option<Mutex<mpsc::Receiver<()>>>,
-    /// A file to check and save in place of the scripted results.
+    /// Results of the reads to come.
+    reads: Mutex<VecDeque<Result<(Notebook, Baseline), ReadError>>>,
+    /// Held before each of them until the test sends a value.
+    pub(crate) read_gate: Option<Mutex<mpsc::Receiver<()>>>,
+    /// A file to check, save and read in place of the scripted results.
     pub(crate) file: Option<NotebookFile>,
 }
 
@@ -93,6 +97,8 @@ impl ScriptedBackend {
             start_gate: None,
             saves: Mutex::default(),
             save_gate: None,
+            reads: Mutex::default(),
+            read_gate: None,
             file: None,
         }
     }
@@ -115,22 +121,23 @@ impl ScriptedBackend {
         self
     }
 
-    /// Do `what` to the notebook file, which is `work` when there is one.
-    fn on_file(
-        &self,
-        what: &str,
-        work: impl FnOnce(&NotebookFile) -> Result<Baseline, SaveError>,
-    ) -> Result<Baseline, SaveError> {
-        record(&self.log, what);
-        if let Some(gate) = &self.save_gate {
-            // Passes too once the test has dropped its end.
-            let _ = gate.lock().expect("gate").recv();
-        }
-        if let Some(file) = &self.file {
-            return work(file);
-        }
+    /// Add the result of the next read.
+    pub(crate) fn reads(self, result: Result<(Notebook, Baseline), ReadError>) -> Self {
+        self.reads.lock().expect("reads").push_back(result);
+        self
+    }
+
+    /// The result of the next check or save.
+    fn next_save(&self) -> Result<Baseline, SaveError> {
         let next = self.saves.lock().expect("saves").pop_front();
         next.expect("a scripted save")
+    }
+}
+
+/// Wait for a value from the test, or for its end to be dropped.
+fn wait(gate: &Option<Mutex<mpsc::Receiver<()>>>) {
+    if let Some(gate) = gate {
+        let _ = gate.lock().expect("gate").recv();
     }
 }
 
@@ -164,7 +171,12 @@ impl Backend for ScriptedBackend {
     }
 
     fn check(&self, base: &Baseline) -> Result<Baseline, SaveError> {
-        self.on_file("check", |file| file.check(base))
+        record(&self.log, "check");
+        wait(&self.save_gate);
+        match &self.file {
+            Some(file) => file.check(base),
+            None => self.next_save(),
+        }
     }
 
     fn save(
@@ -173,7 +185,22 @@ impl Backend for ScriptedBackend {
         base: &Baseline,
         overwrite: bool,
     ) -> Result<Baseline, SaveError> {
-        self.on_file("save", |file| file.save(notebook, base, overwrite))
+        record(&self.log, "save");
+        wait(&self.save_gate);
+        match &self.file {
+            Some(file) => file.save(notebook, base, overwrite),
+            None => self.next_save(),
+        }
+    }
+
+    fn read(&self) -> Result<(Notebook, Baseline), ReadError> {
+        record(&self.log, "read");
+        wait(&self.read_gate);
+        if let Some(file) = &self.file {
+            return file.read();
+        }
+        let next = self.reads.lock().expect("reads").pop_front();
+        next.expect("a scripted read")
     }
 }
 

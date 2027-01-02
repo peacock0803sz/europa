@@ -14,7 +14,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::config;
 use crate::driver::Event;
-use crate::notebook_file::{Baseline, NotebookFile, SaveError};
+use crate::notebook_file::{Baseline, NotebookFile, ReadError, SaveError};
 use crate::session::{Effect, FindError, Msg, Timer};
 
 /// Finds a Python, starts its kernel and keeps the notebook file, so that tests
@@ -42,6 +42,9 @@ pub(crate) trait Backend: Send + Sync + 'static {
         base: &Baseline,
         overwrite: bool,
     ) -> Result<Baseline, SaveError>;
+
+    /// See [`NotebookFile::read`]. May block the thread it is called from.
+    fn read(&self) -> Result<(Notebook, Baseline), ReadError>;
 }
 
 /// Looks for a Python on this machine and runs its kernel here.
@@ -100,6 +103,10 @@ impl Backend for LocalBackend {
         overwrite: bool,
     ) -> Result<Baseline, SaveError> {
         self.file.save(notebook, base, overwrite)
+    }
+
+    fn read(&self) -> Result<(Notebook, Baseline), ReadError> {
+        self.file.read()
     }
 }
 
@@ -461,6 +468,7 @@ impl<B: Backend> Runner<B> {
                 base,
                 overwrite,
             } => self.on_file(move |backend| Msg::Saved(backend.save(&notebook, &base, overwrite))),
+            Effect::Reload => self.on_file(|backend| Msg::Reloaded(backend.read())),
             // The driver ends the loop on it and then stops the runner.
             Effect::Quit { .. } => {}
         }

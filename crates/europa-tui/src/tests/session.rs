@@ -12,7 +12,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::ConfigError;
 use crate::message::Message;
-use crate::notebook_file::{Baseline, SaveError};
+use crate::notebook_file::{Baseline, ReadCause, ReadError, SaveError};
 use crate::notice::Notice;
 use crate::session::{Effect, FindError, Msg, Phase, Session, Timer};
 use crate::tests::common::{self, update, TestPainter};
@@ -2517,7 +2517,9 @@ fn every_key() -> impl Iterator<Item = Key> {
     })
 }
 
-const CHANGED: &str = "Changed on disk: o overwrite, Esc cancel";
+const CHANGED: &str = "Changed on disk: o overwrite, l reload, Esc cancel";
+const CHANGED_UNSAVED: &str =
+    "Changed on disk: o overwrite, l reload (drops unsaved results), Esc cancel";
 const GONE: &str = "The file is gone: o write it again, Esc cancel";
 
 #[test]
@@ -2530,6 +2532,10 @@ fn a_change_on_disk_asks_before_overwriting() {
                 common::session(code(&["a"]), 80, 40)
             };
             conflict(&mut session, &mut painter, error.clone());
+            let words = match words {
+                CHANGED if dirty => CHANGED_UNSAVED,
+                words => words,
+            };
             assert_eq!(question(&session), Some(words));
             assert_eq!(notice(&session), None);
             assert_eq!(session.screen().unsaved, dirty);
@@ -2542,10 +2548,14 @@ fn a_question_takes_only_the_keys_it_names() {
     for error in [SaveError::Changed, SaveError::Gone] {
         let (mut session, mut painter) = unsaved();
         next(&mut session, &mut painter);
+        let gone = error == SaveError::Gone;
         conflict(&mut session, &mut painter, error);
         let asked = question(&session).map(str::to_owned);
         let view = (session.viewer.selected, session.viewer.position);
-        let named = [Key::Overwrite, Key::Close, Key::Interrupt];
+        let mut named = vec![Key::Overwrite, Key::Close, Key::Interrupt];
+        if !gone {
+            named.push(Key::Reload);
+        }
         // Twice each, as some keys count only in pairs.
         for key in every_key().filter(|key| !named.contains(key)) {
             for _ in 0..2 {
@@ -2621,13 +2631,13 @@ fn a_message_comes_before_a_question() {
     let (mut session, mut painter) = unsaved();
     conflict(&mut session, &mut painter, SaveError::Changed);
     assert_eq!(update(&mut session, unresponsive(), &mut painter), []);
-    assert_eq!(question(&session), Some(CHANGED));
+    assert_eq!(question(&session), Some(CHANGED_UNSAVED));
     assert_eq!(update(&mut session, common::died(), &mut painter), []);
     assert!(session.message.is_some());
     // The message takes the keys, even one that the question names.
     assert_eq!(overwrite(&mut session, &mut painter), []);
     close(&mut session, &mut painter);
-    assert_eq!(question(&session), Some(CHANGED));
+    assert_eq!(question(&session), Some(CHANGED_UNSAVED));
 }
 
 #[test]
@@ -2644,7 +2654,7 @@ fn output_and_resizes_go_on_behind_a_question() {
     };
     assert_eq!(update(&mut session, resize, &mut painter), []);
     assert_eq!(session.viewer.columns, 60);
-    assert_eq!(question(&session), Some(CHANGED));
+    assert_eq!(question(&session), Some(CHANGED_UNSAVED));
 }
 
 #[test]
@@ -2791,7 +2801,7 @@ fn a_change_on_disk_is_asked_about_before_quitting() {
         let _ = press_save(&mut session, &mut painter);
         let changed = Err(SaveError::Changed);
         assert_eq!(save_ends(&mut session, &mut painter, changed), []);
-        assert_eq!(question(&session), Some(CHANGED));
+        assert_eq!(question(&session), Some(CHANGED_UNSAVED));
         (session, painter)
     };
     let (mut session, mut painter) = asked();
@@ -2849,7 +2859,8 @@ fn quitting_waits_for_a_save() {
         let (mut session, mut painter) = waiting(session, painter);
         let changed = Err(SaveError::Changed);
         assert_eq!(save_ends(&mut session, &mut painter, changed), []);
-        assert_eq!(question(&session), Some(CHANGED));
+        let asked = question(&session).expect("a question");
+        assert!(asked.starts_with("Changed on disk"), "{asked}");
         let _ = overwrite(&mut session, &mut painter);
         let effects = save_ends(&mut session, &mut painter, Ok(written()));
         assert_eq!(effects, [QUIT]);
@@ -2907,7 +2918,7 @@ fn asking_to_quit_twice_does_not_wait_for_the_save() {
     // Going back leaves the save to its end.
     for (result, left) in [
         (Ok(written()), None),
-        (Err(SaveError::Changed), Some(CHANGED)),
+        (Err(SaveError::Changed), Some(CHANGED_UNSAVED)),
     ] {
         let (mut session, mut painter) = asked_during_a_save();
         press(&mut session, &mut painter, KeyCode::Esc);
@@ -3030,6 +3041,7 @@ fn holding_a_key_never_loses_results() {
                     let loses = match &effect {
                         Effect::Quit { .. } => session.screen().unsaved,
                         Effect::Save { overwrite, .. } => *overwrite,
+                        Effect::Reload => true,
                         _ => false,
                     };
                     assert!(!loses, "{key:?} with {end:?}: {effect:?}");
@@ -3037,4 +3049,351 @@ fn holding_a_key_never_loses_results() {
             }
         }
     }
+}
+
+const REFUSED: &str = "No reload while cells run: wait or press Ctrl-C. o overwrite, Esc cancel";
+
+fn press_reload(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
+    common::press(session, painter, KeyCode::Char('l'))
+}
+
+/// A notebook of code cells with these ids in its file and these sources.
+fn with_ids(cells: &[(&str, &str)]) -> Notebook {
+    let cells: Vec<String> = cells
+        .iter()
+        .map(|(id, source)| {
+            let cell = common::code_cell(source, None, &[]);
+            cell.replacen('{', &format!(r#"{{"id":"{id}","#), 1)
+        })
+        .collect();
+    common::notebook(&cells)
+}
+
+/// The file holds `notebook` when it is read again.
+fn read_again(notebook: Notebook) -> Msg {
+    let base = Baseline::of(b"read again", SystemTime::UNIX_EPOCH);
+    Msg::Reloaded(Ok((notebook, base)))
+}
+
+fn read_failure() -> ReadError {
+    let broken = europa_core::parse(b"broken").expect_err("not a notebook");
+    ReadError {
+        path: "/proj/nb/test.ipynb".into(),
+        cause: ReadCause::Parse(broken),
+    }
+}
+
+/// Have `session` read the changed file, which holds `notebook` by now.
+fn reload(session: &mut Session, painter: &mut TestPainter, notebook: Notebook) {
+    conflict(session, painter, SaveError::Changed);
+    assert_eq!(press_reload(session, painter), [Effect::Reload]);
+    assert_eq!(update(session, read_again(notebook), painter), []);
+    assert_eq!(question(session), None);
+}
+
+#[test]
+fn reloading_shows_the_file_and_keeps_the_kernel() {
+    let (mut session, mut painter) = unsaved();
+    conflict(&mut session, &mut painter, SaveError::Changed);
+    assert_eq!(press_reload(&mut session, &mut painter), [Effect::Reload]);
+    let reading = Some("Reading the file. Esc cancel");
+    for c in ['o', 'l', 'q', 's'] {
+        press(&mut session, &mut painter, KeyCode::Char(c));
+        assert_eq!(question(&session), reading, "{c}");
+    }
+    let edited = code(&["a = 2", "b", "c"]);
+    let effects = update(&mut session, read_again(edited.clone()), &mut painter);
+    assert_eq!(effects, []);
+    assert_eq!(question(&session), None);
+    assert_eq!(notice(&session), Some("Reloaded the file."));
+    assert_eq!(session.notebook, edited);
+    assert!(!session.screen().unsaved);
+    for index in 0..3 {
+        assert_eq!(state(&session, index), CellExecState::Idle);
+    }
+
+    // The same as opening the file, but for the two lines that tell more.
+    session.settle(&mut painter);
+    let (fresh, _) = common::session(edited, 80, 40);
+    let cells = |session: &Session| {
+        let mut rows = common::rows_of(&session.screen());
+        rows.truncate(38);
+        rows
+    };
+    assert_eq!(cells(&session), cells(&fresh));
+
+    // The kernel is the one that ran before.
+    assert_eq!(session.screen().kernel, "idle");
+    assert_eq!(session.screen().source, Some(&PythonSource::DotVenv));
+    assert_eq!(run(&mut session, &mut painter), [execute("a = 2")]);
+    let _ = update(&mut session, common::sent("m2"), &mut painter);
+    let output = common::kernel_stream("m2", "2\n");
+    let _ = update(&mut session, output, &mut painter);
+    let base = Baseline::of(b"read again", SystemTime::UNIX_EPOCH);
+    let effects = press_save(&mut session, &mut painter);
+    assert_eq!(effects, [write(&session, base, false)]);
+}
+
+#[test]
+fn a_reload_without_unsaved_results_only_shows_the_file() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    conflict(&mut session, &mut painter, SaveError::Changed);
+    assert_eq!(question(&session), Some(CHANGED));
+    assert_eq!(press_reload(&mut session, &mut painter), [Effect::Reload]);
+    let _ = update(&mut session, read_again(code(&["b"])), &mut painter);
+    assert_eq!(session.notebook, code(&["b"]));
+    assert_eq!(session.screen().kernel, "no kernel");
+}
+
+#[test]
+fn a_reload_that_fails_changes_nothing() {
+    let (mut session, mut painter) = unsaved();
+    conflict(&mut session, &mut painter, SaveError::Changed);
+    let before = session.notebook.clone();
+    for _ in 0..2 {
+        assert_eq!(press_reload(&mut session, &mut painter), [Effect::Reload]);
+        let failed = Msg::Reloaded(Err(read_failure()));
+        assert_eq!(update(&mut session, failed, &mut painter), []);
+        assert_eq!(text(&session), read_failure().to_string());
+        assert_eq!(session.notebook, before);
+        assert_eq!(state(&session, 0), CellExecState::Done);
+        assert!(session.screen().unsaved);
+        close(&mut session, &mut painter);
+        assert_eq!(question(&session), Some(CHANGED_UNSAVED));
+    }
+    press(&mut session, &mut painter, KeyCode::Esc);
+    let effects = press_save(&mut session, &mut painter);
+    assert_eq!(effects, [write(&session, common::base(), false)]);
+}
+
+#[test]
+fn read_error_snapshot() {
+    insta::assert_snapshot!("read_error", read_failure().to_string());
+}
+
+#[test]
+fn a_cancelled_reload_changes_nothing() {
+    for result in [
+        read_again(code(&["other"])),
+        Msg::Reloaded(Err(read_failure())),
+    ] {
+        let (mut session, mut painter) = unsaved();
+        let before = session.notebook.clone();
+        conflict(&mut session, &mut painter, SaveError::Changed);
+        let _ = press_reload(&mut session, &mut painter);
+        press(&mut session, &mut painter, KeyCode::Esc);
+        assert_eq!(question(&session), None);
+        assert_eq!(update(&mut session, result, &mut painter), []);
+        assert_eq!(session.notebook, before);
+        assert!(session.message.is_none());
+        assert!(session.screen().unsaved);
+        let effects = press_save(&mut session, &mut painter);
+        assert_eq!(effects, [write(&session, common::base(), false)]);
+    }
+}
+
+#[test]
+fn reloading_gives_up_quitting() {
+    let (mut session, mut painter) = unsaved();
+    let _ = press_quit(&mut session, &mut painter);
+    let _ = press_save(&mut session, &mut painter);
+    let changed = Err(SaveError::Changed);
+    let _ = save_ends(&mut session, &mut painter, changed);
+    assert_eq!(press_reload(&mut session, &mut painter), [Effect::Reload]);
+    let again = read_again(code(&["a", "b"]));
+    assert_eq!(update(&mut session, again, &mut painter), []);
+    let _ = press_save(&mut session, &mut painter);
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, []);
+}
+
+#[test]
+fn the_selection_follows_its_cell() {
+    let tall = "x\n".repeat(10);
+    let cells = |ids: &[&str]| {
+        let cells: Vec<(&str, &str)> = ids.iter().map(|&id| (id, tall.as_str())).collect();
+        with_ids(&cells)
+    };
+    // The selected cell and the one at the top, and where they are afterwards.
+    let cases: [(&[&str], usize, usize, bool); 5] = [
+        // One more above.
+        (&["new", "a", "b", "c", "d", "e", "f"], 3, 2, true),
+        // Gone, so that the cells in their places take over.
+        (&["a", "x", "y", "d", "e", "f"], 2, 1, false),
+        // Gone, with none in their places.
+        (&["x"], 0, 0, false),
+        (&[], 0, 0, false),
+        // Another order.
+        (&["f", "e", "d", "c", "b", "a"], 3, 4, true),
+    ];
+    for (ids, selected, top, same) in cases {
+        let opened = cells(&["a", "b", "c", "d", "e", "f"]);
+        let (mut session, mut painter) = common::session(opened, 80, 12);
+        next(&mut session, &mut painter);
+        for _ in 0..3 {
+            press(&mut session, &mut painter, KeyCode::Char('j'));
+        }
+        session.viewer.selected = 2;
+        assert_eq!(session.viewer.position, Position { cell: 1, row: 3 });
+        reload(&mut session, &mut painter, cells(ids));
+        assert_eq!(session.viewer.selected, selected, "{ids:?}");
+        if ids.len() > 1 {
+            let row = if same { 3 } else { 0 };
+            let position = Position { cell: top, row };
+            assert_eq!(session.viewer.position, position, "{ids:?}");
+        }
+    }
+
+    // A notebook that was empty gets cells.
+    let (mut session, mut painter) = common::session(cells(&[]), 80, 12);
+    reload(&mut session, &mut painter, cells(&["a", "b"]));
+    assert_eq!(session.viewer.selected, 0);
+    assert_eq!(run(&mut session, &mut painter), [Effect::Find]);
+}
+
+/// Europa numbers the cells of such a file itself, so that the same id is the
+/// same place.
+#[test]
+fn cells_without_ids_are_followed_by_their_place() {
+    let (mut session, mut painter) = common::session(code(&["a", "b", "c"]), 80, 40);
+    next(&mut session, &mut painter);
+    reload(&mut session, &mut painter, code(&["new", "a", "b", "c"]));
+    assert_eq!(session.viewer.selected, 1);
+}
+
+#[test]
+fn what_ran_before_a_reload_is_dropped() {
+    let shown = |parent: &str, text: &str| {
+        Msg::Kernel(KernelEvent::Iopub(IopubMsg::DisplayData {
+            parent: MsgId::new(parent),
+            data: bundle(text),
+            metadata: JsonMap::new(),
+            display_id: Some("p".to_owned()),
+        }))
+    };
+    let updated = |parent: &str| {
+        Msg::Kernel(KernelEvent::Iopub(IopubMsg::UpdateDisplayData {
+            parent: MsgId::new(parent),
+            data: bundle("late"),
+            metadata: JsonMap::new(),
+            display_id: "p".to_owned(),
+        }))
+    };
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    for msg in [shown("m1", "first"), common::reply("m1", ReplyStatus::Ok)] {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+    }
+    let edited = code(&["a = 2"]);
+    reload(&mut session, &mut painter, edited.clone());
+    for msg in [
+        common::kernel_stream("m1", "late\n"),
+        shown("m1", "late"),
+        updated("m1"),
+        common::reply("m1", ReplyStatus::Ok),
+        common::idle("m1"),
+    ] {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+    }
+    assert_eq!(session.notebook, edited);
+    assert!(!session.screen().unsaved);
+    assert_eq!(state(&session, 0), CellExecState::Idle);
+}
+
+#[test]
+fn a_notebook_can_be_reloaded_in_another_language() {
+    let (mut session, mut painter) = unsaved();
+    let julia = with_metadata(
+        r#"{"language_info":{"name":"julia"}}"#,
+        &[common::code_cell("a", None, &[])],
+    );
+    let language = julia.source_language();
+    assert_ne!(painter.language, Some(language));
+    reload(&mut session, &mut painter, julia);
+    assert_eq!(painter.language, Some(language));
+    assert_eq!(run(&mut session, &mut painter), []);
+    let why = "Europa runs Python notebooks only.";
+    assert_eq!(notice(&session), Some(why));
+    assert_eq!(session.screen().kernel, "idle");
+}
+
+#[test]
+fn a_reload_waits_for_the_cells() {
+    // How the running cell ends, by itself or by an interrupt.
+    for interrupted in [false, true] {
+        let (mut session, mut painter) = two_waiting();
+        late_output(&mut session, &mut painter);
+        let before = session.notebook.clone();
+        conflict(&mut session, &mut painter, SaveError::Changed);
+        for _ in 0..2 {
+            assert_eq!(press_reload(&mut session, &mut painter), []);
+            assert_eq!(question(&session), Some(REFUSED));
+        }
+        assert_eq!(session.notebook, before);
+        assert_eq!(state(&session, 0), CellExecState::Running);
+        assert_eq!(state(&session, 1), CellExecState::Queued);
+        if interrupted {
+            let effects = common::ctrl_c(&mut session, &mut painter);
+            assert_eq!(effects, interrupts());
+            assert_eq!(question(&session), Some(REFUSED));
+            let done = common::reply("m1", ReplyStatus::Error);
+            assert_eq!(update(&mut session, done, &mut painter), []);
+        } else {
+            for (id, runs_on) in [("m1", true), ("m2", true), ("m3", false)] {
+                if id != "m1" {
+                    let _ = update(&mut session, common::sent(id), &mut painter);
+                }
+                assert_eq!(question(&session), Some(REFUSED), "{id}");
+                let done = common::reply(id, ReplyStatus::Ok);
+                let effects = update(&mut session, done, &mut painter);
+                assert_eq!(!effects.is_empty(), runs_on, "{id}");
+            }
+        }
+        // Nothing is read until it is asked for again.
+        assert_eq!(question(&session), Some(CHANGED_UNSAVED));
+        assert_eq!(press_reload(&mut session, &mut painter), [Effect::Reload]);
+    }
+}
+
+#[test]
+fn a_reload_waits_for_cells_that_wait_for_a_kernel() {
+    for phase in [Phase::Finding, Phase::Starting, Phase::Restarting] {
+        let (mut session, mut painter) = starting(phase, 1);
+        conflict(&mut session, &mut painter, SaveError::Changed);
+        assert_eq!(press_reload(&mut session, &mut painter), [], "{phase:?}");
+        assert_eq!(question(&session), Some(REFUSED), "{phase:?}");
+    }
+}
+
+/// A kernel that `00` started has no cell that a reload could take away.
+#[test]
+fn a_reload_does_not_wait_for_a_kernel_alone() {
+    let begin = || {
+        let (mut session, mut painter) = starting(Phase::Starting, 0);
+        conflict(&mut session, &mut painter, SaveError::Changed);
+        let effects = press_reload(&mut session, &mut painter);
+        assert_eq!(effects, [Effect::Reload]);
+        (session, painter)
+    };
+    // The kernel can be there before or after the file.
+    for first in [true, false] {
+        let (mut session, mut painter) = begin();
+        let again = read_again(code(&["new"]));
+        let mut msgs = [common::started(), again];
+        if !first {
+            msgs.reverse();
+        }
+        for msg in msgs {
+            assert_eq!(update(&mut session, msg, &mut painter), []);
+        }
+        assert_eq!(session.screen().kernel, "idle");
+        assert_eq!(run(&mut session, &mut painter), [execute("new")]);
+    }
+    let (mut session, mut painter) = begin();
+    for msg in [common::died(), common::started()] {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+    }
+    assert!(session.message.is_some());
+    let again = read_again(code(&["new"]));
+    assert_eq!(update(&mut session, again, &mut painter), []);
+    assert_eq!(session.screen().kernel, "dead");
 }

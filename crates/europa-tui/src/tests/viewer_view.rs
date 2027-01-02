@@ -1129,7 +1129,14 @@ fn placements_are_the_cells_that_images_are_drawn_in() {
 }
 
 /// The questions in the order a user can meet them.
-const QUESTIONS: [&str; 3] = [notice::CHANGED, notice::GONE, notice::UNSAVED_RESULTS];
+const QUESTIONS: [&str; 6] = [
+    notice::CHANGED,
+    notice::CHANGED_UNSAVED,
+    notice::REFUSED,
+    notice::READING,
+    notice::GONE,
+    notice::UNSAVED_RESULTS,
+];
 
 #[test]
 fn questions_snapshot() {

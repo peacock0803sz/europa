@@ -17,9 +17,9 @@ use europa_core::{
 
 use crate::config::ConfigError;
 use crate::message::Message;
-use crate::notebook_file::{Baseline, SaveError};
+use crate::notebook_file::{Baseline, ReadError, SaveError};
 use crate::notice::{self, Notice, NoticeKind};
-use crate::viewer::{self, CellRenderer, Input, Key, Shown, Viewer};
+use crate::viewer::{self, CellRenderer, Input, Key, Position, Shown, Viewer};
 use crate::viewer_view::{status_name, Screen};
 
 /// Where the kernel stands. Both an idle and a busy kernel are [`Ready`], told
@@ -71,6 +71,8 @@ pub(crate) enum Msg {
     RestartFailed(KernelError),
     /// The work of [`Effect::Check`] or [`Effect::Save`] ended.
     Saved(Result<Baseline, SaveError>),
+    /// The work of [`Effect::Reload`] ended.
+    Reloaded(Result<(Notebook, Baseline), ReadError>),
 }
 
 /// What a passed time is for.
@@ -137,6 +139,8 @@ pub(crate) enum Effect {
         /// Write over what another program changed, without looking for it.
         overwrite: bool,
     },
+    /// Read the notebook file again, answered by one [`Msg::Reloaded`].
+    Reload,
     /// End the program.
     Quit {
         /// Interrupt the running cell before shutting the kernel down.
@@ -155,6 +159,8 @@ pub(crate) enum Work {
         /// What to do once that succeeded.
         then: Then,
     },
+    /// The file is being read again.
+    Reload,
 }
 
 /// What follows a save that succeeded.
@@ -175,12 +181,14 @@ pub(crate) enum Then {
 /// What the user is asked, and nothing else goes on until the answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Question {
-    /// Whether to overwrite what another program did to the file.
+    /// Whether to overwrite what another program did to the file, or to read it.
     Conflict {
         /// The file is gone, and not changed.
         gone: bool,
         /// The save was to end the program, which overwriting then does.
         quits: bool,
+        /// Reading the file was refused, as cells were running.
+        refused: bool,
     },
     /// Whether to save before the program ends.
     Quit,
@@ -253,12 +261,15 @@ pub(crate) trait CellPainter {
 /// - While `silent` is set, `phase` is `Ready`.
 /// - While `phase` is `Restarting`, `python` is set and `held` is empty.
 /// - `held` is empty unless `sending` is set or `phase` is `Starting`.
-/// - While `question` is a `Conflict`, `work` is not set.
+/// - While `question` is a `Conflict`, `work` is not set or is `Reload`.
+/// - While `work` is `Reload`, `question` is a `Conflict` about a file that is
+///   not gone, and no cell is running or queued.
 /// - While `question` is `Quit`, `work` is not set or is a save that goes on
 ///   with `QuitIfClean`, and there is something to lose: results are unsaved, or
 ///   that save is writing.
-/// - `exec` is never built anew. A new one would let a new kernel replace the
-///   displays that a dead one left.
+/// - `exec` is built anew only together with `notebook`. A new one alone would
+///   let a new kernel replace the displays that a dead one left, while those go
+///   with the notebook that held them.
 pub(crate) struct Session {
     /// Position, selection and the cells on screen.
     pub(crate) viewer: Viewer,
@@ -390,8 +401,14 @@ impl Session {
     /// The words of the question that waits for an answer.
     fn question_words(&self) -> Option<&'static str> {
         Some(match self.question? {
-            Question::Conflict { gone: false, .. } => notice::CHANGED,
             Question::Conflict { gone: true, .. } => notice::GONE,
+            Question::Conflict { .. } if self.work == Some(Work::Reload) => notice::READING,
+            // Once the cells have ended, the file can be read.
+            Question::Conflict { refused: true, .. } if self.exec.running().is_some() => {
+                notice::REFUSED
+            }
+            Question::Conflict { .. } if self.exec.is_dirty() => notice::CHANGED_UNSAVED,
+            Question::Conflict { .. } => notice::CHANGED,
             Question::Quit => notice::UNSAVED_RESULTS,
         })
     }
@@ -788,9 +805,10 @@ impl Session {
 
     /// See to the result of a save.
     fn saved(&mut self, result: Result<Baseline, SaveError>) -> Vec<Effect> {
-        let Some(Work::Save { writes, then }) = self.work.take() else {
+        let Some(Work::Save { writes, then }) = self.work else {
             return Vec::new();
         };
+        self.work = None;
         notice::tidy(&mut self.notice, NoticeKind::Save);
         match result {
             Ok(base) => {
@@ -815,6 +833,7 @@ impl Session {
                 self.question = Some(Question::Conflict {
                     gone: error == SaveError::Gone,
                     quits: then != Then::Stay,
+                    refused: false,
                 });
             }
             Err(error @ SaveError::Failed { .. }) => {
@@ -850,7 +869,7 @@ impl Session {
                 self.question = Some(Question::Quit);
                 Vec::new()
             }
-            Some(Work::Save { .. }) | None => self.end(),
+            _ => self.end(),
         }
     }
 
@@ -863,7 +882,7 @@ impl Session {
                 *then = Then::SaveAgain;
                 Vec::new()
             }
-            None => self.start_save(Then::Quit),
+            _ => self.start_save(Then::Quit),
         }
     }
 
@@ -880,7 +899,7 @@ impl Session {
     fn answer(&mut self, question: Question, key: Key) -> Vec<Effect> {
         match (question, key) {
             (_, Key::Interrupt) => self.interrupt(),
-            (Question::Conflict { quits, .. }, Key::Overwrite) => {
+            (Question::Conflict { quits, .. }, Key::Overwrite) if self.work.is_none() => {
                 self.question = None;
                 if !quits {
                     return self.write(true, Then::Stay);
@@ -889,8 +908,28 @@ impl Session {
                 notice::tell(&mut self.notice, NoticeKind::Save, quitting, 0);
                 self.write(true, Then::Quit)
             }
+            (
+                Question::Conflict {
+                    gone: false, quits, ..
+                },
+                Key::Reload,
+            ) if self.work.is_none() => {
+                // They would go on in a notebook without their cells.
+                if self.exec.running().is_some() {
+                    self.question = Some(Question::Conflict {
+                        gone: false,
+                        quits,
+                        refused: true,
+                    });
+                    return Vec::new();
+                }
+                self.work = Some(Work::Reload);
+                vec![Effect::Reload]
+            }
             (Question::Conflict { .. }, Key::Close) => {
                 self.question = None;
+                // What is being read is not wanted any more.
+                self.work = None;
                 Vec::new()
             }
             (Question::Quit, Key::Save) => {
@@ -907,6 +946,58 @@ impl Session {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Put the notebook that was read in place of the open one, or say why it
+    /// could not be read. The kernel and its variables stay.
+    fn reloaded(
+        &mut self,
+        result: Result<(Notebook, Baseline), ReadError>,
+        painter: &mut dyn CellPainter,
+    ) -> Vec<Effect> {
+        if self.work != Some(Work::Reload) {
+            return Vec::new();
+        }
+        self.work = None;
+        let (notebook, base) = match result {
+            Ok(read) => read,
+            Err(error) => {
+                self.show(error.to_string());
+                return Vec::new();
+            }
+        };
+        // The same cell again, or else the one that is in its place now, or the
+        // last one.
+        let last = notebook.cells.len().saturating_sub(1);
+        let follow = |index: usize| {
+            let id = self.notebook.cells.get(index).map(Cell::id);
+            let same = notebook.cells.iter().position(|cell| Some(cell.id()) == id);
+            (same.unwrap_or(index.min(last)), same.is_some())
+        };
+        let (selected, _) = follow(self.viewer.selected);
+        let (cell, same) = follow(self.viewer.position.cell);
+        // A line of another cell means nothing.
+        let row = if same { self.viewer.position.row } else { 0 };
+
+        self.notebook = notebook;
+        self.base = base;
+        // Every cell idle and nothing unsaved. What the runs before this still
+        // send belongs to outputs that are gone, and finds no cell.
+        self.exec = ExecState::default();
+        self.changed.clear();
+        self.question = None;
+        let mut cells = Cells {
+            notebook: &self.notebook,
+            exec: &self.exec,
+            changed: &mut self.changed,
+            painter,
+        };
+        let count = self.notebook.cells.len();
+        let position = Position { cell, row };
+        self.viewer.reopen(count, selected, position, &mut cells);
+        let reloaded = notice::RELOADED;
+        notice::tell(&mut self.notice, NoticeKind::Plain, reloaded, 0);
+        Vec::new()
     }
 
     /// Show `text` in place of the cells, instead of any text shown before.
@@ -1085,6 +1176,7 @@ pub(crate) fn update(
         }
         Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) | Msg::RestartFailed(_) => Vec::new(),
         Msg::Saved(result) => session.saved(result),
+        Msg::Reloaded(result) => session.reloaded(result, painter),
     }
 }
 

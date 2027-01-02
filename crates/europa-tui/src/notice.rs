@@ -72,9 +72,19 @@ pub(crate) const NOTHING_TO_SAVE: &str = "No changes to save.";
 pub(crate) const STILL_SAVING: &str = "Still saving.";
 /// The program ends after a save.
 pub(crate) const QUITTING: &str = "Quitting once the save ends. Press q to choose again.";
+/// The file was read again.
+pub(crate) const RELOADED: &str = "Reloaded the file.";
 
 /// The question when another program changed the file that is to be written.
-pub(crate) const CHANGED: &str = "Changed on disk: o overwrite, Esc cancel";
+pub(crate) const CHANGED: &str = "Changed on disk: o overwrite, l reload, Esc cancel";
+/// The same with results that reading the file would lose.
+pub(crate) const CHANGED_UNSAVED: &str =
+    "Changed on disk: o overwrite, l reload (drops unsaved results), Esc cancel";
+/// The same after reading it was refused, for as long as cells run.
+pub(crate) const REFUSED: &str =
+    "No reload while cells run: wait or press Ctrl-C. o overwrite, Esc cancel";
+/// The same while the file is read.
+pub(crate) const READING: &str = "Reading the file. Esc cancel";
 /// The question when that file is gone.
 pub(crate) const GONE: &str = "The file is gone: o write it again, Esc cancel";
 /// The question when ending would lose results.

@@ -100,6 +100,21 @@ pub(crate) struct ReadError {
     pub(crate) cause: ReadCause,
 }
 
+impl std::fmt::Display for ReadError {
+    /// Write the message that is shown in place of the cells when the file
+    /// cannot be read again. At startup there is no screen yet, and the cause
+    /// alone goes to standard error.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { path, cause } = self;
+        write!(
+            f,
+            "Cannot reload {}:\n{cause}\n\n\
+             The notebook on screen and its unsaved results are kept.",
+            path.display()
+        )
+    }
+}
+
 /// What went wrong while reading a notebook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReadCause {

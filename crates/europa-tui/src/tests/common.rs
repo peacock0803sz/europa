@@ -609,8 +609,12 @@ pub(crate) fn assert_invariants(session: &Session) {
         (
             "question",
             match (session.question, session.work) {
-                (None, _) | (Some(Question::Conflict { .. }), None) => true,
-                (Some(Question::Conflict { .. }), Some(_)) => false,
+                (None, work) => work != Some(Work::Reload),
+                (Some(Question::Conflict { .. }), None) => true,
+                (Some(Question::Quit), Some(Work::Reload)) => false,
+                (Some(Question::Conflict { gone, .. }), Some(work)) => {
+                    work == Work::Reload && !gone && !runs
+                }
                 (Some(Question::Quit), None) => unsaved,
                 (Some(Question::Quit), Some(Work::Save { writes, then })) => {
                     then == Then::QuitIfClean && (writes || unsaved)

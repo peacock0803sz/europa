@@ -16,7 +16,7 @@ Buffer {
         "                                                                                ",
         "                                                                                ",
         "                                                                                ",
-        "? Changed on disk: o overwrite, Esc cancel                                      ",
+        "? Changed on disk: o overwrite, l reload (drops unsaved results), Esc cancel    ",
         "test.ipynb                                    unsaved  idle (.venv)  cell 1  1/1",
     ],
     styles: [
@@ -27,7 +27,7 @@ Buffer {
         x: 0, y: 2, fg: Reset, bg: Reset, modifier: DIM,
         x: 0, y: 3, fg: Reset, bg: Reset, modifier: NONE,
         x: 0, y: 10, fg: Reset, bg: Reset, modifier: BOLD,
-        x: 42, y: 10, fg: Reset, bg: Reset, modifier: NONE,
+        x: 76, y: 10, fg: Reset, bg: Reset, modifier: NONE,
         x: 0, y: 11, fg: Reset, bg: Reset, modifier: REVERSED,
     ]
 }

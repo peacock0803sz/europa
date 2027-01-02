@@ -738,3 +738,21 @@ async fn stopping_does_not_wait_for_a_save() {
     reached(&log, "save").await;
     stop(&mut runner, false).await;
 }
+
+#[tokio::test]
+async fn reading_the_file_again_reports_back_once() {
+    let log = Log::default();
+    let read = (common::notebook(&[]), written());
+    let (mut runner, mut events, _kernel_events) =
+        runner(ScriptedBackend::new(&log).reads(Ok(read.clone())));
+    runner.run(Effect::Reload);
+    let Event::File {
+        number: 1,
+        msg: Msg::Reloaded(result),
+    } = next(&mut events).await
+    else {
+        panic!("no result of the read");
+    };
+    assert_eq!(result, Ok(read));
+    assert!(events.try_recv().is_err(), "reports once");
+}
