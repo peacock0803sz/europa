@@ -6,6 +6,7 @@
 
 use std::fs::{File, Metadata, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -380,8 +381,41 @@ pub(crate) fn finish(file: &File, old: Option<&Metadata>, last_mode: u32) -> io:
     }
     // Renaming can reach the disk before the bytes do, and a power cut in
     // between would leave an empty file.
-    file.sync_all()?;
+    sync(file)?;
     file.metadata()
+}
+
+/// Have the bytes of `file` reach the disk, or the server of a network share.
+fn sync(file: &File) -> io::Result<()> {
+    let synced = file.sync_all();
+    // Elsewhere that is `fsync` already.
+    if cfg!(target_vendor = "apple") {
+        or_fsync(file, synced)
+    } else {
+        synced
+    }
+}
+
+/// What `sync_all` gave on macOS, or what `fsync` gives after a refusal.
+///
+/// There `sync_all` also has the drive empty its own cache. An SMB server
+/// without Apple's extensions cannot be asked for that, nor can a WebDAV server,
+/// and the share answers `ENOTSUP` or `ENOTTY`. Any other error can be about
+/// lost bytes, which `fsync` might not tell a second time.
+pub(crate) fn or_fsync(file: &File, synced: io::Result<()>) -> io::Result<()> {
+    let refused = |error: &io::Error| {
+        let number = error.raw_os_error();
+        matches!(number, Some(libc::ENOTSUP | libc::ENOTTY))
+    };
+    if !synced.as_ref().is_err_and(refused) {
+        return synced;
+    }
+    // SAFETY: `fsync` touches no memory of ours, and `file` keeps its
+    // descriptor open during the call.
+    match unsafe { libc::fsync(file.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// The most links that are followed to the notebook file, as Linux does.

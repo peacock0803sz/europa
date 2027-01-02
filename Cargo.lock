@@ -576,6 +576,7 @@ dependencies = [
  "europa-render",
  "image",
  "insta",
+ "libc",
  "ratatui",
  "ratatui-image",
  "sha2",

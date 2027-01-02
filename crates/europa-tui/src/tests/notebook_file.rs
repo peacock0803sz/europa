@@ -2,7 +2,8 @@
 //! temporary directory.
 
 use std::fs::{File, Permissions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use europa_core::{Cell, Notebook};
 use ratatui::crossterm::event::KeyCode;
 
-use crate::notebook_file::{finish, Baseline, NotebookFile, ReadCause, SaveError};
+use crate::notebook_file::{finish, or_fsync, Baseline, NotebookFile, ReadCause, SaveError};
 use crate::tests::common;
 use crate::tests::scripted::case_dir;
 
@@ -374,6 +375,25 @@ fn a_mode_that_may_not_be_set_is_fine_when_it_is_right() {
     let old = file.metadata().expect("metadata");
     let finished = finish(&file, Some(&old), 0).expect("has nothing to set");
     assert_eq!(finished.permissions(), old.permissions());
+}
+
+/// macOS syncs in a way that SMB and WebDAV shares refuse, with an error each.
+#[test]
+fn a_share_that_refuses_to_sync_fully_is_synced_plainly() {
+    let (_, path, _, _) = opened("sync");
+    let file = File::open(&path).expect("opens");
+    // No system can sync a pipe, so that the plain way fails too.
+    let (_reader, writer) = std::io::pipe().expect("a pipe");
+    let pipe = File::from(OwnedFd::from(writer));
+    for refusal in [libc::ENOTSUP, libc::ENOTTY] {
+        let refused = || Err(Error::from_raw_os_error(refusal));
+        or_fsync(&file, refused()).expect("is synced");
+        or_fsync(&pipe, refused()).expect_err("is not synced");
+    }
+    // Lost bytes are told once, so that asking again would hide them.
+    let lost = or_fsync(&file, Err(Error::from_raw_os_error(libc::EIO)));
+    assert_eq!(lost.expect_err("is lost").raw_os_error(), Some(libc::EIO));
+    or_fsync(&pipe, Ok(())).expect("was synced");
 }
 
 /// Why a save of `file` failed, which has to name the file.
