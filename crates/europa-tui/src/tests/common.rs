@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use europa_core::{
     Cell, CellExecState, CellPixels, Discovery, ImageSlot, IopubMsg, KernelEvent, KernelStatus,
@@ -22,6 +23,7 @@ use ratatui_image::sliced::SlicedProtocol;
 
 use crate::image_protocol::ColorDepth;
 use crate::image_view::{Encoder, ImageRenderer, RatatuiEncoder};
+use crate::notebook_file::Baseline;
 use crate::session::{self, CellPainter, Effect, Msg, Phase, Session};
 use crate::viewer_view::Screen;
 
@@ -568,6 +570,11 @@ impl TestPainter {
     pub(crate) fn take_calls(&mut self) -> Vec<usize> {
         std::mem::take(&mut self.calls)
     }
+}
+
+/// The notebook file as it was opened, for sessions without one.
+pub(crate) fn base() -> Baseline {
+    Baseline::of(b"as it was opened", SystemTime::UNIX_EPOCH)
 }
 
 /// Open `notebook` as the session of `/proj/nb/test.ipynb`.

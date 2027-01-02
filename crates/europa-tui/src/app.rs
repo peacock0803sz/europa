@@ -35,7 +35,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(EX_NOINPUT);
         }
     };
-    let notebook = match NotebookFile::new(path.clone()).read() {
+    let file = NotebookFile::new(path.clone());
+    let notebook = match file.read() {
         Ok((notebook, _)) => notebook,
         Err(ReadError { path, cause }) => {
             eprintln!("europa: {}: {cause}", path.display());
@@ -111,7 +112,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         options,
         &mut painter,
     );
-    let (mut driver, input) = Driver::new(session, Arc::new(LocalBackend::new(path)), images);
+    let (mut driver, input) = Driver::new(session, Arc::new(LocalBackend::new(file)), images);
     watch_terminal(input.clone());
     watch_signals(input, signals);
     let end = runtime.block_on(run_loop(&mut terminal, &mut driver));

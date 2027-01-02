@@ -17,6 +17,7 @@ use europa_core::{
 
 use crate::config::ConfigError;
 use crate::message::Message;
+use crate::notebook_file::{Baseline, SaveError};
 use crate::notice::{self, Notice, NoticeKind};
 use crate::viewer::{self, CellRenderer, Input, Key, Shown, Viewer};
 use crate::viewer_view::{status_name, Screen};
@@ -68,6 +69,8 @@ pub(crate) enum Msg {
     /// The restart of [`Effect::Restart`] failed. One that succeeds is told by
     /// [`KernelEvent::Restarted`].
     RestartFailed(KernelError),
+    /// The work of [`Effect::Check`] or [`Effect::Save`] ended.
+    Saved(Result<Baseline, SaveError>),
 }
 
 /// What a passed time is for.
@@ -87,7 +90,7 @@ const STILL_RUNNING_AFTER: Duration = Duration::from_secs(5);
 const NO_REPLY_AFTER: Duration = Duration::from_secs(1);
 
 /// Work the caller of [`update`] performs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Effect {
     /// Read the configuration and look for a Python, answered by
     /// [`Msg::Found`].
@@ -118,6 +121,21 @@ pub(crate) enum Effect {
         timer: Timer,
         /// How long to wait.
         after: Duration,
+    },
+    /// Look for a change of the file by another program, answered by one
+    /// [`Msg::Saved`].
+    Check {
+        /// The file as Europa last read or wrote it.
+        base: Baseline,
+    },
+    /// Write the notebook to its file, answered by one [`Msg::Saved`].
+    Save {
+        /// What to write, which goes on changing in the session meanwhile.
+        notebook: Notebook,
+        /// The file as Europa last read or wrote it.
+        base: Baseline,
+        /// Write over what another program changed, without looking for it.
+        overwrite: bool,
     },
     /// End the program.
     Quit {
@@ -839,6 +857,7 @@ pub(crate) fn update(
             Vec::new()
         }
         Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) | Msg::RestartFailed(_) => Vec::new(),
+        Msg::Saved(_) => Vec::new(),
     }
 }
 

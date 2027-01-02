@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use europa_core::{
-    Discovery, DiscoveryEnv, DiscoveryRequest, KernelError, KernelLaunch, SpawnError,
+    Discovery, DiscoveryEnv, DiscoveryRequest, KernelError, KernelLaunch, Notebook, SpawnError,
 };
 use europa_kernel::{KernelClient, LocalKernel};
 use tokio::sync::mpsc::UnboundedSender;
@@ -14,9 +14,11 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::config;
 use crate::driver::Event;
+use crate::notebook_file::{Baseline, NotebookFile, SaveError};
 use crate::session::{Effect, FindError, Msg, Timer};
 
-/// Finds a Python and starts its kernel, so that tests can stand in for both.
+/// Finds a Python, starts its kernel and keeps the notebook file, so that tests
+/// can stand in for all three.
 pub(crate) trait Backend: Send + Sync + 'static {
     /// The kernel it starts.
     type Kernel: KernelClient + Send + Sync + 'static;
@@ -29,25 +31,36 @@ pub(crate) trait Backend: Send + Sync + 'static {
         &self,
         launch: KernelLaunch,
     ) -> impl Future<Output = Result<Self::Kernel, SpawnError>> + Send;
+
+    /// See [`NotebookFile::check`]. May block the thread it is called from.
+    fn check(&self, base: &Baseline) -> Result<Baseline, SaveError>;
+
+    /// See [`NotebookFile::save`]. May block the thread it is called from.
+    fn save(
+        &self,
+        notebook: &Notebook,
+        base: &Baseline,
+        overwrite: bool,
+    ) -> Result<Baseline, SaveError>;
 }
 
 /// Looks for a Python on this machine and runs its kernel here.
 pub(crate) struct LocalBackend {
-    /// Absolute path of the notebook.
-    pub(crate) notebook: PathBuf,
+    /// The notebook file.
+    pub(crate) file: NotebookFile,
     /// The configuration file, when there is a place for one.
     pub(crate) config: Option<PathBuf>,
 }
 
 impl LocalBackend {
-    /// The backend of the notebook at the absolute path `notebook`, reading the
-    /// configuration file that the environment names.
-    pub(crate) fn new(notebook: PathBuf) -> Self {
+    /// The backend of the notebook in `file`, reading the configuration file
+    /// that the environment names.
+    pub(crate) fn new(file: NotebookFile) -> Self {
         let config = config::path(
             std::env::var_os("XDG_CONFIG_HOME"),
             std::env::var_os("HOME"),
         );
-        LocalBackend { notebook, config }
+        LocalBackend { file, config }
     }
 }
 
@@ -62,7 +75,7 @@ impl Backend for LocalBackend {
             None => None,
         };
         let env = DiscoveryEnv::from_vars(std::env::vars_os());
-        let request = DiscoveryRequest::new(self.notebook.clone(), python, env);
+        let request = DiscoveryRequest::new(self.file.path().to_path_buf(), python, env);
         europa_kernel::discover_python(&request)
             .await
             .map_err(|error| FindError::Discovery {
@@ -74,6 +87,19 @@ impl Backend for LocalBackend {
     async fn start(&self, launch: KernelLaunch) -> Result<LocalKernel, SpawnError> {
         let (kernel, _info) = LocalKernel::spawn(launch).await?;
         Ok(kernel)
+    }
+
+    fn check(&self, base: &Baseline) -> Result<Baseline, SaveError> {
+        self.file.check(base)
+    }
+
+    fn save(
+        &self,
+        notebook: &Notebook,
+        base: &Baseline,
+        overwrite: bool,
+    ) -> Result<Baseline, SaveError> {
+        self.file.save(notebook, base, overwrite)
     }
 }
 
@@ -183,6 +209,10 @@ pub(crate) struct Runner<B: Backend> {
     work: u64,
     /// The work that started the kernel in place, whose events alone count.
     hears: Option<u64>,
+    /// The number of the latest work on the notebook file, whose result alone
+    /// counts. Apart from `work`, so that a start or a restart does not make
+    /// the result of a save in progress stale.
+    file: u64,
     /// The kernel that runs, in place before its start is reported.
     slot: Slot<B::Kernel>,
     /// Every task of the effects. Nothing else holds their handles.
@@ -214,6 +244,7 @@ impl<B: Backend> Runner<B> {
             kernel_events,
             work: 0,
             hears: None,
+            file: 0,
             slot: Slot::default(),
             tasks: JoinSet::new(),
             starting: None,
@@ -249,6 +280,12 @@ impl<B: Backend> Runner<B> {
     /// The number that a result has to bear to still count.
     pub(crate) fn work(&self) -> u64 {
         self.work
+    }
+
+    /// The number that a result about the notebook file has to bear to still
+    /// count.
+    pub(crate) fn file(&self) -> u64 {
+        self.file
     }
 
     /// The number that an event of the kernel has to bear to still count.
@@ -416,13 +453,37 @@ impl<B: Backend> Runner<B> {
                 self.hears = None;
                 self.give_up();
             }
+            Effect::Check { base } => {
+                self.on_file(move |backend| Msg::Saved(backend.check(&base)));
+            }
+            Effect::Save {
+                notebook,
+                base,
+                overwrite,
+            } => self.on_file(move |backend| Msg::Saved(backend.save(&notebook, &base, overwrite))),
             // The driver ends the loop on it and then stops the runner.
             Effect::Quit { .. } => {}
         }
     }
 
+    /// Do `work` on the notebook file in the background, and report its
+    /// message.
+    fn on_file(&mut self, work: impl FnOnce(&B) -> Msg + Send + 'static) {
+        self.file += 1;
+        let number = self.file;
+        let backend = Arc::clone(&self.backend);
+        let events = self.events.clone();
+        // Not a blocking task of the runtime, which waits for those when it is
+        // dropped: a disk that does not answer would keep Europa from ending.
+        std::thread::spawn(move || {
+            let msg = work(&backend);
+            let _ = events.send(Event::File { number, msg });
+        });
+    }
+
     /// Stop the work in progress and shut the kernel down, interrupting it
-    /// first when `interrupt` is set.
+    /// first when `interrupt` is set. Work on the notebook file is not waited
+    /// for.
     pub(crate) async fn stop(&mut self, mut interrupt: bool) {
         if let Some(starting) = self.starting.take() {
             // A restart that has not asked yet leaves the cell running. One

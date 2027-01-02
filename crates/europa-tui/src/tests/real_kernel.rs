@@ -14,6 +14,7 @@ use signal_hook::iterator::Signals;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::driver::{Driver, Event, Turn};
+use crate::notebook_file::NotebookFile;
 use crate::runner::LocalBackend;
 use crate::session::Session;
 use crate::tests::common;
@@ -51,8 +52,8 @@ fn open(dir: &Path, notebook: Notebook) -> (Driver<LocalBackend>, UnboundedSende
     let python = python().display().to_string();
     let config = dir.join("config.toml");
     std::fs::write(&config, format!("[kernel]\npython = '{python}'\n")).expect("write");
-    let backend = |notebook| LocalBackend {
-        notebook,
+    let backend = |file| LocalBackend {
+        file,
         config: Some(config),
     };
     let (driver, input, path) = drive(dir, notebook, backend);
@@ -63,11 +64,11 @@ fn open(dir: &Path, notebook: Notebook) -> (Driver<LocalBackend>, UnboundedSende
 }
 
 /// Write `notebook` as `live.ipynb` in `dir`, and open it in a driver that runs
-/// it with the backend that `backend` makes of that path.
+/// it with the backend that `backend` makes of that file.
 fn drive(
     dir: &Path,
     notebook: Notebook,
-    backend: impl FnOnce(PathBuf) -> LocalBackend,
+    backend: impl FnOnce(NotebookFile) -> LocalBackend,
 ) -> (Driver<LocalBackend>, UnboundedSender<Event>, PathBuf) {
     let path = dir.join("live.ipynb");
     std::fs::write(&path, europa_core::serialize(&notebook)).expect("write");
@@ -77,7 +78,7 @@ fn drive(
     };
     let options = RenderOptions::new(80.try_into().expect("non-zero"));
     let session = Session::open(notebook, &path, 80, 24, options, &mut painter);
-    let backend = Arc::new(backend(path.clone()));
+    let backend = Arc::new(backend(NotebookFile::new(path.clone())));
     let (driver, input) = Driver::new(session, backend, common::halfblocks());
     (driver, input, path)
 }

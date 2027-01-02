@@ -39,6 +39,9 @@ pub(crate) enum Event {
     Signal(i32),
     /// An effect ended, which counts only while `work` is the latest.
     Done { work: u64, msg: Msg },
+    /// Work on the notebook file ended, which counts only while `number` is the
+    /// latest.
+    File { number: u64, msg: Msg },
 }
 
 /// What the loop does after a turn.
@@ -221,7 +224,8 @@ impl<B: Backend> Driver<B> {
             Event::Terminal(_) => return None,
             // The result of work that was given up.
             Event::Done { work, .. } if work != self.runner.work() => return None,
-            Event::Done { msg, .. } => msg,
+            Event::File { number, .. } if number != self.runner.file() => return None,
+            Event::Done { msg, .. } | Event::File { msg, .. } => msg,
             Event::InputFailed(error) => return Some(Turn::InputLost(error.to_string())),
             Event::Signal(number) => return Some(Turn::Signal(number)),
         };

@@ -110,6 +110,11 @@ impl NotebookFile {
         NotebookFile { path }
     }
 
+    /// The absolute path it was given.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Read the notebook, and what tells a later change of its file.
     pub(crate) fn read(&self) -> Result<(Notebook, Baseline), ReadError> {
         let failed = |cause| ReadError {

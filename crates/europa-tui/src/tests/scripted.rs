@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::driver::{Driver, Event, Turn};
+use crate::notebook_file::{Baseline, SaveError};
 use crate::runner::Backend;
 use crate::session::FindError;
 use crate::tests::common;
@@ -72,6 +73,11 @@ pub(crate) struct ScriptedBackend {
     pub(crate) find_gate: Option<Arc<Semaphore>>,
     /// Held before each start result.
     pub(crate) start_gate: Option<Arc<Semaphore>>,
+    /// Results of the checks and saves to come.
+    saves: Mutex<VecDeque<Result<Baseline, SaveError>>>,
+    /// Held before each of them until the test sends a value, as a disk that
+    /// does not answer would.
+    pub(crate) save_gate: Option<Mutex<mpsc::Receiver<()>>>,
 }
 
 impl ScriptedBackend {
@@ -83,6 +89,8 @@ impl ScriptedBackend {
             starts: Mutex::default(),
             find_gate: None,
             start_gate: None,
+            saves: Mutex::default(),
+            save_gate: None,
         }
     }
 
@@ -96,6 +104,23 @@ impl ScriptedBackend {
     pub(crate) fn starts(self, result: Result<ScriptedKernel, SpawnError>) -> Self {
         self.starts.lock().expect("starts").push_back(result);
         self
+    }
+
+    /// Add the result of the next check or save.
+    pub(crate) fn saves(self, result: Result<Baseline, SaveError>) -> Self {
+        self.saves.lock().expect("saves").push_back(result);
+        self
+    }
+
+    /// Do `what` to the notebook file.
+    fn on_file(&self, what: &str) -> Result<Baseline, SaveError> {
+        record(&self.log, what);
+        if let Some(gate) = &self.save_gate {
+            // Passes too once the test has dropped its end.
+            let _ = gate.lock().expect("gate").recv();
+        }
+        let next = self.saves.lock().expect("saves").pop_front();
+        next.expect("a scripted save")
     }
 }
 
@@ -126,6 +151,14 @@ impl Backend for ScriptedBackend {
         note.done = true;
         let next = self.starts.lock().expect("starts").pop_front();
         next.expect("a scripted start")
+    }
+
+    fn check(&self, _: &Baseline) -> Result<Baseline, SaveError> {
+        self.on_file("check")
+    }
+
+    fn save(&self, _: &Notebook, _: &Baseline, _: bool) -> Result<Baseline, SaveError> {
+        self.on_file("save")
     }
 }
 
