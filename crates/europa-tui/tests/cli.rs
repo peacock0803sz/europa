@@ -171,6 +171,25 @@ fn missing_and_broken_inputs_keep_files_unchanged() {
 }
 
 #[test]
+fn a_file_that_may_not_be_read_says_why() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = case_dir("locked");
+    let locked = write_file(&dir, "locked.ipynb", &valid_notebook());
+    let nobody = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(&locked, nobody).expect("chmod");
+    // Permissions stop nothing for root.
+    if let Err(error) = std::fs::read(&locked) {
+        let output = europa().arg(&locked).output().expect("run locked");
+        assert_eq!(output.status.code(), Some(66));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let told = format!("europa: {}: {error}\n", locked.display());
+        assert_eq!(stderr, told);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn non_terminal_input_fails_without_touching_files() {
     let dir = case_dir("terminal");
     let valid = write_file(&dir, "ok.ipynb", &valid_notebook());
