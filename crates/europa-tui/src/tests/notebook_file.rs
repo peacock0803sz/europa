@@ -2,10 +2,10 @@
 //! temporary directory.
 
 use std::fs::{File, Permissions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -471,4 +471,100 @@ fn abandoning_does_not_wait_for_a_stuck_disk() {
     let started = Instant::now();
     file.while_stuck(|| file.abandon());
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// Set for the child of [`save_survives_a_kill`], to the file it saves.
+const SAVING_PROBE: &str = "EUROPA_TUI_SAVING_PROBE";
+
+/// Goes before the microseconds that one save took the child.
+const SAVING: &str = "saving-started=";
+
+/// Two notebooks of about 5 MB that the child saves in turn.
+fn in_turn() -> [Notebook; 2] {
+    ["one", "two"].map(|source| {
+        let line = format!("{source} {}\n", "x".repeat(95));
+        let output = common::stream("stdout", &line.repeat(50_000));
+        common::notebook(&[common::code_cell(source, Some(1), &[output])])
+    })
+}
+
+/// The child: save until it is killed. It does nothing without its variable.
+#[test]
+#[ignore = "the child of save_survives_a_kill"]
+fn saving_probe() {
+    let Some(path) = std::env::var_os(SAVING_PROBE) else {
+        return;
+    };
+    let file = NotebookFile::new(path.into());
+    let (_, base) = file.read().expect("reads");
+    for (n, notebook) in in_turn().iter().cycle().enumerate() {
+        let started = Instant::now();
+        file.save(notebook, &base, true).expect("saves");
+        // The first one is slower than those that follow.
+        if n == 1 {
+            println!("{SAVING}{}", started.elapsed().as_micros());
+            std::io::stdout().flush().expect("flushes");
+        }
+    }
+}
+
+#[test]
+#[ignore = "kills a hundred processes"]
+fn save_survives_a_kill() {
+    const KILLS: u32 = 100;
+    const AT_ONCE: u32 = 4;
+    let texts = in_turn().map(|notebook| europa_core::serialize(&notebook).into_bytes());
+    let texts = &texts;
+    let halfway: usize = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..AT_ONCE)
+            .map(|thread| {
+                scope.spawn(move || {
+                    let (dir, path, _, _) = opened(&format!("kill-{thread}"));
+                    let mut halfway = 0;
+                    // The kills of all threads are spread over one save.
+                    for kill in (thread..KILLS).step_by(AT_ONCE as usize) {
+                        kill_during_save(&path, f64::from(kill) / f64::from(KILLS));
+                        let left = std::fs::read(&path).expect("reads");
+                        assert!(texts.contains(&left), "{kill}: neither of the two");
+                        for name in others(&dir) {
+                            assert!(name.starts_with(".europa-"), "{name}");
+                            std::fs::remove_file(dir.join(name)).expect("removes");
+                            halfway += 1;
+                        }
+                    }
+                    std::fs::remove_dir_all(dir).expect("removes");
+                    halfway
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().expect("no failure"))
+            .sum()
+    });
+    println!("{halfway} of {KILLS} kills came while a file was written");
+    assert!(halfway > 0, "no kill came while a file was written");
+}
+
+/// Run [`saving_probe`] on `path`, and kill it after `part` of the time that
+/// one of its saves takes.
+fn kill_during_save(path: &Path, part: f64) {
+    let mut child = Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", "tests::notebook_file::saving_probe"])
+        .args(["--ignored", "--nocapture"])
+        .env(SAVING_PROBE, path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("runs the probe");
+    let stdout = BufReader::new(child.stdout.take().expect("piped"));
+    // libtest writes lines of its own, and can put the name of the test in
+    // front of this one.
+    let took = stdout.lines().find_map(|line| {
+        let line = line.expect("reads");
+        line.split_once(SAVING).map(|(_, took)| took.to_owned())
+    });
+    let took = took.expect("the child saves").parse().expect("a number");
+    std::thread::sleep(Duration::from_micros(took).mul_f64(part));
+    child.kill().expect("kills");
+    child.wait().expect("ends");
 }
