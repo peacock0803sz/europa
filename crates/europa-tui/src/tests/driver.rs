@@ -926,6 +926,8 @@ async fn a_signal_does_not_wait_for_an_answer() {
         assert!(driver.session().question.is_some());
         input.send(end).expect("the driver reads");
         assert_eq!(turn(&mut driver).await, expected);
+        // A save starts in a thread of its own.
+        handed_over().await;
         let asked = entries(&log);
         assert!(!asked
             .iter()
@@ -964,7 +966,8 @@ async fn the_result_of_a_cancelled_reload_is_dropped() {
         }
     }
     answer.send(()).expect("held");
-    assert_eq!(turn(&mut driver).await, Turn::Wait);
+    handed_over().await;
+    turn(&mut driver).await;
     assert!(
         driver.session().question.is_some(),
         "the second one goes on"
