@@ -245,6 +245,41 @@ async fn real_kernel_interrupts_and_restarts() {
     assert_eq!(printed(driver.session(), 1), ["start\n"]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Python with ipykernel"]
+async fn real_kernel_results_survive_a_save() {
+    let dir = case_dir("real-save");
+    let notebook = common::notebook(&[
+        common::code_cell("x = 42\nx", None, &[]),
+        common::code_cell("print(x + 1)", None, &[]),
+    ]);
+    let (mut driver, input, path) = open(&dir, notebook);
+    let before = contents(&dir, &path);
+    until(&mut driver, |session| {
+        stage(session, 1) == (CellExecState::Done, Some(2))
+            && printed(session, 1) == ["43\n"]
+            && session.exec.running().is_none()
+    })
+    .await;
+    assert_eq!(contents(&dir, &path), before, "written without a save");
+
+    press(&input, 's');
+    until(&mut driver, |session| !session.screen().unsaved).await;
+    let (names, bytes, _) = contents(&dir, &path);
+    assert_eq!(names, before.0);
+    let shown = europa_core::serialize(&driver.session().notebook);
+    assert_eq!(String::from_utf8(bytes).expect("text"), shown);
+    let (read, _) = NotebookFile::new(path).read().expect("reads");
+    assert_eq!(europa_core::serialize(&read), shown);
+    for (index, outputs) in [(0, 1), (1, 1)] {
+        let Cell::Code(cell) = &read.cells[index] else {
+            panic!("no code cell");
+        };
+        assert_eq!(cell.outputs.len(), outputs, "{index}");
+        assert_eq!(cell.execution_count, Some(index as i64 + 1));
+    }
+}
+
 /// Set for the child of [`real_kernel_is_gone_after_a_panic`], to the place
 /// it panics at.
 const PANIC_PROBE: &str = "EUROPA_TUI_PANIC_PROBE";
