@@ -914,7 +914,7 @@ impl Session {
                 },
                 Key::Reload,
             ) if self.work.is_none() => {
-                // They would go on in a notebook without their cells.
+                // Those cells would go on without a place for their output.
                 if self.exec.running().is_some() {
                     self.question = Some(Question::Conflict {
                         gone: false,
