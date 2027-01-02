@@ -558,3 +558,35 @@ fn real_kernel_is_gone_after_a_panic() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Python with ipykernel"]
+async fn real_kernel_quitting_without_saving_leaves_the_file() {
+    let dir = case_dir("real-discard");
+    let notebook = common::notebook(&[
+        common::code_cell("print(1)", None, &[]),
+        common::code_cell("print(2)", None, &[]),
+    ]);
+    let (mut driver, input, path) = open(&dir, notebook);
+    let before = contents(&dir, &path);
+    until(&mut driver, |session| {
+        stage(session, 1).0 == CellExecState::Done && session.screen().unsaved
+    })
+    .await;
+    press(&input, 'q');
+    until(&mut driver, |session| session.question.is_some()).await;
+    press(&input, 'd');
+    let quits = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match driver.turn().await {
+                Turn::Draw => driver.drew(tokio::time::Instant::now()),
+                Turn::Wait => {}
+                end => break end,
+            }
+        }
+    });
+    let quit = Turn::Quit { interrupt: false };
+    assert_eq!(quits.await.expect("in time"), quit);
+    assert_eq!(driver.stop(false).await, None);
+    assert_eq!(contents(&dir, &path), before);
+}
