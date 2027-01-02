@@ -576,9 +576,12 @@ dependencies = [
  "europa-render",
  "image",
  "insta",
+ "libc",
  "ratatui",
  "ratatui-image",
+ "sha2",
  "signal-hook",
+ "tempfile",
  "tokio",
  "toml",
 ]

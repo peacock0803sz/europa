@@ -9,12 +9,14 @@ use europa_core::{ImageProtocolChoice, RenderOptions};
 use ratatui::crossterm::event;
 use ratatui::{DefaultTerminal, Terminal};
 use signal_hook::iterator::Signals;
+use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
 
 use crate::driver::{Driver, Event, ImagePainter, Turn};
 use crate::exit::{EX_DATAERR, EX_IOERR, EX_NOINPUT};
 use crate::image_view::{clear_screen, ImageRenderer};
+use crate::notebook_file::{NotebookFile, ReadCause, ReadError};
 use crate::runner::{Backend, LocalBackend};
 use crate::session::Session;
 use crate::viewer_view::{placements, view, Screen};
@@ -34,18 +36,15 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(EX_NOINPUT);
         }
     };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("europa: {}: {error}", path.display());
-            return ExitCode::from(EX_NOINPUT);
-        }
-    };
-    let notebook = match europa_core::parse(&bytes) {
-        Ok(notebook) => notebook,
-        Err(error) => {
-            eprintln!("europa: {}: {error}", path.display());
-            return ExitCode::from(EX_DATAERR);
+    let file = NotebookFile::new(path.clone());
+    let (notebook, base) = match file.read() {
+        Ok(read) => read,
+        Err(ReadError { path, cause }) => {
+            eprintln!("europa: {}: {cause}", path.display());
+            return ExitCode::from(match cause {
+                ReadCause::Io(_) => EX_NOINPUT,
+                ReadCause::Parse(_) => EX_DATAERR,
+            });
         }
     };
     if !std::io::stdin().is_terminal() {
@@ -80,7 +79,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     };
     // Before `try_init`, whose hook then restores the terminal before a panic
     // is written.
-    crate::panic_hook::install();
+    let saving = file.clone();
+    crate::panic_hook::install(move || saving.abandon());
     let mut terminal = match ratatui::try_init() {
         Ok(terminal) => terminal,
         Err(error) => {
@@ -101,20 +101,20 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         RenderOptions::new(std::num::NonZeroU16::new(size.width.max(1)).expect("non-zero"));
     options.background = images.background();
     options.cell_pixels = images.cell_pixels();
-    let language = notebook.source_language();
     let mut painter = ImagePainter {
-        language,
         images: &mut images,
     };
     let session = Session::open(
         notebook,
         &path,
+        base,
         size.width,
         size.height,
         options,
         &mut painter,
     );
-    let (mut driver, input) = Driver::new(session, Arc::new(LocalBackend::new(path)), images);
+    let backend = Arc::new(LocalBackend::new(file.clone()));
+    let (mut driver, input) = Driver::new(session, backend, images);
     watch_terminal(input.clone());
     watch_signals(input, signals);
     let end = runtime.block_on(run_loop(&mut terminal, &mut driver));
@@ -127,6 +127,15 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         // Dropping it would try again, and print the failure too.
         std::mem::forget(terminal);
     }
+    let code = leave(&runtime, &mut driver, end);
+    // However the loop ended, a save can be under way, whose thread ends with
+    // the program and would leave its file behind.
+    file.abandon();
+    code
+}
+
+/// Shut the kernel down after `end` ended the loop, and return the exit code.
+fn leave<B: Backend>(runtime: &Runtime, driver: &mut Driver<B>, end: Turn) -> ExitCode {
     let (interrupt, code) = match end {
         Turn::Quit { interrupt } => (interrupt, ExitCode::SUCCESS),
         // The signal thread has killed the kernels, so nothing is waited for.

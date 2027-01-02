@@ -3,7 +3,7 @@
 use europa_core::CellPixels;
 
 use crate::tests::common;
-use crate::viewer::{Effect, Input, Key};
+use crate::viewer::{Effect, Input, Key, Position};
 
 #[test]
 fn open_shows_only_visible_cells() {
@@ -642,6 +642,11 @@ fn the_keys_of_the_session_only_end_a_pending_g() {
         Key::Interrupt,
         Key::InterruptPrefix,
         Key::RestartPrefix,
+        Key::Save,
+        Key::SaveChord,
+        Key::Overwrite,
+        Key::Discard,
+        Key::Reload,
     ] {
         let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
         let _ = recorder.take_calls();
@@ -980,4 +985,96 @@ fn refresh_does_nothing_without_a_viewport_or_cells() {
         assert!(viewer.visible.is_empty(), "rows {rows}");
         assert_eq!(viewer.position, crate::viewer::Position { cell: 0, row: 0 });
     }
+}
+
+/// Quitting can lead to a question and back to the cells.
+#[test]
+fn quitting_parts_the_presses_of_gg() {
+    let notebook = common::large_notebook(10);
+    let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
+    go(&mut viewer, &mut recorder, Key::Bottom);
+    let before = viewer.position;
+    for key in [Key::GPrefix, Key::Quit, Key::GPrefix] {
+        let _ = crate::viewer::update(&mut viewer, Input::Key(key), &mut recorder);
+    }
+    assert_eq!(viewer.position, before);
+}
+
+/// Reopen `viewer` on the notebook of `recorder`.
+fn reopen(
+    viewer: &mut crate::viewer::Viewer,
+    recorder: &mut common::RecordingRenderer<'_>,
+    selected: usize,
+    position: Position,
+) {
+    let count = recorder.notebook.cells.len();
+    viewer.reopen(count, selected, position, recorder);
+}
+
+#[test]
+fn reopening_draws_only_the_cells_of_the_new_notebook_that_show() {
+    let (old, new) = (printed(&[1, 1, 1]), common::large_notebook(10));
+    let (mut viewer, _) = common::open(&old, 80, 40);
+    let mut recorder = recorder_of(&new);
+    let top = Position { cell: 4, row: 3 };
+    reopen(&mut viewer, &mut recorder, 5, top);
+    assert_eq!((viewer.selected, viewer.position), (5, top));
+    assert_eq!(recorder.take_calls(), visible(&viewer));
+    let (fresh, _) = common::open(&new, 80, 40);
+    assert_eq!(viewer.cell_count, fresh.cell_count);
+    assert_eq!((viewer.columns, viewer.rows), (fresh.columns, fresh.rows));
+    assert_eq!(viewer.file_name, fresh.file_name);
+}
+
+#[test]
+fn reopening_keeps_the_view_inside_the_notebook() {
+    let long = common::large_notebook(10);
+    let (mut viewer, _) = common::open(&long, 80, 40);
+    let short = printed(&[1, 60]);
+    let mut recorder = recorder_of(&short);
+    // The row is past the end of the cell.
+    let top = Position { cell: 0, row: 500 };
+    reopen(&mut viewer, &mut recorder, 0, top);
+    let height = viewer.visible[&0].cell.lines.len();
+    assert_eq!(
+        viewer.position,
+        Position {
+            cell: 0,
+            row: height - 1
+        }
+    );
+    // The cells from the last one down do not fill the view.
+    let long = printed(&[60, 1]);
+    let mut recorder = recorder_of(&long);
+    let top = Position { cell: 1, row: 0 };
+    reopen(&mut viewer, &mut recorder, 1, top);
+    let bottom = viewer.position;
+    go(&mut viewer, &mut recorder, Key::Bottom);
+    assert_eq!(viewer.position, bottom);
+}
+
+#[test]
+fn reopening_without_cells_or_a_viewport_can_be_undone() {
+    let (none, some) = (common::notebook(&[]), common::large_notebook(3));
+    let top = Position { cell: 2, row: 7 };
+    let start = Position { cell: 0, row: 0 };
+    let (mut viewer, _) = common::open(&some, 80, 40);
+    reopen(&mut viewer, &mut recorder_of(&none), 2, top);
+    assert_eq!((viewer.selected, viewer.position), (0, start));
+    assert!(viewer.visible.is_empty());
+    reopen(&mut viewer, &mut recorder_of(&some), 0, start);
+    assert_eq!(visible(&viewer), [0, 1]);
+
+    let (mut viewer, _) = common::open(&none, 80, 1);
+    let mut recorder = recorder_of(&some);
+    reopen(&mut viewer, &mut recorder, 2, top);
+    assert_eq!((viewer.selected, viewer.position.cell), (2, 2));
+    assert!(recorder.take_calls().is_empty());
+    let taller = Input::Resize {
+        columns: 80,
+        rows: 20,
+        cell_pixels: europa_core::CellPixels::DEFAULT,
+    };
+    let _ = crate::viewer::update(&mut viewer, taller, &mut recorder);
+    assert_eq!(visible(&viewer), [2]);
 }

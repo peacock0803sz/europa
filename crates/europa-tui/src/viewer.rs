@@ -45,6 +45,16 @@ pub(crate) enum Key {
     InterruptPrefix,
     /// Wait for the next key to decide on restarting, `0`.
     RestartPrefix,
+    /// Save the results, `s`.
+    Save,
+    /// Save the results, `Ctrl-S`. A question that offers `s` does not take it.
+    SaveChord,
+    /// Write over what another program changed, `o`, when asked.
+    Overwrite,
+    /// End without saving, `d`, when asked.
+    Discard,
+    /// Show what another program wrote, `l`, when asked.
+    Reload,
     /// Any other key.
     Other,
 }
@@ -70,7 +80,7 @@ pub(crate) enum Input {
 pub(crate) enum Effect {
     /// Keep going.
     None,
-    /// Quit with exit code 0.
+    /// Quit, which the session can ask about first.
     Quit,
 }
 
@@ -106,7 +116,7 @@ pub(crate) struct Viewer {
     /// Index of the selected cell, which stays 0 without cells.
     ///
     /// Smaller than `cell_count` when there is a cell. Only the movement keys
-    /// change it: redrawing cells and resizing never do.
+    /// and [`Viewer::reopen`] change it: redrawing cells and resizing never do.
     pub(crate) selected: usize,
     /// Rendered cells that are visible.
     ///
@@ -169,11 +179,53 @@ impl Viewer {
             self.visible.remove(index);
         }
         if redraw_top {
-            let rendered = renderer.render(top, &self.options);
-            let height = rendered.cell.lines.len();
-            self.visible.insert(top, rendered);
-            self.position.row = self.position.row.min(height.saturating_sub(1));
+            self.draw_top(renderer);
         }
+        self.fill_from_top(renderer);
+    }
+
+    /// Show another notebook of `cell_count` cells in place of this one, with
+    /// the cell `selected` selected and `position` at the top, rendering only
+    /// visible cells.
+    ///
+    /// The row stays inside the top cell, and the view moves up when the cells
+    /// from there do not fill it. Without cells, the selection and the position
+    /// are 0. The size, the file name and the options stay as they are.
+    pub(crate) fn reopen(
+        &mut self,
+        cell_count: usize,
+        selected: usize,
+        position: Position,
+        renderer: &mut dyn CellRenderer,
+    ) {
+        self.visible.clear();
+        self.cell_count = cell_count;
+        self.selected = selected.min(cell_count.saturating_sub(1));
+        self.position = Position {
+            cell: position.cell.min(cell_count.saturating_sub(1)),
+            row: position.row,
+        };
+        if self.can_move() {
+            self.draw_top(renderer);
+        } else {
+            // Nothing is drawn that tells how tall the cell is.
+            self.position.row = 0;
+        }
+        self.fill_from_top(renderer);
+    }
+
+    /// Draw the top cell, and keep the row inside it.
+    fn draw_top(&mut self, renderer: &mut dyn CellRenderer) {
+        let top = self.position.cell;
+        let rendered = renderer.render(top, &self.options);
+        let height = rendered.cell.lines.len();
+        self.visible.insert(top, rendered);
+        self.position.row = self.position.row.min(height.saturating_sub(1));
+    }
+
+    /// Draw what the view misses from the top line down, moving up when the
+    /// cells from there no longer fill it.
+    fn fill_from_top(&mut self, renderer: &mut dyn CellRenderer) {
         self.fill_visible(renderer);
         if needs_bottom(self) {
             self.position = self.bottom(renderer);
@@ -289,7 +341,6 @@ impl Viewer {
 /// Apply one input to the viewer without touching IO.
 pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRenderer) -> Effect {
     match input {
-        Input::Key(Key::Quit) => Effect::Quit,
         Input::Resize { .. } => {
             apply_resize(viewer, input, renderer);
             Effect::None
@@ -302,27 +353,33 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                         step_top(viewer, renderer);
                         return Effect::None;
                     }
-                    Key::Quit => return Effect::Quit,
                     _ => {
                         viewer.pending_g = false;
                     }
                 }
             }
             match key {
+                // The session can ask first and go on, so that a `g` before it
+                // must not count for one after it.
                 Key::Quit => Effect::Quit,
                 Key::GPrefix => {
                     viewer.pending_g = true;
                     Effect::None
                 }
                 // The session takes the keys that run and interrupt cells,
-                // restart the kernel and close messages; to the viewer they are
-                // like any other key.
+                // restart the kernel, save and close messages; to the viewer
+                // they are like any other key.
                 Key::Other
                 | Key::RunCell
                 | Key::RunAll
                 | Key::Interrupt
                 | Key::InterruptPrefix
                 | Key::RestartPrefix
+                | Key::Save
+                | Key::SaveChord
+                | Key::Overwrite
+                | Key::Discard
+                | Key::Reload
                 | Key::Close => {
                     viewer.pending_g = false;
                     Effect::None

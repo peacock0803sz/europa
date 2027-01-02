@@ -1,0 +1,12 @@
+---
+source: crates/europa-tui/src/tests/viewer_view.rs
+expression: "lines.join(\"\\n\")"
+---
+test.ipynb                                      unsaved  no kernel  cell 1  1/10
+test.ipynb                                 unsaved  finding python  cell 1  1/10
+test.ipynb                               unsaved  starting (.venv)  cell 1  1/10
+test.ipynb                                   unsaved  idle (.venv)  cell 1  1/10
+test.ipynb                         unsaved  busy (python3 on PATH)  cell 1  1/10
+test.ipynb                                   unsaved  dead (.venv)  cell 1  1/10
+test.ipynb                             unsaved  restarting (.venv)  cell 1  1/10
+test.ipynb                         unsaved  not responding (.venv)  cell 1  1/10

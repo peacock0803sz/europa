@@ -39,6 +39,9 @@ pub(crate) enum Event {
     Signal(i32),
     /// An effect ended, which counts only while `work` is the latest.
     Done { work: u64, msg: Msg },
+    /// Work on the notebook file ended, which counts only while `number` is the
+    /// latest.
+    File { number: u64, msg: Msg },
 }
 
 /// What the loop does after a turn.
@@ -160,7 +163,6 @@ impl<B: Backend> Driver<B> {
         let now = Instant::now();
         if self.dirty && self.pace.due(now) {
             let mut painter = ImagePainter {
-                language: self.session.notebook.source_language(),
                 images: &mut self.images,
             };
             self.session.settle(&mut painter);
@@ -221,7 +223,8 @@ impl<B: Backend> Driver<B> {
             Event::Terminal(_) => return None,
             // The result of work that was given up.
             Event::Done { work, .. } if work != self.runner.work() => return None,
-            Event::Done { msg, .. } => msg,
+            Event::File { number, .. } if number != self.runner.file() => return None,
+            Event::Done { msg, .. } | Event::File { msg, .. } => msg,
             Event::InputFailed(error) => return Some(Turn::InputLost(error.to_string())),
             Event::Signal(number) => return Some(Turn::Signal(number)),
         };
@@ -232,7 +235,6 @@ impl<B: Backend> Driver<B> {
     /// loop at once, leaving what has not been applied.
     fn apply(&mut self, msg: Msg) -> Option<Turn> {
         let mut painter = ImagePainter {
-            language: self.session.notebook.source_language(),
             images: &mut self.images,
         };
         let effects = session::update(&mut self.session, msg, &mut painter);
@@ -287,8 +289,6 @@ impl<B: Backend> Driver<B> {
 
 /// Draws cells for the terminal, keeping the pixels of their images.
 pub(crate) struct ImagePainter<'a> {
-    /// How code source is highlighted.
-    pub(crate) language: SourceLanguage,
     /// Renderer that keeps the decoded pixels.
     pub(crate) images: &'a mut ImageRenderer,
 }
@@ -298,13 +298,14 @@ impl CellPainter for ImagePainter<'_> {
         &mut self,
         index: usize,
         cell: &Cell,
+        language: SourceLanguage,
         state: CellExecState,
         options: &RenderOptions,
     ) -> RenderedCell {
         crate::cell_display::cell_display(
             cell,
             index + 1,
-            self.language,
+            language,
             state,
             options,
             &mut |source, image| {

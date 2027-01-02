@@ -17,7 +17,7 @@ Buffer {
         "                                                                                ",
         "                                                                                ",
         "                                                                                ",
-        "test.ipynb                                           busy (.venv)  cell 1  1-2/2",
+        "test.ipynb                                  unsaved  busy (.venv)  cell 1  1-2/2",
     ],
     styles: [
         x: 0, y: 0, fg: Reset, bg: Reset, modifier: BOLD | REVERSED,

@@ -14,6 +14,7 @@ use signal_hook::iterator::Signals;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::driver::{Driver, Event, Turn};
+use crate::notebook_file::NotebookFile;
 use crate::runner::LocalBackend;
 use crate::session::Session;
 use crate::tests::common;
@@ -51,8 +52,8 @@ fn open(dir: &Path, notebook: Notebook) -> (Driver<LocalBackend>, UnboundedSende
     let python = python().display().to_string();
     let config = dir.join("config.toml");
     std::fs::write(&config, format!("[kernel]\npython = '{python}'\n")).expect("write");
-    let backend = |notebook| LocalBackend {
-        notebook,
+    let backend = |file| LocalBackend {
+        file,
         config: Some(config),
     };
     let (driver, input, path) = drive(dir, notebook, backend);
@@ -63,21 +64,20 @@ fn open(dir: &Path, notebook: Notebook) -> (Driver<LocalBackend>, UnboundedSende
 }
 
 /// Write `notebook` as `live.ipynb` in `dir`, and open it in a driver that runs
-/// it with the backend that `backend` makes of that path.
+/// it with the backend that `backend` makes of that file.
 fn drive(
     dir: &Path,
     notebook: Notebook,
-    backend: impl FnOnce(PathBuf) -> LocalBackend,
+    backend: impl FnOnce(NotebookFile) -> LocalBackend,
 ) -> (Driver<LocalBackend>, UnboundedSender<Event>, PathBuf) {
     let path = dir.join("live.ipynb");
     std::fs::write(&path, europa_core::serialize(&notebook)).expect("write");
-    let mut painter = common::TestPainter {
-        language: notebook.source_language(),
-        calls: Vec::new(),
-    };
+    let file = NotebookFile::new(path.clone());
+    let (_, base) = file.read().expect("reads");
+    let mut painter = common::TestPainter::default();
     let options = RenderOptions::new(80.try_into().expect("non-zero"));
-    let session = Session::open(notebook, &path, 80, 24, options, &mut painter);
-    let backend = Arc::new(backend(path.clone()));
+    let session = Session::open(notebook, &path, base, 80, 24, options, &mut painter);
+    let backend = Arc::new(backend(file));
     let (driver, input) = Driver::new(session, backend, common::halfblocks());
     (driver, input, path)
 }
@@ -242,6 +242,41 @@ async fn real_kernel_interrupts_and_restarts() {
     assert_eq!(printed(driver.session(), 1), ["start\n"]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Python with ipykernel"]
+async fn real_kernel_results_survive_a_save() {
+    let dir = case_dir("real-save");
+    let notebook = common::notebook(&[
+        common::code_cell("x = 42\nx", None, &[]),
+        common::code_cell("print(x + 1)", None, &[]),
+    ]);
+    let (mut driver, input, path) = open(&dir, notebook);
+    let before = contents(&dir, &path);
+    until(&mut driver, |session| {
+        stage(session, 1) == (CellExecState::Done, Some(2))
+            && printed(session, 1) == ["43\n"]
+            && session.exec.running().is_none()
+    })
+    .await;
+    assert_eq!(contents(&dir, &path), before, "written without a save");
+
+    press(&input, 's');
+    until(&mut driver, |session| !session.screen().unsaved).await;
+    let (names, bytes, _) = contents(&dir, &path);
+    assert_eq!(names, before.0);
+    let shown = europa_core::serialize(&driver.session().notebook);
+    assert_eq!(String::from_utf8(bytes).expect("text"), shown);
+    let (read, _) = NotebookFile::new(path).read().expect("reads");
+    assert_eq!(europa_core::serialize(&read), shown);
+    for (index, outputs) in [(0, 1), (1, 1)] {
+        let Cell::Code(cell) = &read.cells[index] else {
+            panic!("no code cell");
+        };
+        assert_eq!(cell.outputs.len(), outputs, "{index}");
+        assert_eq!(cell.execution_count, Some(index as i64 + 1));
+    }
+}
+
 /// Set for the child of [`real_kernel_is_gone_after_a_panic`], to the place
 /// it panics at.
 const PANIC_PROBE: &str = "EUROPA_TUI_PANIC_PROBE";
@@ -254,7 +289,7 @@ async fn panic_probe() {
     let Some(place) = std::env::var_os(PANIC_PROBE) else {
         return;
     };
-    crate::panic_hook::install();
+    crate::panic_hook::install(|| {});
     let launch = KernelLaunch::new(python(), "python3");
     let (kernel, _) = LocalKernel::spawn(launch).await.expect("starts");
     let kernel = Box::leak(Box::new(kernel));
@@ -293,7 +328,7 @@ async fn ending_probe() {
     };
     let case = case.into_string().expect("a case");
     let (state, end) = case.split_once(' ').expect("a state and an end");
-    crate::panic_hook::install();
+    crate::panic_hook::install(|| {});
     let (mut driver, input) = reach(&std::env::temp_dir(), state).await;
     match end {
         "quit" => {
@@ -519,4 +554,76 @@ fn real_kernel_is_gone_after_a_panic() {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Python with ipykernel"]
+async fn real_kernel_quitting_without_saving_leaves_the_file() {
+    let dir = case_dir("real-discard");
+    let notebook = common::notebook(&[
+        common::code_cell("print(1)", None, &[]),
+        common::code_cell("print(2)", None, &[]),
+    ]);
+    let (mut driver, input, path) = open(&dir, notebook);
+    let before = contents(&dir, &path);
+    until(&mut driver, |session| {
+        stage(session, 1).0 == CellExecState::Done && session.screen().unsaved
+    })
+    .await;
+    press(&input, 'q');
+    until(&mut driver, |session| session.question.is_some()).await;
+    press(&input, 'd');
+    let quits = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match driver.turn().await {
+                Turn::Draw => driver.drew(tokio::time::Instant::now()),
+                Turn::Wait => {}
+                end => break end,
+            }
+        }
+    });
+    let quit = Turn::Quit { interrupt: false };
+    assert_eq!(quits.await.expect("in time"), quit);
+    assert_eq!(driver.stop(false).await, None);
+    assert_eq!(contents(&dir, &path), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Python with ipykernel"]
+async fn real_kernel_variables_outlive_a_reload() {
+    let dir = case_dir("real-reload");
+    let notebook = common::notebook(&[
+        common::code_cell("x = 42", None, &[]),
+        common::code_cell("print(x)", None, &[]),
+    ]);
+    let (mut driver, input, path) = open(&dir, notebook);
+    until(&mut driver, |session| printed(session, 1) == ["42\n"]).await;
+    until(&mut driver, |session| session.exec.running().is_none()).await;
+    press(&input, 's');
+    until(&mut driver, |session| !session.screen().unsaved).await;
+    press(&input, 'r');
+    until(&mut driver, |session| {
+        stage(session, 1) == (CellExecState::Done, Some(3)) && session.screen().unsaved
+    })
+    .await;
+
+    // Another program changes the source meanwhile.
+    let text = std::fs::read_to_string(&path).expect("reads");
+    let edited = text.replace("print(x)", "print(x + 1)");
+    assert_ne!(edited, text);
+    std::fs::write(&path, &edited).expect("writes");
+    press(&input, 's');
+    until(&mut driver, |session| session.question.is_some()).await;
+    press(&input, 'l');
+    until(&mut driver, |session| session.question.is_none()).await;
+    assert_eq!(std::fs::read_to_string(&path).expect("reads"), edited);
+    assert!(!driver.session().screen().unsaved);
+
+    press(&input, 'r');
+    until(&mut driver, |session| {
+        let kernel = session.screen().kernel;
+        assert!(matches!(kernel, "idle" | "busy"), "{kernel}");
+        printed(session, 1) == ["43\n"]
+    })
+    .await;
 }

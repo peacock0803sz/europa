@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::driver::{Driver, Event, Turn};
+use crate::notebook_file::{Baseline, NotebookFile, ReadError, SaveError};
 use crate::runner::Backend;
 use crate::session::FindError;
 use crate::tests::common;
@@ -72,6 +73,17 @@ pub(crate) struct ScriptedBackend {
     pub(crate) find_gate: Option<Arc<Semaphore>>,
     /// Held before each start result.
     pub(crate) start_gate: Option<Arc<Semaphore>>,
+    /// Results of the checks and saves to come.
+    saves: Mutex<VecDeque<Result<Baseline, SaveError>>>,
+    /// Held before each of them until the test sends a value, as a disk that
+    /// does not answer would.
+    pub(crate) save_gate: Option<Mutex<mpsc::Receiver<()>>>,
+    /// Results of the reads to come.
+    reads: Mutex<VecDeque<Result<(Notebook, Baseline), ReadError>>>,
+    /// Held before each of them until the test sends a value.
+    pub(crate) read_gate: Option<Mutex<mpsc::Receiver<()>>>,
+    /// A file to check, save and read in place of the scripted results.
+    pub(crate) file: Option<NotebookFile>,
 }
 
 impl ScriptedBackend {
@@ -83,6 +95,11 @@ impl ScriptedBackend {
             starts: Mutex::default(),
             find_gate: None,
             start_gate: None,
+            saves: Mutex::default(),
+            save_gate: None,
+            reads: Mutex::default(),
+            read_gate: None,
+            file: None,
         }
     }
 
@@ -96,6 +113,31 @@ impl ScriptedBackend {
     pub(crate) fn starts(self, result: Result<ScriptedKernel, SpawnError>) -> Self {
         self.starts.lock().expect("starts").push_back(result);
         self
+    }
+
+    /// Add the result of the next check or save.
+    pub(crate) fn saves(self, result: Result<Baseline, SaveError>) -> Self {
+        self.saves.lock().expect("saves").push_back(result);
+        self
+    }
+
+    /// Add the result of the next read.
+    pub(crate) fn reads(self, result: Result<(Notebook, Baseline), ReadError>) -> Self {
+        self.reads.lock().expect("reads").push_back(result);
+        self
+    }
+
+    /// The result of the next check or save.
+    fn next_save(&self) -> Result<Baseline, SaveError> {
+        let next = self.saves.lock().expect("saves").pop_front();
+        next.expect("a scripted save")
+    }
+}
+
+/// Wait for a value from the test, or for its end to be dropped.
+fn wait(gate: &Option<Mutex<mpsc::Receiver<()>>>) {
+    if let Some(gate) = gate {
+        let _ = gate.lock().expect("gate").recv();
     }
 }
 
@@ -126,6 +168,39 @@ impl Backend for ScriptedBackend {
         note.done = true;
         let next = self.starts.lock().expect("starts").pop_front();
         next.expect("a scripted start")
+    }
+
+    fn check(&self, base: &Baseline) -> Result<Baseline, SaveError> {
+        record(&self.log, "check");
+        wait(&self.save_gate);
+        match &self.file {
+            Some(file) => file.check(base),
+            None => self.next_save(),
+        }
+    }
+
+    fn save(
+        &self,
+        notebook: &Notebook,
+        base: &Baseline,
+        overwrite: bool,
+    ) -> Result<Baseline, SaveError> {
+        record(&self.log, "save");
+        wait(&self.save_gate);
+        match &self.file {
+            Some(file) => file.save(notebook, base, overwrite),
+            None => self.next_save(),
+        }
+    }
+
+    fn read(&self) -> Result<(Notebook, Baseline), ReadError> {
+        record(&self.log, "read");
+        wait(&self.read_gate);
+        if let Some(file) = &self.file {
+            return file.read();
+        }
+        let next = self.reads.lock().expect("reads").pop_front();
+        next.expect("a scripted read")
     }
 }
 
@@ -266,7 +341,18 @@ pub(crate) fn driver(
     notebook: Notebook,
     backend: Arc<ScriptedBackend>,
 ) -> (Driver<ScriptedBackend>, UnboundedSender<Event>) {
-    let (session, _) = common::session(notebook, 80, 24);
+    driver_from(notebook, common::base(), backend)
+}
+
+/// A driver for `notebook`, read when its file was `base`, on a terminal of 80
+/// by 24 lines.
+pub(crate) fn driver_from(
+    notebook: Notebook,
+    base: Baseline,
+    backend: Arc<ScriptedBackend>,
+) -> (Driver<ScriptedBackend>, UnboundedSender<Event>) {
+    let (mut session, _) = common::session(notebook, 80, 24);
+    session.base = base;
     Driver::new(session, backend, common::halfblocks())
 }
 

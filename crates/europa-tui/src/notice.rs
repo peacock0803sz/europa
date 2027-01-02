@@ -1,4 +1,6 @@
-//! The one line notices of the session: their words, and when each goes.
+//! The one line notices of the session: their words, and when each goes. The
+//! words of its questions are here too, which take the same line and stay until
+//! they are answered.
 
 /// What a notice is about, which says when it goes away by itself. Every notice
 /// goes at the next key.
@@ -14,6 +16,8 @@ pub(crate) enum NoticeKind {
     Start,
     /// The kernel does not answer.
     Silent,
+    /// The notebook is being saved.
+    Save,
 }
 
 /// One line to tell the user.
@@ -23,8 +27,8 @@ pub(crate) struct Notice {
     pub(crate) text: String,
     /// What it is about.
     pub(crate) kind: NoticeKind,
-    /// Queued cells that an interrupt cancelled, which the notices that take
-    /// its place keep telling until the next key.
+    /// Queued cells that an interrupt or a failure cancelled, which the notices
+    /// that take its place keep telling until the next key.
     pub(crate) cancelled: usize,
 }
 
@@ -60,8 +64,34 @@ pub(crate) const STILL_STARTING: &str = "The kernel is still starting. Ctrl-C st
 pub(crate) const STOPPED: &str = "Stopped starting the kernel.";
 /// A restart ended.
 pub(crate) const RESTARTED: &str = "The kernel restarted, and its variables are gone.";
+/// A save ended.
+pub(crate) const SAVED: &str = "Saved.";
+/// A save was asked for with every result in the file.
+pub(crate) const NOTHING_TO_SAVE: &str = "No changes to save.";
+/// A save was asked for during another one.
+pub(crate) const STILL_SAVING: &str = "Still saving.";
+/// The program ends after a save.
+pub(crate) const QUITTING: &str = "Quitting once the save ends. Press q to choose again.";
+/// The file was read again.
+pub(crate) const RELOADED: &str = "Reloaded the file.";
 
-/// The words for `count` cells that an interrupt took off the queue.
+/// The question when another program changed the file that is to be written.
+pub(crate) const CHANGED: &str = "Changed on disk: o overwrite, l reload, Esc cancel";
+/// The same with results that reading the file would lose.
+pub(crate) const CHANGED_UNSAVED: &str =
+    "Changed on disk: o overwrite, l reload (drops unsaved results), Esc cancel";
+/// The same after reading it was refused, for as long as cells run.
+pub(crate) const REFUSED: &str =
+    "No reload while cells run: wait or press Ctrl-C. o overwrite, Esc cancel";
+/// The same while the file is read.
+pub(crate) const READING: &str = "Reading the file. Esc cancel";
+/// The question when that file is gone.
+pub(crate) const GONE: &str = "The file is gone: o write it again, Esc cancel";
+/// The question when ending would lose results.
+pub(crate) const UNSAVED_RESULTS: &str =
+    "Unsaved results: s save and quit, d discard and quit, Esc go back";
+
+/// The words for `count` cells that were taken off the queue.
 pub(crate) fn not_run(count: usize) -> String {
     format!("{count} queued cell(s) not run.")
 }

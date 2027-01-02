@@ -1,0 +1,10 @@
+---
+source: crates/europa-tui/src/tests/viewer_view.rs
+expression: "lines.join(\"\\n\")"
+---
+? Changed on disk: o overwrite, l reload, Esc cancel                            
+? Changed on disk: o overwrite, l reload (drops unsaved results), Esc cancel    
+? No reload while cells run: wait or press Ctrl-C. o overwrite, Esc cancel      
+? Reading the file. Esc cancel                                                  
+? The file is gone: o write it again, Esc cancel                                
+? Unsaved results: s save and quit, d discard and quit, Esc go back

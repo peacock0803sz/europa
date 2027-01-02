@@ -1,8 +1,9 @@
 //! Performing effects, without Python.
 
 use std::os::unix::fs::PermissionsExt;
-use std::sync::Arc;
-use std::time::Duration;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use europa_core::{
     Discovery, DiscoveryError, IopubMsg, KernelError, KernelEvent, KernelLaunch, MsgId,
@@ -12,8 +13,10 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::sync::Semaphore;
 
 use crate::driver::Event;
+use crate::notebook_file::{Baseline, NotebookFile, SaveError};
 use crate::runner::{Backend, LocalBackend, Runner};
 use crate::session::{Effect, FindError, Msg, Timer};
+use crate::tests::common;
 use crate::tests::scripted::{
     case_dir, entries, gate, reached, Log, ScriptedBackend, ScriptedKernel,
 };
@@ -24,7 +27,7 @@ async fn every_search_reads_the_configuration_again() {
     let config = dir.join("config.toml");
     std::fs::write(&config, "[kernel").expect("write");
     let backend = LocalBackend {
-        notebook: dir.join("nb.ipynb"),
+        file: NotebookFile::new(dir.join("nb.ipynb")),
         config: Some(config.clone()),
     };
     let Err(FindError::Config(error)) = backend.find().await else {
@@ -55,7 +58,7 @@ async fn a_search_starts_at_the_notebook() {
     let executable = std::fs::Permissions::from_mode(0o755);
     std::fs::set_permissions(&python, executable).expect("chmod");
     let backend = LocalBackend {
-        notebook: dir.join("nb.ipynb"),
+        file: NotebookFile::new(dir.join("nb.ipynb")),
         config: None,
     };
     let mut found = backend.find().await;
@@ -668,4 +671,177 @@ async fn stopping_lets_a_send_go_out_before_the_interrupt() {
             "kernel dropped"
         ]
     );
+}
+
+/// The notebook file as a save leaves it.
+fn written() -> Baseline {
+    Baseline::of(b"written", SystemTime::UNIX_EPOCH)
+}
+
+fn save() -> Effect {
+    Effect::Save {
+        notebook: common::notebook(&[]),
+        base: common::base(),
+        overwrite: false,
+    }
+}
+
+/// The next result about the notebook file, with its number.
+async fn filed(events: &mut UnboundedReceiver<Event>) -> (u64, Result<Baseline, SaveError>) {
+    match next(events).await {
+        Event::File {
+            number,
+            msg: Msg::Saved(result),
+        } => (number, result),
+        event => panic!("{event:?}"),
+    }
+}
+
+#[tokio::test]
+async fn work_on_the_file_reports_back_whatever_becomes_of_the_kernel() {
+    let log = Log::default();
+    let (kernel, _) = ScriptedKernel::new(&log, vec![]);
+    kernel.restarts.lock().expect("restarts").push_back(Ok(()));
+    let (open, held) = std::sync::mpsc::channel();
+    let mut backend = ScriptedBackend::new(&log)
+        .starts(Ok(kernel))
+        .saves(Ok(written()))
+        .saves(Err(SaveError::Gone));
+    backend.save_gate = Some(Mutex::new(held));
+    let (mut runner, mut events, _kernel_events) = runner(backend);
+
+    runner.run(save());
+    runner.run(Effect::Start(launch()));
+    assert!(matches!(done(&mut events).await, Msg::Started(Ok(()))));
+    runner.run(Effect::Restart { interrupt: false });
+    runner.run(Effect::Cancel);
+    open.send(()).expect("held");
+    assert_eq!(filed(&mut events).await, (1, Ok(written())));
+    assert_eq!(runner.file(), 1);
+
+    runner.run(Effect::Check {
+        base: common::base(),
+    });
+    open.send(()).expect("held");
+    assert_eq!(filed(&mut events).await, (2, Err(SaveError::Gone)));
+    assert_eq!(runner.file(), 2);
+    assert!(events.try_recv().is_err(), "each reports once");
+}
+
+#[tokio::test]
+async fn stopping_does_not_wait_for_a_save() {
+    let log = Log::default();
+    let (_open, held) = std::sync::mpsc::channel();
+    let mut backend = ScriptedBackend::new(&log);
+    backend.save_gate = Some(Mutex::new(held));
+    let (mut runner, _events, _kernel_events) = runner(backend);
+    runner.run(save());
+    reached(&log, "save").await;
+    stop(&mut runner, false).await;
+}
+
+#[tokio::test]
+async fn reading_the_file_again_reports_back_once() {
+    let log = Log::default();
+    let read = (common::notebook(&[]), written());
+    let (mut runner, mut events, _kernel_events) =
+        runner(ScriptedBackend::new(&log).reads(Ok(read.clone())));
+    runner.run(Effect::Reload);
+    let Event::File {
+        number: 1,
+        msg: Msg::Reloaded(result),
+    } = next(&mut events).await
+    else {
+        panic!("no result of the read");
+    };
+    assert_eq!(result, Ok(read));
+    assert!(events.try_recv().is_err(), "reports once");
+}
+
+/// A blocking task of the runtime would hold it, and Europa with it, until the
+/// disk answers.
+#[test]
+fn a_save_that_hangs_does_not_hold_the_runtime() {
+    let (_open, held) = std::sync::mpsc::channel();
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        runtime.block_on(async {
+            let log = Log::default();
+            let mut backend = ScriptedBackend::new(&log).saves(Ok(written()));
+            backend.save_gate = Some(Mutex::new(held));
+            let (mut runner, _events, _kernel_events) = runner(backend);
+            runner.run(save());
+            reached(&log, "save").await;
+        });
+        drop(runtime);
+        let _ = done.send(());
+    });
+    let ended = ended.recv_timeout(Duration::from_secs(5));
+    assert!(ended.is_ok(), "the runtime waits for the save");
+}
+
+/// Set for the child of the test below.
+const PROBE: &str = "EUROPA_TUI_RUNNER_PROBE";
+
+/// The child: save where no more threads can be made. It does nothing without
+/// its variable.
+#[tokio::test]
+async fn saving_child() {
+    if std::env::var_os(PROBE).is_none() {
+        return;
+    }
+    // The limit stops nothing for root, and on macOS only processes.
+    if std::thread::Builder::new().spawn(|| {}).is_ok() {
+        return;
+    }
+    let backend = ScriptedBackend::new(&Log::default()).saves(Ok(written()));
+    let (mut runner, mut events, _kernel_events) = runner(backend);
+    runner.run(save());
+    assert_eq!(filed(&mut events).await, (1, Ok(written())));
+}
+
+/// The cells share the limit of processes with Europa, and can use it up.
+#[test]
+fn a_save_does_without_another_thread() {
+    // The option for it is not the same in every `sh`.
+    let limited = r#"ulimit -u 1 2>/dev/null || ulimit -p 1; exec "$0" "$@""#;
+    let child = Command::new("sh")
+        .args(["-c", limited])
+        .arg(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", "tests::runner::saving_child"])
+        .arg("--test-threads=1")
+        .env(PROBE, "")
+        .output()
+        .expect("runs the probe");
+    let told = String::from_utf8_lossy(&child.stdout);
+    // Without a test of that name it would succeed too.
+    assert!(told.contains("1 passed"), "{told}");
+}
+
+/// The application puts this between the session and the file, where the other
+/// tests have a script.
+#[test]
+fn the_local_backend_overwrites_only_when_asked_to() {
+    let path = case_dir("local-backend").join("nb.ipynb");
+    let holding = |source: &str| {
+        let cells = [common::code_cell(source, None, &[])];
+        europa_core::serialize(&common::notebook(&cells))
+    };
+    let held = || std::fs::read_to_string(&path).expect("reads");
+    std::fs::write(&path, holding("a")).expect("writes");
+    let backend = LocalBackend {
+        file: NotebookFile::new(path.clone()),
+        config: None,
+    };
+    let (notebook, base) = backend.read().expect("reads");
+    assert_eq!(backend.check(&base), Ok(base.clone()));
+
+    std::fs::write(&path, holding("edited")).expect("writes");
+    assert_eq!(backend.check(&base), Err(SaveError::Changed));
+    let refused = backend.save(&notebook, &base, false);
+    assert_eq!(refused, Err(SaveError::Changed));
+    assert_eq!(held(), holding("edited"));
+    backend.save(&notebook, &base, true).expect("overwrites");
+    assert_eq!(held(), holding("a"));
 }

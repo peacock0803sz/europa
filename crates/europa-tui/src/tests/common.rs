@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use europa_core::{
     Cell, CellExecState, CellPixels, Discovery, ImageSlot, IopubMsg, KernelEvent, KernelStatus,
@@ -22,7 +23,8 @@ use ratatui_image::sliced::SlicedProtocol;
 
 use crate::image_protocol::ColorDepth;
 use crate::image_view::{Encoder, ImageRenderer, RatatuiEncoder};
-use crate::session::{self, CellPainter, Effect, Msg, Phase, Session};
+use crate::notebook_file::Baseline;
+use crate::session::{self, CellPainter, Effect, Msg, Phase, Question, Session, Then, Work};
 use crate::viewer_view::Screen;
 
 /// A PNG whose color follows from the coordinates.
@@ -465,7 +467,9 @@ pub(crate) fn screen<'a>(viewer: &'a crate::viewer::Viewer, notebook: &'a Notebo
         notebook,
         kernel: "no kernel",
         source: None,
+        unsaved: false,
         notice: None,
+        question: None,
         message: None,
     }
 }
@@ -535,9 +539,10 @@ pub(crate) fn key_with(
 }
 
 /// Draws cells as the application does, recording which ones it drew.
+#[derive(Default)]
 pub(crate) struct TestPainter {
-    /// How code source is highlighted.
-    pub(crate) language: SourceLanguage,
+    /// How the source of the cell drawn last was highlighted.
+    pub(crate) language: Option<SourceLanguage>,
     /// Indices drawn so far.
     pub(crate) calls: Vec<usize>,
 }
@@ -547,18 +552,13 @@ impl CellPainter for TestPainter {
         &mut self,
         index: usize,
         cell: &Cell,
+        language: SourceLanguage,
         state: CellExecState,
         options: &RenderOptions,
     ) -> RenderedCell {
         self.calls.push(index);
-        crate::cell_display::cell_display(
-            cell,
-            index + 1,
-            self.language,
-            state,
-            options,
-            &mut |_, _| {},
-        )
+        self.language = Some(language);
+        crate::cell_display::cell_display(cell, index + 1, language, state, options, &mut |_, _| {})
     }
 }
 
@@ -569,16 +569,19 @@ impl TestPainter {
     }
 }
 
+/// The notebook file as it was opened, for sessions without one.
+pub(crate) fn base() -> Baseline {
+    Baseline::of(b"as it was opened", SystemTime::UNIX_EPOCH)
+}
+
 /// Open `notebook` as the session of `/proj/nb/test.ipynb`.
 pub(crate) fn session(notebook: Notebook, columns: u16, rows: u16) -> (Session, TestPainter) {
-    let mut painter = TestPainter {
-        language: notebook.source_language(),
-        calls: Vec::new(),
-    };
+    let mut painter = TestPainter::default();
     let width = NonZeroU16::new(columns.max(1)).expect("non-zero");
     let session = Session::open(
         notebook,
         Path::new("/proj/nb/test.ipynb"),
+        base(),
         columns,
         rows,
         RenderOptions::new(width),
@@ -601,7 +604,23 @@ pub(crate) fn assert_invariants(session: &Session) {
     let sending = session.sending;
     let runs = session.exec.running().is_some();
     let ready = phase == Phase::Ready && runs;
+    let unsaved = session.exec.is_dirty();
     for (name, holds) in [
+        (
+            "question",
+            match (session.question, session.work) {
+                (None, work) => work != Some(Work::Reload),
+                (Some(Question::Conflict { .. }), None) => true,
+                (Some(Question::Quit), Some(Work::Reload)) => false,
+                (Some(Question::Conflict { gone, .. }), Some(work)) => {
+                    work == Work::Reload && !gone && !runs
+                }
+                (Some(Question::Quit), None) => unsaved,
+                (Some(Question::Quit), Some(Work::Save { writes, then })) => {
+                    then == Then::QuitIfClean && (writes || unsaved)
+                }
+            },
+        ),
         (
             "python",
             session.python.is_some() || matches!(phase, Phase::Off | Phase::Finding),

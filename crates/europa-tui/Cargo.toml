@@ -17,9 +17,12 @@ europa-kernel = { path = "../europa-kernel" }
 europa-lsp = { path = "../europa-lsp" }
 europa-render = { path = "../europa-render" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+libc = "0.2.191"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
+sha2 = "0.11"
 signal-hook = "0.3.18"
+tempfile = "3.27.0"
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "time", "macros"] }
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 

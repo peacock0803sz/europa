@@ -202,3 +202,18 @@ fn cancelling_the_queue_keeps_the_running_cell() {
     ];
     insta::assert_snapshot!("exec-cancel-queue", trace(&events));
 }
+
+#[test]
+fn a_change_after_the_copy_outlives_the_save() {
+    let events = vec![
+        enqueue("c1"),
+        sent("c1", "m1"),
+        output("m1"),
+        ExecEvent::SaveStarted,
+        output("m1"),
+        ExecEvent::Saved,
+        ExecEvent::SaveStarted,
+        ExecEvent::Saved,
+    ];
+    insta::assert_snapshot!("exec-save-started", trace(&events));
+}

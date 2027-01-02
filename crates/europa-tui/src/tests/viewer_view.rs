@@ -12,9 +12,12 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 
 use crate::message::Message;
+use crate::notebook_file::SaveError;
+use crate::notice;
 use crate::session::{Msg, Timer};
 use crate::tests::common::{self, halfblocks, rows_of, update};
 use crate::tests::scripted;
+use crate::viewer::Key;
 use crate::viewer_view::Screen;
 
 fn opts_40_12() -> (u16, u16) {
@@ -599,8 +602,8 @@ fn a_wide_file_name_leaves_the_range_whole() {
     );
 }
 
-#[test]
-fn status_phases_snapshot() {
+/// The status line for every state of the kernel.
+fn status_phases(unsaved: bool) -> Vec<String> {
     let notebook = common::large_notebook(10);
     let (viewer, _) = common::open(&notebook, 80, 12);
     let phases: [(&str, Option<PythonSource>); 8] = [
@@ -613,22 +616,56 @@ fn status_phases_snapshot() {
         ("restarting", Some(PythonSource::DotVenv)),
         ("not responding", Some(PythonSource::DotVenv)),
     ];
-    let lines: Vec<String> = phases
+    phases
         .iter()
         .map(|(kernel, source)| {
             status_line(&Screen {
                 kernel,
                 source: source.as_ref(),
+                unsaved,
                 ..common::screen(&viewer, &notebook)
             })
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn status_phases_snapshot() {
+    let lines = status_phases(false);
     assert!(
         lines[4].contains("busy (python3 on PATH)  cell 1  1/10"),
         "{}",
         lines[4]
     );
     insta::assert_snapshot!("status_phases", lines.join("\n"));
+}
+
+#[test]
+fn status_unsaved_snapshot() {
+    let lines = status_phases(true);
+    for (line, saved) in lines.iter().zip(status_phases(false)) {
+        let right = saved.trim_start_matches("test.ipynb").trim_start();
+        let told = format!("  unsaved  {right}");
+        assert!(line.ends_with(&told), "{line:?}");
+    }
+    insta::assert_snapshot!("status_unsaved", lines.join("\n"));
+}
+
+#[test]
+fn status_unsaved_narrow_snapshot() {
+    let notebook = common::large_notebook(100);
+    let (viewer, _) = common::open(&notebook, 30, 12);
+    let source = PythonSource::PathPython3;
+    let line = status_line(&Screen {
+        kernel: "not responding",
+        source: Some(&source),
+        unsaved: true,
+        ..common::screen(&viewer, &notebook)
+    });
+    assert!(line.starts_with("unsaved  not responding"), "{line:?}");
+    assert!(!line.contains("test"), "{line:?}");
+    assert!(!line.contains("python3"), "{line:?}");
+    insta::assert_snapshot!("status_unsaved_narrow", line);
 }
 
 #[test]
@@ -1089,4 +1126,113 @@ fn placements_are_the_cells_that_images_are_drawn_in() {
             &mut recorder,
         );
     }
+}
+
+/// The questions in the order a user can meet them.
+const QUESTIONS: [&str; 6] = [
+    notice::CHANGED,
+    notice::CHANGED_UNSAVED,
+    notice::REFUSED,
+    notice::READING,
+    notice::GONE,
+    notice::UNSAVED_RESULTS,
+];
+
+#[test]
+fn questions_snapshot() {
+    let notebook = common::large_notebook(1);
+    let (viewer, _) = common::open(&notebook, 80, 12);
+    let lines: Vec<String> = QUESTIONS
+        .iter()
+        .map(|question| {
+            let screen = Screen {
+                question: Some(question),
+                ..common::screen(&viewer, &notebook)
+            };
+            let mut rows = rows_of(&screen);
+            // Nothing of it is cut off.
+            assert_eq!(rows[10].trim_end(), format!("? {question}"));
+            rows.remove(10)
+        })
+        .collect();
+    insta::assert_snapshot!("questions", lines.join("\n"));
+}
+
+#[test]
+fn question_snapshots() {
+    let changed = Msg::Saved(Err(SaveError::Changed));
+    let gone = Msg::Saved(Err(SaveError::Gone));
+    for (name, last) in [
+        ("question_changed", [Msg::Key(Key::Save), changed]),
+        ("question_gone", [Msg::Key(Key::Save), gone]),
+        ("question_quit", [Msg::Key(Key::Quit), Msg::Key(Key::Quit)]),
+    ] {
+        let notebook = common::notebook(&[common::code_cell("x = 1", None, &[])]);
+        let (mut session, mut painter) = common::session(notebook, 80, 12);
+        let _ = common::until_execute(&mut session, &mut painter);
+        let ran = [
+            common::sent("m1"),
+            common::kernel_stream("m1", "1\n"),
+            common::reply("m1", ReplyStatus::Ok),
+        ];
+        for msg in ran.into_iter().chain(last) {
+            let _ = update(&mut session, msg, &mut painter);
+        }
+        session.settle(&mut painter);
+        insta::assert_snapshot!(name, common::session_frame(&session));
+    }
+}
+
+#[test]
+fn a_question_hides_a_notice_and_a_message_hides_both() {
+    let notebook = common::large_notebook(1);
+    let (viewer, _) = common::open(&notebook, 80, 12);
+    let message = long_message(80, 12);
+    let asked = Screen {
+        notice: Some("a notice"),
+        question: Some("a question"),
+        ..common::screen(&viewer, &notebook)
+    };
+    let rows = rows_of(&asked);
+    assert_eq!(rows[10].trim_end(), "? a question");
+    assert!(!rows.iter().any(|row| row.contains("a notice")), "{rows:?}");
+    let rows = rows_of(&Screen {
+        message: Some(&message),
+        ..asked
+    });
+    assert!(
+        !rows.iter().any(|row| row.contains("a question")),
+        "{rows:?}"
+    );
+}
+
+/// Keys do nothing else while a question waits, which has to be seen.
+#[test]
+fn a_question_takes_the_only_row_of_a_terminal() {
+    let notebook = common::large_notebook(1);
+    let (viewer, _) = common::open(&notebook, 80, 1);
+    let message = long_message(80, 1);
+    let asked = Screen {
+        question: Some("a question"),
+        ..common::screen(&viewer, &notebook)
+    };
+    assert_eq!(rows_of(&asked)[0].trim_end(), "? a question");
+    let told = Screen {
+        message: Some(&message),
+        ..asked
+    };
+    assert!(rows_of(&told)[0].starts_with("q close"));
+}
+
+/// It names the key that leads back, which must not be cut off.
+#[test]
+fn the_notice_of_quitting_fits_80_columns() {
+    let notebook = common::large_notebook(1);
+    let (viewer, _) = common::open(&notebook, 80, 12);
+    let screen = Screen {
+        notice: Some(notice::QUITTING),
+        ..common::screen(&viewer, &notebook)
+    };
+    let shown = format!("! {}", notice::QUITTING);
+    assert_eq!(rows_of(&screen)[10].trim_end(), shown);
 }
