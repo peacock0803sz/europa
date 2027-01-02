@@ -51,6 +51,8 @@ pub(crate) enum Key {
     SaveChord,
     /// Write over what another program changed, `o`, when asked.
     Overwrite,
+    /// End without saving, `d`, when asked.
+    Discard,
     /// Any other key.
     Other,
 }
@@ -295,7 +297,6 @@ impl Viewer {
 /// Apply one input to the viewer without touching IO.
 pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellRenderer) -> Effect {
     match input {
-        Input::Key(Key::Quit) => Effect::Quit,
         Input::Resize { .. } => {
             apply_resize(viewer, input, renderer);
             Effect::None
@@ -308,13 +309,14 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                         step_top(viewer, renderer);
                         return Effect::None;
                     }
-                    Key::Quit => return Effect::Quit,
                     _ => {
                         viewer.pending_g = false;
                     }
                 }
             }
             match key {
+                // The session can ask first and go on, so that a `g` before it
+                // must not count for one after it.
                 Key::Quit => Effect::Quit,
                 Key::GPrefix => {
                     viewer.pending_g = true;
@@ -332,6 +334,7 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                 | Key::Save
                 | Key::SaveChord
                 | Key::Overwrite
+                | Key::Discard
                 | Key::Close => {
                     viewer.pending_g = false;
                     Effect::None

@@ -152,7 +152,24 @@ pub(crate) enum Work {
         /// Whether the notebook is written. Without unsaved results, only a
         /// change by another program is looked for.
         writes: bool,
+        /// What to do once that succeeded.
+        then: Then,
     },
+}
+
+/// What follows a save that succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// Go on.
+    Stay,
+    /// End the program, unless something is unsaved by then, which is asked
+    /// about.
+    QuitIfClean,
+    /// End the program, after another save if something is unsaved by then.
+    SaveAgain,
+    /// End the program. What changed during the save is lost, or a cell that
+    /// prints without pause would never let Europa end.
+    Quit,
 }
 
 /// What the user is asked, and nothing else goes on until the answer.
@@ -162,7 +179,11 @@ pub(crate) enum Question {
     Conflict {
         /// The file is gone, and not changed.
         gone: bool,
+        /// The save was to end the program, which overwriting then does.
+        quits: bool,
     },
+    /// Whether to save before the program ends.
+    Quit,
 }
 
 /// Why no Python was chosen.
@@ -230,7 +251,10 @@ pub(crate) trait CellPainter {
 /// - While `silent` is set, `phase` is `Ready`.
 /// - While `phase` is `Restarting`, `python` is set and `held` is empty.
 /// - `held` is empty unless `sending` is set or `phase` is `Starting`.
-/// - While `question` is set, `work` is not.
+/// - While `question` is a `Conflict`, `work` is not set.
+/// - While `question` is `Quit`, `work` is not set or is a save that goes on
+///   with `QuitIfClean`, and there is something to lose: results are unsaved, or
+///   that save is writing.
 /// - `exec` is never built anew. A new one would let a new kernel replace the
 ///   displays that a dead one left.
 pub(crate) struct Session {
@@ -364,8 +388,9 @@ impl Session {
     /// The words of the question that waits for an answer.
     fn question_words(&self) -> Option<&'static str> {
         Some(match self.question? {
-            Question::Conflict { gone: false } => notice::CHANGED,
-            Question::Conflict { gone: true } => notice::GONE,
+            Question::Conflict { gone: false, .. } => notice::CHANGED,
+            Question::Conflict { gone: true, .. } => notice::GONE,
+            Question::Quit => notice::UNSAVED_RESULTS,
         })
     }
 
@@ -725,26 +750,33 @@ impl Session {
         }
     }
 
-    /// Save the results, or say that a save is under way. Without results to
-    /// save, only a change by another program is looked for.
-    fn start_save(&mut self) -> Vec<Effect> {
+    /// Save the results as a key asked for, or say that a save is under way.
+    fn save_pressed(&mut self) -> Vec<Effect> {
         if self.work.is_some() {
             let saving = notice::STILL_SAVING;
             notice::tell(&mut self.notice, NoticeKind::Save, saving, 0);
             return Vec::new();
         }
+        self.start_save(Then::Stay)
+    }
+
+    /// Save the results. Without results to save, only a change by another
+    /// program is looked for.
+    fn start_save(&mut self, then: Then) -> Vec<Effect> {
         if self.exec.is_dirty() {
-            return self.write(false);
+            return self.write(false, then);
         }
-        self.work = Some(Work::Save { writes: false });
+        let writes = false;
+        self.work = Some(Work::Save { writes, then });
         let base = self.base.clone();
         vec![Effect::Check { base }]
     }
 
     /// Write the notebook as it is now.
-    fn write(&mut self, overwrite: bool) -> Vec<Effect> {
+    fn write(&mut self, overwrite: bool, then: Then) -> Vec<Effect> {
         let _ = self.exec.apply(ExecEvent::SaveStarted);
-        self.work = Some(Work::Save { writes: true });
+        let writes = true;
+        self.work = Some(Work::Save { writes, then });
         vec![Effect::Save {
             notebook: self.notebook.clone(),
             base: self.base.clone(),
@@ -754,7 +786,7 @@ impl Session {
 
     /// See to the result of a save.
     fn saved(&mut self, result: Result<Baseline, SaveError>) -> Vec<Effect> {
-        let Some(Work::Save { writes }) = self.work.take() else {
+        let Some(Work::Save { writes, then }) = self.work.take() else {
             return Vec::new();
         };
         notice::tidy(&mut self.notice, NoticeKind::Save);
@@ -767,28 +799,108 @@ impl Session {
                 } else {
                     notice::NOTHING_TO_SAVE
                 };
+                match then {
+                    Then::Stay => {}
+                    Then::SaveAgain if self.exec.is_dirty() => return self.save_and_quit(),
+                    Then::QuitIfClean if self.exec.is_dirty() => {
+                        self.question = Some(Question::Quit);
+                    }
+                    Then::QuitIfClean | Then::SaveAgain | Then::Quit => return self.end(),
+                }
                 notice::tell(&mut self.notice, NoticeKind::Plain, words, 0);
             }
             Err(error @ (SaveError::Changed | SaveError::Gone)) => {
-                let gone = error == SaveError::Gone;
-                self.question = Some(Question::Conflict { gone });
+                self.question = Some(Question::Conflict {
+                    gone: error == SaveError::Gone,
+                    quits: then != Then::Stay,
+                });
             }
-            Err(error @ SaveError::Failed { .. }) => self.show(error.to_string()),
+            Err(error @ SaveError::Failed { .. }) => {
+                // The overwriting that quitting would have cut off is over.
+                if !self.exec.is_dirty() {
+                    self.question = None;
+                }
+                self.show(error.to_string());
+            }
         }
         Vec::new()
     }
 
-    /// Take `key` as an answer. A question can come up while the user is typing,
-    /// so a key that it does not name does nothing.
-    fn answer(&mut self, key: Key) -> Vec<Effect> {
-        match key {
-            Key::Interrupt => self.interrupt(),
-            Key::Overwrite => {
-                self.question = None;
-                self.write(true)
+    /// End the program, or ask first when that would lose something. A save
+    /// that is under way is waited for, until `q` is pressed once more.
+    fn quit(&mut self) -> Vec<Effect> {
+        let unsaved = self.exec.is_dirty();
+        match &mut self.work {
+            Some(Work::Save { then, .. }) if *then == Then::Stay => {
+                *then = Then::QuitIfClean;
+                let quitting = notice::QUITTING;
+                notice::tell(&mut self.notice, NoticeKind::Save, quitting, 0);
+                Vec::new()
             }
-            Key::Close => {
+            // Overwriting was asked for, and ending now would cut it off.
+            Some(Work::Save { writes, then }) if *writes || unsaved => {
+                // For when the save ends before the answer.
+                *then = Then::QuitIfClean;
+                self.question = Some(Question::Quit);
+                Vec::new()
+            }
+            None if unsaved => {
+                self.question = Some(Question::Quit);
+                Vec::new()
+            }
+            Some(Work::Save { .. }) | None => self.end(),
+        }
+    }
+
+    /// Save the results and end the program after that.
+    fn save_and_quit(&mut self) -> Vec<Effect> {
+        let quitting = notice::QUITTING;
+        notice::tell(&mut self.notice, NoticeKind::Save, quitting, 0);
+        match &mut self.work {
+            Some(Work::Save { then, .. }) => {
+                *then = Then::SaveAgain;
+                Vec::new()
+            }
+            None => self.start_save(Then::Quit),
+        }
+    }
+
+    /// End the program.
+    fn end(&mut self) -> Vec<Effect> {
+        self.question = None;
+        vec![Effect::Quit {
+            interrupt: self.interrupts(),
+        }]
+    }
+
+    /// Take `key` as the answer to `question`. A question can come up while the
+    /// user is typing, so a key that it does not name does nothing.
+    fn answer(&mut self, question: Question, key: Key) -> Vec<Effect> {
+        match (question, key) {
+            (_, Key::Interrupt) => self.interrupt(),
+            (Question::Conflict { quits, .. }, Key::Overwrite) => {
                 self.question = None;
+                if !quits {
+                    return self.write(true, Then::Stay);
+                }
+                let quitting = notice::QUITTING;
+                notice::tell(&mut self.notice, NoticeKind::Save, quitting, 0);
+                self.write(true, Then::Quit)
+            }
+            (Question::Conflict { .. }, Key::Close) => {
+                self.question = None;
+                Vec::new()
+            }
+            (Question::Quit, Key::Save) => {
+                self.question = None;
+                self.save_and_quit()
+            }
+            (Question::Quit, Key::Discard) => self.end(),
+            (Question::Quit, Key::Close) => {
+                self.question = None;
+                if let Some(Work::Save { then, .. }) = &mut self.work {
+                    *then = Then::Stay;
+                }
                 Vec::new()
             }
             _ => Vec::new(),
@@ -988,9 +1100,9 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
         return Vec::new();
     }
     // So does a question, and the notice that came meanwhile shows after it.
-    if session.question.is_some() {
+    if let Some(question) = session.question {
         session.viewer.pending_g = false;
-        return session.answer(key);
+        return session.answer(question, key);
     }
     session.notice = None;
     // The viewer moves on the movement keys, and only ends a pending `g` on
@@ -1006,10 +1118,8 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
         }
         Key::InterruptPrefix => session.interrupt(),
         Key::RestartPrefix => session.restart(),
-        Key::Save | Key::SaveChord => session.start_save(),
-        _ if quit => vec![Effect::Quit {
-            interrupt: session.interrupts(),
-        }],
+        Key::Save | Key::SaveChord => session.save_pressed(),
+        _ if quit => session.quit(),
         _ => Vec::new(),
     }
 }

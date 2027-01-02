@@ -1129,7 +1129,7 @@ fn placements_are_the_cells_that_images_are_drawn_in() {
 }
 
 /// The questions in the order a user can meet them.
-const QUESTIONS: [&str; 2] = [notice::CHANGED, notice::GONE];
+const QUESTIONS: [&str; 3] = [notice::CHANGED, notice::GONE, notice::UNSAVED_RESULTS];
 
 #[test]
 fn questions_snapshot() {
@@ -1153,20 +1153,22 @@ fn questions_snapshot() {
 
 #[test]
 fn question_snapshots() {
-    for (name, error) in [
-        ("question_changed", SaveError::Changed),
-        ("question_gone", SaveError::Gone),
+    let changed = Msg::Saved(Err(SaveError::Changed));
+    let gone = Msg::Saved(Err(SaveError::Gone));
+    for (name, last) in [
+        ("question_changed", [Msg::Key(Key::Save), changed]),
+        ("question_gone", [Msg::Key(Key::Save), gone]),
+        ("question_quit", [Msg::Key(Key::Quit), Msg::Key(Key::Quit)]),
     ] {
         let notebook = common::notebook(&[common::code_cell("x = 1", None, &[])]);
         let (mut session, mut painter) = common::session(notebook, 80, 12);
         let _ = common::until_execute(&mut session, &mut painter);
-        for msg in [
+        let ran = [
             common::sent("m1"),
             common::kernel_stream("m1", "1\n"),
             common::reply("m1", ReplyStatus::Ok),
-            Msg::Key(Key::Save),
-            Msg::Saved(Err(error)),
-        ] {
+        ];
+        for msg in ran.into_iter().chain(last) {
             let _ = update(&mut session, msg, &mut painter);
         }
         session.settle(&mut painter);
@@ -1213,4 +1215,17 @@ fn a_question_takes_the_only_row_of_a_terminal() {
         ..asked
     };
     assert!(rows_of(&told)[0].starts_with("q close"));
+}
+
+/// It names the key that leads back, which must not be cut off.
+#[test]
+fn the_notice_of_quitting_fits_80_columns() {
+    let notebook = common::large_notebook(1);
+    let (viewer, _) = common::open(&notebook, 80, 12);
+    let screen = Screen {
+        notice: Some(notice::QUITTING),
+        ..common::screen(&viewer, &notebook)
+    };
+    let shown = format!("! {}", notice::QUITTING);
+    assert_eq!(rows_of(&screen)[10].trim_end(), shown);
 }

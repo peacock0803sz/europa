@@ -2227,6 +2227,7 @@ fn scenario() -> Vec<Msg> {
         common::sent("m6"),
         type_key('G'),
         type_key('q'),
+        type_key('d'),
     ]
 }
 
@@ -2508,7 +2509,8 @@ fn every_key() -> impl Iterator<Item = Key> {
             Key::RestartPrefix => Key::Save,
             Key::Save => Key::SaveChord,
             Key::SaveChord => Key::Overwrite,
-            Key::Overwrite => Key::Other,
+            Key::Overwrite => Key::Discard,
+            Key::Discard => Key::Other,
             Key::Other => return None,
         })
     })
@@ -2706,4 +2708,331 @@ fn looking_at_the_file_can_fail_too() {
 #[test]
 fn save_error_snapshot() {
     insta::assert_snapshot!("save_error", save_failure().to_string());
+}
+
+const UNSAVED: &str = "Unsaved results: s save and quit, d discard and quit, Esc go back";
+const QUITTING: &str = "Quitting once the save ends. Press q to choose again.";
+const QUIT: Effect = Effect::Quit { interrupt: false };
+
+fn press_quit(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
+    common::press(session, painter, KeyCode::Char('q'))
+}
+
+/// Tell `session` how the save that is under way ended.
+fn save_ends(
+    session: &mut Session,
+    painter: &mut TestPainter,
+    result: Result<Baseline, SaveError>,
+) -> Vec<Effect> {
+    assert!(session.work.is_some(), "no save is under way");
+    update(session, Msg::Saved(result), painter)
+}
+
+#[test]
+fn quitting_with_unsaved_results_asks() {
+    let (mut session, mut painter) = unsaved();
+    next(&mut session, &mut painter);
+    let view = (session.viewer.selected, session.viewer.position);
+    let before = saved(&session);
+    for _ in 0..20 {
+        assert_eq!(press_quit(&mut session, &mut painter), []);
+        assert_eq!(question(&session), Some(UNSAVED));
+    }
+    let chord = Msg::Key(Key::SaveChord);
+    assert_eq!(update(&mut session, chord, &mut painter), []);
+    press(&mut session, &mut painter, KeyCode::Esc);
+    assert_eq!(question(&session), None);
+    assert_eq!((session.viewer.selected, session.viewer.position), view);
+    assert_eq!(saved(&session), before);
+    assert!(session.screen().unsaved);
+
+    assert_eq!(press_quit(&mut session, &mut painter), []);
+    let effects = common::press(&mut session, &mut painter, KeyCode::Char('d'));
+    assert_eq!(effects, [QUIT]);
+}
+
+#[test]
+fn quitting_without_unsaved_results_does_not_ask() {
+    // Not even while a cell runs, which has sent nothing yet.
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let quit = Effect::Quit { interrupt: true };
+    assert_eq!(press_quit(&mut session, &mut painter), [quit.clone()]);
+    late_output(&mut session, &mut painter);
+    assert_eq!(press_quit(&mut session, &mut painter), []);
+    let effects = common::press(&mut session, &mut painter, KeyCode::Char('d'));
+    assert_eq!(effects, [quit]);
+}
+
+#[test]
+fn saving_and_quitting_ends_after_the_save() {
+    for late in [false, true] {
+        let (mut session, mut painter) = unsaved();
+        assert_eq!(press_quit(&mut session, &mut painter), []);
+        let effects = press_save(&mut session, &mut painter);
+        assert_eq!(effects, [write(&session, common::base(), false)]);
+        assert_eq!(question(&session), None);
+        assert_eq!(notice(&session), Some(QUITTING));
+        if late {
+            // Waiting for that too would never end while a cell prints.
+            late_output(&mut session, &mut painter);
+        }
+        let effects = save_ends(&mut session, &mut painter, Ok(written()));
+        assert_eq!(effects, [QUIT]);
+    }
+}
+
+#[test]
+fn a_change_on_disk_is_asked_about_before_quitting() {
+    let asked = || {
+        let (mut session, mut painter) = unsaved();
+        let _ = press_quit(&mut session, &mut painter);
+        let _ = press_save(&mut session, &mut painter);
+        let changed = Err(SaveError::Changed);
+        assert_eq!(save_ends(&mut session, &mut painter, changed), []);
+        assert_eq!(question(&session), Some(CHANGED));
+        (session, painter)
+    };
+    let (mut session, mut painter) = asked();
+    let effects = overwrite(&mut session, &mut painter);
+    assert_eq!(effects, [write(&session, common::base(), true)]);
+    assert_eq!(notice(&session), Some(QUITTING));
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, [QUIT]);
+
+    // Going back gives up quitting too.
+    let (mut session, mut painter) = asked();
+    press(&mut session, &mut painter, KeyCode::Esc);
+    assert_eq!(question(&session), None);
+    let _ = press_save(&mut session, &mut painter);
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, []);
+}
+
+#[test]
+fn a_save_that_fails_does_not_quit() {
+    let (mut session, mut painter) = unsaved();
+    let _ = press_quit(&mut session, &mut painter);
+    let _ = press_save(&mut session, &mut painter);
+    let failed = Err(save_failure());
+    assert_eq!(save_ends(&mut session, &mut painter, failed), []);
+    close(&mut session, &mut painter);
+    assert_eq!(question(&session), None);
+    assert!(session.screen().unsaved);
+}
+
+#[test]
+fn quitting_waits_for_a_save() {
+    let waiting = |mut session: Session, mut painter: TestPainter| {
+        assert_eq!(press_save(&mut session, &mut painter).len(), 1);
+        assert_eq!(press_quit(&mut session, &mut painter), []);
+        assert_eq!(question(&session), None);
+        assert_eq!(notice(&session), Some(QUITTING));
+        (session, painter)
+    };
+    let clean = || common::session(code(&["a"]), 80, 40);
+    for (session, painter) in [unsaved(), clean()] {
+        let (mut session, mut painter) = waiting(session, painter);
+        let effects = save_ends(&mut session, &mut painter, Ok(written()));
+        assert_eq!(effects, [QUIT]);
+    }
+
+    let (session, painter) = unsaved();
+    let (mut session, mut painter) = waiting(session, painter);
+    late_output(&mut session, &mut painter);
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, []);
+    assert_eq!(question(&session), Some(UNSAVED));
+
+    for (session, painter) in [unsaved(), clean()] {
+        let (mut session, mut painter) = waiting(session, painter);
+        let changed = Err(SaveError::Changed);
+        assert_eq!(save_ends(&mut session, &mut painter, changed), []);
+        assert_eq!(question(&session), Some(CHANGED));
+        let _ = overwrite(&mut session, &mut painter);
+        let effects = save_ends(&mut session, &mut painter, Ok(written()));
+        assert_eq!(effects, [QUIT]);
+    }
+
+    for (session, painter) in [unsaved(), clean()] {
+        let (mut session, mut painter) = waiting(session, painter);
+        let failed = Err(save_failure());
+        assert_eq!(save_ends(&mut session, &mut painter, failed), []);
+        close(&mut session, &mut painter);
+        assert_eq!(question(&session), None);
+    }
+}
+
+/// A save under way, and `q` pressed twice.
+fn asked_during_a_save() -> (Session, TestPainter) {
+    let (mut session, mut painter) = unsaved();
+    let _ = press_save(&mut session, &mut painter);
+    for _ in 0..2 {
+        assert_eq!(press_quit(&mut session, &mut painter), []);
+    }
+    assert_eq!(question(&session), Some(UNSAVED));
+    (session, painter)
+}
+
+#[test]
+fn asking_to_quit_twice_does_not_wait_for_the_save() {
+    // Without an answer.
+    let (mut session, mut painter) = asked_during_a_save();
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, [QUIT]);
+    let (mut session, mut painter) = asked_during_a_save();
+    late_output(&mut session, &mut painter);
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, []);
+    assert_eq!(question(&session), Some(UNSAVED));
+    let (mut session, mut painter) = asked_during_a_save();
+    let gone = Err(SaveError::Gone);
+    assert_eq!(save_ends(&mut session, &mut painter, gone), []);
+    assert_eq!(question(&session), Some(GONE));
+    let _ = overwrite(&mut session, &mut painter);
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, [QUIT]);
+    let (mut session, mut painter) = asked_during_a_save();
+    let failed = Err(save_failure());
+    assert_eq!(save_ends(&mut session, &mut painter, failed), []);
+    close(&mut session, &mut painter);
+    assert_eq!(question(&session), Some(UNSAVED));
+
+    // Discarding does not wait either.
+    let (mut session, mut painter) = asked_during_a_save();
+    let effects = common::press(&mut session, &mut painter, KeyCode::Char('d'));
+    assert_eq!(effects, [QUIT]);
+
+    // Going back leaves the save to its end.
+    for (result, left) in [
+        (Ok(written()), None),
+        (Err(SaveError::Changed), Some(CHANGED)),
+    ] {
+        let (mut session, mut painter) = asked_during_a_save();
+        press(&mut session, &mut painter, KeyCode::Esc);
+        assert_eq!(save_ends(&mut session, &mut painter, result), []);
+        assert_eq!(question(&session), left);
+        if left.is_none() {
+            assert_eq!(notice(&session), Some("Saved."));
+        }
+    }
+}
+
+#[test]
+fn saving_and_quitting_during_a_save_saves_the_rest_too() {
+    let answered = || {
+        let (mut session, mut painter) = asked_during_a_save();
+        assert_eq!(press_save(&mut session, &mut painter), []);
+        assert_eq!(question(&session), None);
+        assert_eq!(notice(&session), Some(QUITTING));
+        (session, painter)
+    };
+    let (mut session, mut painter) = answered();
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, [QUIT]);
+
+    let (mut session, mut painter) = answered();
+    late_output(&mut session, &mut painter);
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, [write(&session, written(), false)]);
+    assert_eq!(notice(&session), Some(QUITTING));
+    late_output(&mut session, &mut painter);
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, [QUIT]);
+
+    let (mut session, mut painter) = answered();
+    let changed = Err(SaveError::Changed);
+    assert_eq!(save_ends(&mut session, &mut painter, changed), []);
+    let _ = overwrite(&mut session, &mut painter);
+    let effects = save_ends(&mut session, &mut painter, Ok(written()));
+    assert_eq!(effects, [QUIT]);
+
+    let (mut session, mut painter) = answered();
+    let failed = Err(save_failure());
+    assert_eq!(save_ends(&mut session, &mut painter, failed), []);
+    close(&mut session, &mut painter);
+    assert_eq!(question(&session), None);
+}
+
+#[test]
+fn quitting_while_only_the_file_is_looked_at_has_nothing_to_lose() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = press_save(&mut session, &mut painter);
+    assert_eq!(press_quit(&mut session, &mut painter), []);
+    assert_eq!(press_quit(&mut session, &mut painter), [QUIT]);
+
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    let _ = press_save(&mut session, &mut painter);
+    assert_eq!(press_quit(&mut session, &mut painter), []);
+    late_output(&mut session, &mut painter);
+    assert_eq!(press_quit(&mut session, &mut painter), []);
+    assert_eq!(question(&session), Some(UNSAVED));
+}
+
+/// Without unsaved results, overwriting is still something that was asked for.
+#[test]
+fn quitting_does_not_cut_off_an_overwrite() {
+    // Asked about twice from a plain save, and at once from one that was to
+    // end the program.
+    let overwriting = |quits: bool| {
+        let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+        let _ = press_save(&mut session, &mut painter);
+        if quits {
+            assert_eq!(press_quit(&mut session, &mut painter), []);
+        }
+        let changed = Err(SaveError::Changed);
+        assert_eq!(save_ends(&mut session, &mut painter, changed), []);
+        assert_eq!(overwrite(&mut session, &mut painter).len(), 1);
+        if !quits {
+            assert_eq!(press_quit(&mut session, &mut painter), []);
+            assert_eq!(question(&session), None);
+        }
+        assert_eq!(press_quit(&mut session, &mut painter), []);
+        assert_eq!(question(&session), Some(UNSAVED));
+        (session, painter)
+    };
+    for quits in [false, true] {
+        let (mut session, mut painter) = overwriting(quits);
+        let effects = save_ends(&mut session, &mut painter, Ok(written()));
+        assert_eq!(effects, [QUIT], "{quits}");
+
+        let (mut session, mut painter) = overwriting(quits);
+        let failed = Err(save_failure());
+        assert_eq!(save_ends(&mut session, &mut painter, failed), []);
+        close(&mut session, &mut painter);
+        assert_eq!(question(&session), None, "{quits}");
+
+        let (mut session, mut painter) = overwriting(quits);
+        press(&mut session, &mut painter, KeyCode::Esc);
+        let effects = save_ends(&mut session, &mut painter, Ok(written()));
+        assert_eq!(effects, [], "{quits}");
+    }
+}
+
+#[test]
+fn holding_a_key_never_loses_results() {
+    let ends = [
+        Ok(written()),
+        Err(SaveError::Changed),
+        Err(SaveError::Gone),
+        Err(save_failure()),
+    ];
+    for key in every_key() {
+        for end in &ends {
+            let (mut session, mut painter) = unsaved();
+            for _ in 0..20 {
+                let mut effects = update(&mut session, Msg::Key(key), &mut painter);
+                if session.work.is_some() {
+                    effects.extend(save_ends(&mut session, &mut painter, end.clone()));
+                }
+                for effect in effects {
+                    let loses = match &effect {
+                        Effect::Quit { .. } => session.screen().unsaved,
+                        Effect::Save { overwrite, .. } => *overwrite,
+                        _ => false,
+                    };
+                    assert!(!loses, "{key:?} with {end:?}: {effect:?}");
+                }
+            }
+        }
+    }
 }

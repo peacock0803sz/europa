@@ -645,6 +645,7 @@ fn the_keys_of_the_session_only_end_a_pending_g() {
         Key::Save,
         Key::SaveChord,
         Key::Overwrite,
+        Key::Discard,
     ] {
         let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
         let _ = recorder.take_calls();
@@ -983,4 +984,17 @@ fn refresh_does_nothing_without_a_viewport_or_cells() {
         assert!(viewer.visible.is_empty(), "rows {rows}");
         assert_eq!(viewer.position, crate::viewer::Position { cell: 0, row: 0 });
     }
+}
+
+/// Quitting can lead to a question and back to the cells.
+#[test]
+fn quitting_parts_the_presses_of_gg() {
+    let notebook = common::large_notebook(10);
+    let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
+    go(&mut viewer, &mut recorder, Key::Bottom);
+    let before = viewer.position;
+    for key in [Key::GPrefix, Key::Quit, Key::GPrefix] {
+        let _ = crate::viewer::update(&mut viewer, Input::Key(key), &mut recorder);
+    }
+    assert_eq!(viewer.position, before);
 }

@@ -24,7 +24,7 @@ use ratatui_image::sliced::SlicedProtocol;
 use crate::image_protocol::ColorDepth;
 use crate::image_view::{Encoder, ImageRenderer, RatatuiEncoder};
 use crate::notebook_file::Baseline;
-use crate::session::{self, CellPainter, Effect, Msg, Phase, Session};
+use crate::session::{self, CellPainter, Effect, Msg, Phase, Question, Session, Then, Work};
 use crate::viewer_view::Screen;
 
 /// A PNG whose color follows from the coordinates.
@@ -611,10 +611,18 @@ pub(crate) fn assert_invariants(session: &Session) {
     let sending = session.sending;
     let runs = session.exec.running().is_some();
     let ready = phase == Phase::Ready && runs;
+    let unsaved = session.exec.is_dirty();
     for (name, holds) in [
         (
             "question",
-            session.question.is_none() || session.work.is_none(),
+            match (session.question, session.work) {
+                (None, _) | (Some(Question::Conflict { .. }), None) => true,
+                (Some(Question::Conflict { .. }), Some(_)) => false,
+                (Some(Question::Quit), None) => unsaved,
+                (Some(Question::Quit), Some(Work::Save { writes, then })) => {
+                    then == Then::QuitIfClean && (writes || unsaved)
+                }
+            },
         ),
         (
             "python",

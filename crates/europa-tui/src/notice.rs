@@ -70,11 +70,16 @@ pub(crate) const SAVED: &str = "Saved.";
 pub(crate) const NOTHING_TO_SAVE: &str = "No changes to save.";
 /// A save was asked for during another one.
 pub(crate) const STILL_SAVING: &str = "Still saving.";
+/// The program ends after a save.
+pub(crate) const QUITTING: &str = "Quitting once the save ends. Press q to choose again.";
 
 /// The question when another program changed the file that is to be written.
 pub(crate) const CHANGED: &str = "Changed on disk: o overwrite, Esc cancel";
 /// The question when that file is gone.
 pub(crate) const GONE: &str = "The file is gone: o write it again, Esc cancel";
+/// The question when ending would lose results.
+pub(crate) const UNSAVED_RESULTS: &str =
+    "Unsaved results: s save and quit, d discard and quit, Esc go back";
 
 /// The words for `count` cells that an interrupt took off the queue.
 pub(crate) fn not_run(count: usize) -> String {
