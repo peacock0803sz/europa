@@ -47,6 +47,7 @@ mod image_protocol;
 mod image_view;
 mod keymap;
 mod message;
+mod notebook_file;
 mod notice;
 mod panic_hook;
 mod probe;

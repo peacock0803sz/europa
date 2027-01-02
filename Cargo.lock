@@ -578,6 +578,7 @@ dependencies = [
  "insta",
  "ratatui",
  "ratatui-image",
+ "sha2",
  "signal-hook",
  "tokio",
  "toml",

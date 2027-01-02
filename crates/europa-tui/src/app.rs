@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use crate::driver::{Driver, Event, ImagePainter, Turn};
 use crate::exit::{EX_DATAERR, EX_IOERR, EX_NOINPUT};
 use crate::image_view::{clear_screen, ImageRenderer};
+use crate::notebook_file::{NotebookFile, ReadCause, ReadError};
 use crate::runner::{Backend, LocalBackend};
 use crate::session::Session;
 use crate::viewer_view::{placements, view, Screen};
@@ -34,18 +35,14 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(EX_NOINPUT);
         }
     };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("europa: {}: {error}", path.display());
-            return ExitCode::from(EX_NOINPUT);
-        }
-    };
-    let notebook = match europa_core::parse(&bytes) {
-        Ok(notebook) => notebook,
-        Err(error) => {
-            eprintln!("europa: {}: {error}", path.display());
-            return ExitCode::from(EX_DATAERR);
+    let notebook = match NotebookFile::new(path.clone()).read() {
+        Ok((notebook, _)) => notebook,
+        Err(ReadError { path, cause }) => {
+            eprintln!("europa: {}: {cause}", path.display());
+            return ExitCode::from(match cause {
+                ReadCause::Io(_) => EX_NOINPUT,
+                ReadCause::Parse(_) => EX_DATAERR,
+            });
         }
     };
     if !std::io::stdin().is_terminal() {
