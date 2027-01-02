@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::driver::{Driver, Event, Turn};
-use crate::notebook_file::{Baseline, SaveError};
+use crate::notebook_file::{Baseline, NotebookFile, SaveError};
 use crate::runner::Backend;
 use crate::session::FindError;
 use crate::tests::common;
@@ -78,6 +78,8 @@ pub(crate) struct ScriptedBackend {
     /// Held before each of them until the test sends a value, as a disk that
     /// does not answer would.
     pub(crate) save_gate: Option<Mutex<mpsc::Receiver<()>>>,
+    /// A file to check and save in place of the scripted results.
+    pub(crate) file: Option<NotebookFile>,
 }
 
 impl ScriptedBackend {
@@ -91,6 +93,7 @@ impl ScriptedBackend {
             start_gate: None,
             saves: Mutex::default(),
             save_gate: None,
+            file: None,
         }
     }
 
@@ -112,12 +115,19 @@ impl ScriptedBackend {
         self
     }
 
-    /// Do `what` to the notebook file.
-    fn on_file(&self, what: &str) -> Result<Baseline, SaveError> {
+    /// Do `what` to the notebook file, which is `work` when there is one.
+    fn on_file(
+        &self,
+        what: &str,
+        work: impl FnOnce(&NotebookFile) -> Result<Baseline, SaveError>,
+    ) -> Result<Baseline, SaveError> {
         record(&self.log, what);
         if let Some(gate) = &self.save_gate {
             // Passes too once the test has dropped its end.
             let _ = gate.lock().expect("gate").recv();
+        }
+        if let Some(file) = &self.file {
+            return work(file);
         }
         let next = self.saves.lock().expect("saves").pop_front();
         next.expect("a scripted save")
@@ -153,12 +163,17 @@ impl Backend for ScriptedBackend {
         next.expect("a scripted start")
     }
 
-    fn check(&self, _: &Baseline) -> Result<Baseline, SaveError> {
-        self.on_file("check")
+    fn check(&self, base: &Baseline) -> Result<Baseline, SaveError> {
+        self.on_file("check", |file| file.check(base))
     }
 
-    fn save(&self, _: &Notebook, _: &Baseline, _: bool) -> Result<Baseline, SaveError> {
-        self.on_file("save")
+    fn save(
+        &self,
+        notebook: &Notebook,
+        base: &Baseline,
+        overwrite: bool,
+    ) -> Result<Baseline, SaveError> {
+        self.on_file("save", |file| file.save(notebook, base, overwrite))
     }
 }
 
@@ -299,7 +314,18 @@ pub(crate) fn driver(
     notebook: Notebook,
     backend: Arc<ScriptedBackend>,
 ) -> (Driver<ScriptedBackend>, UnboundedSender<Event>) {
-    let (session, _) = common::session(notebook, 80, 24);
+    driver_from(notebook, common::base(), backend)
+}
+
+/// A driver for `notebook`, read when its file was `base`, on a terminal of 80
+/// by 24 lines.
+pub(crate) fn driver_from(
+    notebook: Notebook,
+    base: Baseline,
+    backend: Arc<ScriptedBackend>,
+) -> (Driver<ScriptedBackend>, UnboundedSender<Event>) {
+    let (mut session, _) = common::session(notebook, 80, 24);
+    session.base = base;
     Driver::new(session, backend, common::halfblocks())
 }
 

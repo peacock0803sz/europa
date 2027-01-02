@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use europa_core::{
     Cell, CellExecState, Discovery, IopubMsg, KernelEvent, KernelStatus, MsgId, Notebook, Output,
@@ -15,11 +15,12 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::driver::{Driver, Event, Pace, Turn};
+use crate::notebook_file::{Baseline, NotebookFile};
 use crate::session::{Msg, Phase};
 use crate::tests::common;
 use crate::tests::scripted::{
-    border, driver, entries, frames_until, gate, press, reached, shows, status, Log,
-    ScriptedBackend, ScriptedKernel,
+    border, case_dir, driver, driver_from, entries, frames_until, gate, press, reached, shows,
+    status, Log, ScriptedBackend, ScriptedKernel,
 };
 
 fn discovery() -> Discovery {
@@ -632,19 +633,7 @@ async fn measure_live(prefix: &'static str) -> (Duration, Duration) {
             }
         }
     });
-    let pressed = Arc::new(Mutex::new(VecDeque::new()));
-    let (keys, stop) = (Arc::clone(&pressed), Arc::new(AtomicBool::new(false)));
-    let stopped = Arc::clone(&stop);
-    let typist = std::thread::spawn(move || {
-        for c in ['j', 'k'].iter().cycle() {
-            if stopped.load(Ordering::Relaxed) {
-                break;
-            }
-            keys.lock().expect("keys").push_back(Instant::now());
-            press(&input, *c);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    });
+    let typist = Typist::new(input);
 
     let (mut worst_key, mut worst_output) = (Duration::ZERO, Duration::ZERO);
     let (mut shown_batches, mut shown) = (0, 0);
@@ -659,13 +648,7 @@ async fn measure_live(prefix: &'static str) -> (Duration, Duration) {
         let _ = common::rows_with(&screen, images);
         let end = Instant::now();
         driver.drew(end);
-        // The keys sent before the turn began were applied in it.
-        let mut waiting = pressed.lock().expect("keys");
-        while waiting.front().is_some_and(|&at| at < start) {
-            let at = waiting.pop_front().expect("a key");
-            worst_key = worst_key.max(end - at);
-        }
-        drop(waiting);
+        worst_key = worst_key.max(typist.answered(start, end));
         shown = shown_lines(&driver);
         for &(upto, at) in &batches.lock().expect("batches")[shown_batches..] {
             if upto > shown {
@@ -675,11 +658,209 @@ async fn measure_live(prefix: &'static str) -> (Duration, Duration) {
             shown_batches += 1;
         }
     }
-    stop.store(true, Ordering::Relaxed);
     producer.join().expect("producer");
-    typist.join().expect("typist");
+    typist.stop();
     assert_eq!(output(&driver).lines().count(), LINES);
     (worst_key, worst_output)
+}
+
+/// Presses `j` and `k` in turn every 20 milliseconds.
+struct Typist {
+    /// When each key was pressed that has no frame yet.
+    pressed: Arc<Mutex<VecDeque<Instant>>>,
+    stopped: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Typist {
+    fn new(input: UnboundedSender<Event>) -> Typist {
+        let pressed = Arc::new(Mutex::new(VecDeque::new()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (keys, stop) = (Arc::clone(&pressed), Arc::clone(&stopped));
+        let thread = std::thread::spawn(move || {
+            for c in ['j', 'k'].iter().cycle() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                keys.lock().expect("keys").push_back(Instant::now());
+                press(&input, *c);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Typist {
+            pressed,
+            stopped,
+            thread,
+        }
+    }
+
+    /// The longest time from a key to the frame that ended at `end`, whose turn
+    /// began at `start` and applied the keys sent before.
+    fn answered(&self, start: Instant, end: Instant) -> Duration {
+        let mut worst = Duration::ZERO;
+        let mut waiting = self.pressed.lock().expect("keys");
+        while waiting.front().is_some_and(|&at| at < start) {
+            let at = waiting.pop_front().expect("a key");
+            worst = worst.max(end - at);
+        }
+        worst
+    }
+
+    fn stop(self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.thread.join().expect("typist");
+    }
+}
+
+/// What a save took at most.
+#[derive(Default)]
+struct SaveTimes {
+    /// From `s` to the end of the save.
+    save: Duration,
+    /// From `s` to its frame. The notebook is copied in that turn.
+    copy: Duration,
+    /// From another key to its frame.
+    key: Duration,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement for release builds"]
+async fn bench_save() {
+    let lines = |count: usize| -> String { (0..count).map(|n| format!("line {n}\n")).collect() };
+    let long = vec![common::code_cell(
+        "long()",
+        Some(1),
+        &[common::stream("stdout", &lines(100_000))],
+    )];
+    // Streams of one name in a row would be one output.
+    let short: Vec<String> = (0..1000)
+        .map(|n| common::stream(["stdout", "stderr"][n % 2], &format!("line {n}\n")))
+        .collect();
+    let many = vec![common::code_cell("many()", Some(1), &short); 100];
+    for (name, cells) in [("one long output", long), ("many short outputs", many)] {
+        let SaveTimes { save, copy, key } = measure_save(&cells).await;
+        println!(
+            "{name}: saved in at most {save:?}, s to frame at most {copy:?}, \
+             key to frame at most {key:?}"
+        );
+        assert!(save <= Duration::from_secs(1), "{name}: {save:?}");
+        assert!(copy <= Duration::from_millis(100), "{name}: {copy:?}");
+        assert!(key <= Duration::from_millis(100), "{name}: {key:?}");
+    }
+}
+
+/// Save a notebook of a cell that runs and `cells` ten times over, while keys
+/// are pressed.
+async fn measure_save(cells: &[String]) -> SaveTimes {
+    let dir = case_dir("bench-save");
+    let path = dir.join("nb.ipynb");
+    let mut all = vec![common::code_cell("print(1)", None, &[])];
+    all.extend_from_slice(cells);
+    let text = europa_core::serialize(&common::notebook(&all));
+    std::fs::write(&path, text).expect("writes");
+    let file = NotebookFile::new(path);
+    let (notebook, base) = file.read().expect("reads");
+
+    let log = Log::default();
+    let (kernel, _) = ScriptedKernel::new(&log, vec![("m1", vec![])]);
+    let mut backend = ScriptedBackend::new(&log)
+        .finds(Ok(discovery()))
+        .starts(Ok(kernel));
+    backend.file = Some(file);
+    let (mut driver, input) = driver_from(notebook, base, Arc::new(backend));
+    press(&input, 'r');
+    frames_until(&mut driver, |rows| status(rows).contains("busy")).await;
+    while driver.session().sending {
+        turn(&mut driver).await;
+    }
+    let kernel = driver.kernel_sender();
+    let typist = Typist::new(input.clone());
+
+    let mut worst = SaveTimes::default();
+    for n in 0..10 {
+        let output = Msg::Kernel(stream("m1", &format!("{n}\n")));
+        kernel.send(output).expect("read");
+        while !driver.session().screen().unsaved {
+            turn(&mut driver).await;
+        }
+        let asked = Instant::now();
+        press(&input, 's');
+        let mut copied = false;
+        while driver.session().screen().unsaved {
+            assert!(asked.elapsed() < Duration::from_secs(20), "never saved");
+            let start = Instant::now();
+            if driver.turn().await != Turn::Draw {
+                continue;
+            }
+            let (screen, images) = driver.parts();
+            let _ = common::rows_with(&screen, images);
+            let end = Instant::now();
+            driver.drew(end);
+            if !copied {
+                worst.copy = worst.copy.max(end - asked);
+                copied = true;
+            }
+            worst.key = worst.key.max(typist.answered(start, end));
+        }
+        worst.save = worst.save.max(asked.elapsed());
+    }
+    typist.stop();
+    std::fs::remove_dir_all(dir).expect("removes");
+    worst
+}
+
+/// A tall notebook whose first cell runs as `m1` and has output that is not
+/// saved, on a disk that answers a save only when the returned end asks it to.
+async fn slow_disk(
+    log: &Log,
+) -> (
+    Driver<ScriptedBackend>,
+    UnboundedSender<Event>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (kernel, _) = ScriptedKernel::new(log, vec![("m1", vec![stream("m1", "first\n")])]);
+    let (answer, held) = std::sync::mpsc::channel();
+    let written = Baseline::of(b"written", SystemTime::UNIX_EPOCH);
+    let mut backend = ScriptedBackend::new(log)
+        .finds(Ok(discovery()))
+        .starts(Ok(kernel))
+        .saves(Ok(written.clone()))
+        .saves(Ok(written));
+    backend.save_gate = Some(Mutex::new(held));
+    let (mut driver, input) = driver(common::large_notebook(10), Arc::new(backend));
+    press(&input, 'r');
+    frames_until(&mut driver, |rows| status(rows).contains("unsaved  busy")).await;
+    (driver, input, answer)
+}
+
+#[tokio::test]
+async fn keys_and_output_go_on_while_a_save_hangs() {
+    let log = Log::default();
+    let (mut driver, input, answer) = slow_disk(&log).await;
+    press(&input, 's');
+    turn(&mut driver).await;
+    reached(&log, "save").await;
+
+    let before = driver.session().viewer.position;
+    press(&input, 'j');
+    assert_eq!(turn(&mut driver).await, Turn::Draw);
+    assert_ne!(driver.session().viewer.position, before);
+    let kernel = driver.kernel_sender();
+    kernel
+        .send(Msg::Kernel(stream("m1", "second\n")))
+        .expect("read");
+    frames_until(&mut driver, |rows| shows(rows, "second")).await;
+
+    // The output that came meanwhile is left for the next save.
+    answer.send(()).expect("held");
+    let saved = |rows: &[String]| shows(rows, "! Saved.");
+    let frames = frames_until(&mut driver, saved).await;
+    assert!(status(&frames[frames.len() - 1]).contains("unsaved"));
+    press(&input, 's');
+    turn(&mut driver).await;
+    answer.send(()).expect("held");
+    let frames = frames_until(&mut driver, saved).await;
+    assert!(!status(&frames[frames.len() - 1]).contains("unsaved"));
 }
 
 #[tokio::test]
