@@ -9,13 +9,13 @@ use europa_core::{
     Cell, CellExecState, Discovery, IopubMsg, KernelEvent, KernelStatus, MsgId, Notebook, Output,
     ProcessExit, PythonSource, ReplyStatus,
 };
-use ratatui::crossterm::event::Event as TerminalEvent;
+use ratatui::crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::driver::{Driver, Event, Pace, Turn};
-use crate::notebook_file::{Baseline, NotebookFile};
+use crate::notebook_file::{Baseline, NotebookFile, SaveError};
 use crate::session::{Msg, Phase};
 use crate::tests::common;
 use crate::tests::scripted::{
@@ -931,4 +931,101 @@ async fn a_signal_does_not_wait_for_an_answer() {
             .iter()
             .any(|entry| entry == "save" || entry == "check"));
     }
+}
+
+#[tokio::test]
+async fn the_result_of_a_cancelled_reload_is_dropped() {
+    let log = Log::default();
+    let (answer, held) = std::sync::mpsc::channel();
+    let holding = |source: &str| {
+        let notebook = common::notebook(&[common::code_cell(source, None, &[])]);
+        let base = Baseline::of(source.as_bytes(), SystemTime::UNIX_EPOCH);
+        Ok((notebook, base))
+    };
+    let mut backend = ScriptedBackend::new(&log)
+        .saves(Err(SaveError::Changed))
+        .saves(Err(SaveError::Changed))
+        .reads(holding("cancelled"))
+        .reads(holding("wanted"));
+    backend.read_gate = Some(Mutex::new(held));
+    let (mut driver, input) = driver(printing(), Arc::new(backend));
+    let reading = |rows: &[String]| shows(rows, "? Reading the file. Esc cancel");
+    for time in 0..2 {
+        press(&input, 's');
+        let asked = |rows: &[String]| rows.iter().any(|row| row.contains("l reload"));
+        frames_until(&mut driver, asked).await;
+        press(&input, 'l');
+        frames_until(&mut driver, reading).await;
+        if time == 0 {
+            let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+            let esc = Event::Terminal(TerminalEvent::Key(esc));
+            input.send(esc).expect("the driver reads");
+            turn(&mut driver).await;
+        }
+    }
+    answer.send(()).expect("held");
+    assert_eq!(turn(&mut driver).await, Turn::Wait);
+    assert!(
+        driver.session().question.is_some(),
+        "the second one goes on"
+    );
+    answer.send(()).expect("held");
+    let frames = frames_until(&mut driver, |rows| shows(rows, "! Reloaded the file.")).await;
+    assert!(shows(&frames[frames.len() - 1], "wanted"));
+}
+
+/// The whole way from an edit in another program to a save, on a real file.
+#[tokio::test]
+async fn a_file_edited_elsewhere_can_be_reloaded() {
+    let path = case_dir("driver-reload").join("nb.ipynb");
+    let holding = |source: &str| {
+        let notebook = common::notebook(&[common::code_cell(source, None, &[])]);
+        europa_core::serialize(&notebook)
+    };
+    std::fs::write(&path, holding("old")).expect("writes");
+    let file = NotebookFile::new(path.clone());
+    let (notebook, base) = file.read().expect("reads");
+    let log = Log::default();
+    let run = vec![stream("m1", "out\n"), reply("m1")];
+    let (kernel, _) = ScriptedKernel::new(&log, vec![("m1", run)]);
+    let mut backend = ScriptedBackend::new(&log)
+        .finds(Ok(discovery()))
+        .starts(Ok(kernel));
+    backend.file = Some(file.clone());
+    let (mut driver, input) = driver_from(notebook, base, Arc::new(backend));
+
+    std::fs::write(&path, "broken").expect("writes");
+    let asked = |rows: &[String]| rows.iter().any(|row| row.contains("l reload"));
+    press(&input, 's');
+    frames_until(&mut driver, asked).await;
+    press(&input, 'l');
+    let failed = format!("Cannot reload {}:", path.display());
+    let told = |rows: &[String]| {
+        rows.concat()
+            .replace(' ', "")
+            .contains(&failed.replace(' ', ""))
+    };
+    frames_until(&mut driver, told).await;
+    press(&input, 'q');
+    frames_until(&mut driver, asked).await;
+
+    std::fs::write(&path, holding("edited")).expect("writes");
+    press(&input, 'l');
+    frames_until(&mut driver, |rows| shows(rows, "edited")).await;
+    let text = std::fs::read_to_string(&path).expect("reads");
+    assert_eq!(text, holding("edited"));
+
+    press(&input, 'r');
+    frames_until(&mut driver, |rows| {
+        shows(rows, "out") && border(rows, 1).contains(" done ")
+    })
+    .await;
+    press(&input, 's');
+    frames_until(&mut driver, |rows| shows(rows, "! Saved.")).await;
+    let (saved, _) = file.read().expect("reads");
+    assert_eq!(
+        saved,
+        europa_core::parse(europa_core::serialize(&driver.session().notebook).as_bytes())
+            .expect("loads")
+    );
 }
