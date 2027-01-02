@@ -1028,4 +1028,14 @@ async fn a_file_edited_elsewhere_can_be_reloaded() {
         europa_core::parse(europa_core::serialize(&driver.session().notebook).as_bytes())
             .expect("loads")
     );
+
+    // Unsaved results take another way to the file, which asks first too.
+    std::fs::write(&path, holding("edited again")).expect("writes");
+    let late = Msg::Kernel(stream("m1", "late\n"));
+    driver.kernel_sender().send(late).expect("read");
+    frames_until(&mut driver, |rows| status(rows).contains("unsaved")).await;
+    press(&input, 's');
+    frames_until(&mut driver, asked).await;
+    let text = std::fs::read_to_string(&path).expect("reads");
+    assert_eq!(text, holding("edited again"));
 }

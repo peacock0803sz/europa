@@ -44,12 +44,19 @@ fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, Permissions::from_mode(mode)).expect("sets the mode");
 }
 
+fn time(path: &Path) -> SystemTime {
+    let data = std::fs::metadata(path).expect("metadata");
+    data.modified().expect("a time")
+}
+
+fn set_time(path: &Path, modified: SystemTime) {
+    let file = File::options().append(true).open(path).expect("opens");
+    file.set_modified(modified).expect("sets the time");
+}
+
 /// Move the time of `path` by `seconds`, as writing it later would.
 fn move_time(path: &Path, seconds: u64) {
-    let file = File::options().append(true).open(path).expect("opens");
-    let before = file.metadata().and_then(|data| data.modified());
-    let after = before.expect("a time") + Duration::from_secs(seconds);
-    file.set_modified(after).expect("sets the time");
+    set_time(path, time(path) + Duration::from_secs(seconds));
 }
 
 /// Whether permissions stop nothing, as for root, where the tests of them
@@ -140,10 +147,19 @@ fn a_file_that_holds_the_same_has_not_changed() {
 #[test]
 fn a_changed_file_is_told_apart_from_one_that_is_gone() {
     type Change = fn(&Path, &Path);
-    let changes: [(&str, Change, SaveError); 6] = [
+    let changes: [(&str, Change, SaveError); 8] = [
         (
             "longer",
             |_, path| std::fs::write(path, bytes("longer")).expect("writes"),
+            SaveError::Changed,
+        ),
+        (
+            "longer within a clock tick",
+            |_, path| {
+                let before = time(path);
+                std::fs::write(path, bytes("longer")).expect("writes");
+                set_time(path, before);
+            },
             SaveError::Changed,
         ),
         (
@@ -151,6 +167,15 @@ fn a_changed_file_is_told_apart_from_one_that_is_gone() {
             |_, path| {
                 std::fs::write(path, bytes("b")).expect("writes");
                 move_time(path, 7);
+            },
+            SaveError::Changed,
+        ),
+        (
+            "same length from a backup",
+            |_, path| {
+                let before = time(path) - Duration::from_secs(7);
+                std::fs::write(path, bytes("b")).expect("writes");
+                set_time(path, before);
             },
             SaveError::Changed,
         ),

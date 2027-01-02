@@ -817,3 +817,30 @@ fn a_save_does_without_another_thread() {
     let told = String::from_utf8_lossy(&child.stdout);
     assert!(child.status.success(), "{told}");
 }
+
+/// The application puts this between the session and the file, where the other
+/// tests have a script.
+#[test]
+fn the_local_backend_overwrites_only_when_asked_to() {
+    let path = case_dir("local-backend").join("nb.ipynb");
+    let holding = |source: &str| {
+        let cells = [common::code_cell(source, None, &[])];
+        europa_core::serialize(&common::notebook(&cells))
+    };
+    let held = || std::fs::read_to_string(&path).expect("reads");
+    std::fs::write(&path, holding("a")).expect("writes");
+    let backend = LocalBackend {
+        file: NotebookFile::new(path.clone()),
+        config: None,
+    };
+    let (notebook, base) = backend.read().expect("reads");
+    assert_eq!(backend.check(&base), Ok(base.clone()));
+
+    std::fs::write(&path, holding("edited")).expect("writes");
+    assert_eq!(backend.check(&base), Err(SaveError::Changed));
+    let refused = backend.save(&notebook, &base, false);
+    assert_eq!(refused, Err(SaveError::Changed));
+    assert_eq!(held(), holding("edited"));
+    backend.save(&notebook, &base, true).expect("overwrites");
+    assert_eq!(held(), holding("a"));
+}
