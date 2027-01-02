@@ -178,7 +178,8 @@ pub(crate) enum Then {
     Quit,
 }
 
-/// What the user is asked, and nothing else goes on until the answer.
+/// What the user is asked. Until the answer, only the keys it names and `Ctrl-C`
+/// do something, while cells and a save that is under way go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Question {
     /// Whether to overwrite what another program did to the file, or to read it.
@@ -273,7 +274,8 @@ pub(crate) trait CellPainter {
 pub(crate) struct Session {
     /// Position, selection and the cells on screen.
     pub(crate) viewer: Viewer,
-    /// The open notebook, of which only outputs and execution counts change.
+    /// The open notebook. Running cells changes only outputs and execution
+    /// counts, and reloading replaces all of it.
     pub(crate) notebook: Notebook,
     /// Queue, execution states and unsaved changes.
     pub(crate) exec: ExecState,
@@ -899,7 +901,8 @@ impl Session {
     }
 
     /// Take `key` as the answer to `question`. A question can come up while the
-    /// user is typing, so a key that it does not name does nothing.
+    /// user is typing, so a key that it does not name does nothing, except for
+    /// `Ctrl-C`.
     fn answer(&mut self, question: Question, key: Key) -> Vec<Effect> {
         match (question, key) {
             (_, Key::Interrupt) => self.interrupt(),

@@ -80,7 +80,7 @@ pub(crate) enum Input {
 pub(crate) enum Effect {
     /// Keep going.
     None,
-    /// Quit with exit code 0.
+    /// Quit, which the session can ask about first.
     Quit,
 }
 
@@ -116,7 +116,7 @@ pub(crate) struct Viewer {
     /// Index of the selected cell, which stays 0 without cells.
     ///
     /// Smaller than `cell_count` when there is a cell. Only the movement keys
-    /// change it: redrawing cells and resizing never do.
+    /// and [`Viewer::reopen`] change it: redrawing cells and resizing never do.
     pub(crate) selected: usize,
     /// Rendered cells that are visible.
     ///
