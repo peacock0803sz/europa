@@ -2756,7 +2756,8 @@ fn quitting_without_unsaved_results_does_not_ask() {
     // Not even while a cell runs, which has sent nothing yet.
     let (mut session, mut painter) = running(code(&["a"]), 40);
     let quit = Effect::Quit { interrupt: true };
-    assert_eq!(press_quit(&mut session, &mut painter), [quit.clone()]);
+    let effects = press_quit(&mut session, &mut painter);
+    assert_eq!(effects, std::slice::from_ref(&quit));
     late_output(&mut session, &mut painter);
     assert_eq!(press_quit(&mut session, &mut painter), []);
     let effects = common::press(&mut session, &mut painter, KeyCode::Char('d'));
