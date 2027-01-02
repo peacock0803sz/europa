@@ -119,9 +119,14 @@ write, which formats all of it as Jupyter does. Saving during a run writes what
 has arrived by then, and what comes later is `unsaved` again.
 
 When another program changed the file since Europa last read or wrote it, a
-save asks first. `o` overwrites it, which loses the other change, and `Esc`
-leaves the file as it is. A file that was only touched, and holds the same, is
-no reason to ask. When the file is gone, `o` writes it again.
+save asks first. `o` overwrites it, which loses the other change, `l` reloads
+it, and `Esc` leaves both as they are. A file that was only touched, and holds
+the same, is no reason to ask. When the file is gone, `o` writes it again.
+
+Reloading is the way to run a source that was edited elsewhere: it loses only
+the unsaved results, while the kernel and its variables stay. It is refused
+while cells run, so wait for them or press `Ctrl-C`. Nothing watches the file,
+and without a change by another program there is nothing to reload.
 
 A save that fails leaves the old file whole and says why. The new one is
 written beside it, to a file whose name starts with `.europa-`, and then
