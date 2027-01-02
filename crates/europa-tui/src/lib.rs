@@ -80,7 +80,8 @@ pub fn run_image_probe(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-/// Open a notebook in the terminal, and run its cells on request.
+/// Open a notebook in the terminal, and run its cells and save their results on
+/// request.
 ///
 /// `args` holds the arguments, starting with the name of the program. The
 /// exit codes are 0 for success and `--help`, 64 for usage errors, 65 for a

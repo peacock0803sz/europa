@@ -13,6 +13,7 @@ const HELP: &str = r#"Keys:
   gg, G         Select the first or last cell
   r             Run the selected cell
   R             Run every cell with code, from the top
+  s, Ctrl-S     Save the results
   q             Quit, or close a message
   Esc           Close a message
   Ctrl-C, ii    Stop the running cell, or a kernel that is starting
@@ -24,6 +25,16 @@ and the cells still waiting are not run. Only q quits.
 A restart loses the variables and keeps the outputs. The status line says
 not responding while the kernel does not answer. Wait for it, or press 00.
 
+Saving:
+  The file is written only when asked to, with s or Ctrl-S. Outputs and
+  execution counts are all that changes, but the first save of a file that
+  Jupyter did not write formats all of it as Jupyter does. The status line
+  says unsaved while results are not in the file, and ending Europa loses
+  them: q, Ctrl-C and signals do not save.
+
+  When another program changed the file, Europa asks before it writes:
+  o overwrites it, which loses that change, and Esc leaves the file alone.
+
 Python:
   The first run looks for a Python with ipykernel, in order: kernel.python,
   .venv or venv from the directory of the notebook up to the root of its Git
@@ -34,8 +45,7 @@ Python:
     [kernel]
     python = "/home/me/proj/.venv/bin/python"
 
-Cells run in the directory of the notebook. Their results are not saved yet,
-so they are lost when Europa ends.
+Cells run in the directory of the notebook.
 
 Exit codes:
   0 success, 64 usage error, 65 notebook not understood, 66 file not read,

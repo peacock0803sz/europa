@@ -83,7 +83,14 @@ fn help_prints_usage_to_stdout() {
             "europa/config.toml",
             "kernel.python",
             "directory of the notebook",
-            "not saved",
+            "s, Ctrl-S     Save the results",
+            "The file is written only when asked to",
+            "execution counts are all that changes",
+            "formats all of it as Jupyter does",
+            "says unsaved",
+            "another program changed the file",
+            "o overwrites it, which loses that change",
+            "q, Ctrl-C and signals do not save",
             "130",
             "Ctrl-C, ii    Stop the running cell, or a kernel that is starting",
             "00            Restart the kernel",
@@ -97,7 +104,12 @@ fn help_prints_usage_to_stdout() {
         ] {
             assert!(stdout.contains(told), "no {told:?} in {stdout}");
         }
-        assert!(!stdout.contains("Ctrl-C        Quit"), "{stdout}");
+        for gone in ["Ctrl-C        Quit", "not saved yet"] {
+            assert!(!stdout.contains(gone), "{gone:?} in {stdout}");
+        }
+        for line in stdout.lines() {
+            assert!(line.len() <= 80, "{line:?}");
+        }
         assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     }
 }
