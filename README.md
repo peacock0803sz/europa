@@ -28,7 +28,7 @@ Open a notebook with:
 europa notebook.ipynb
 ```
 
-The first screen shows the cells from the top. Only `q` quits, not `Ctrl-C`.
+The first screen shows the cells from the top. `q` quits, and `Ctrl-C` does not.
 The exit codes are 0 for success and `--help`, 64 for usage errors, 65 for
 a notebook that cannot be parsed, 66 for a file that cannot be read, 74 for
 a terminal that cannot be used, 101 for a panic, 129 for SIGHUP, 130 for
@@ -51,7 +51,7 @@ selected cell and the range of cells on screen.
 | `r` | Run the selected cell |
 | `R` | Run every cell with code, from the top |
 | `s`, `Ctrl-S` | Save the results |
-| `q` | Quit, or close a message |
+| `q` | Quit, asking first when results are unsaved, or close a message |
 | `Esc` | Close a message |
 | `Ctrl-C`, `ii` | Stop the running cell, or a kernel that is starting |
 | `00` | Restart the kernel |
@@ -105,8 +105,13 @@ because the query scales 16-bit values down without knowing their digits.
 ### Saving
 
 `s` or `Ctrl-S` writes the notebook to its file, and nothing else does. Until
-then the results are only in memory, the status line says `unsaved`, and they
-are lost when Europa ends: `q`, signals and a panic do not save.
+then the results are only in memory, and the status line says `unsaved`.
+
+`q` asks first when something is unsaved: `s` saves and quits, `d` quits without
+saving, and `Esc` goes back to the cells. During a save, `q` waits for its end
+and then quits, or asks when more output came meanwhile. Pressing `q` once more
+asks at once, which is the way out when a disk does not answer. Signals and a
+panic end Europa without asking, and the unsaved results are lost.
 
 A save changes the outputs and the execution counts of the cells that ran, and
 nothing else. The exception is the first save of a file that Jupyter did not
