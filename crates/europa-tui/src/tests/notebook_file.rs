@@ -517,7 +517,8 @@ fn in_turn() -> [Notebook; 2] {
     })
 }
 
-/// The child: save until it is killed. It does nothing without its variable.
+/// The child: save until it is killed, or for a while when nobody is left to do
+/// that. It does nothing without its variable.
 #[test]
 #[ignore = "the child of save_survives_a_kill"]
 fn saving_probe() {
@@ -526,7 +527,7 @@ fn saving_probe() {
     };
     let file = NotebookFile::new(path.into());
     let (_, base) = file.read().expect("reads");
-    for (n, notebook) in in_turn().iter().cycle().enumerate() {
+    for (n, notebook) in in_turn().iter().cycle().take(100).enumerate() {
         let started = Instant::now();
         file.save(notebook, &base, true).expect("saves");
         // The first one is slower than those that follow.
