@@ -539,9 +539,10 @@ pub(crate) fn key_with(
 }
 
 /// Draws cells as the application does, recording which ones it drew.
+#[derive(Default)]
 pub(crate) struct TestPainter {
-    /// How code source is highlighted.
-    pub(crate) language: SourceLanguage,
+    /// How the source of the cell drawn last was highlighted.
+    pub(crate) language: Option<SourceLanguage>,
     /// Indices drawn so far.
     pub(crate) calls: Vec<usize>,
 }
@@ -551,18 +552,13 @@ impl CellPainter for TestPainter {
         &mut self,
         index: usize,
         cell: &Cell,
+        language: SourceLanguage,
         state: CellExecState,
         options: &RenderOptions,
     ) -> RenderedCell {
         self.calls.push(index);
-        crate::cell_display::cell_display(
-            cell,
-            index + 1,
-            self.language,
-            state,
-            options,
-            &mut |_, _| {},
-        )
+        self.language = Some(language);
+        crate::cell_display::cell_display(cell, index + 1, language, state, options, &mut |_, _| {})
     }
 }
 
@@ -580,10 +576,7 @@ pub(crate) fn base() -> Baseline {
 
 /// Open `notebook` as the session of `/proj/nb/test.ipynb`.
 pub(crate) fn session(notebook: Notebook, columns: u16, rows: u16) -> (Session, TestPainter) {
-    let mut painter = TestPainter {
-        language: notebook.source_language(),
-        calls: Vec::new(),
-    };
+    let mut painter = TestPainter::default();
     let width = NonZeroU16::new(columns.max(1)).expect("non-zero");
     let session = Session::open(
         notebook,

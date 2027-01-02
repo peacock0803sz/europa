@@ -101,9 +101,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         RenderOptions::new(std::num::NonZeroU16::new(size.width.max(1)).expect("non-zero"));
     options.background = images.background();
     options.cell_pixels = images.cell_pixels();
-    let language = notebook.source_language();
     let mut painter = ImagePainter {
-        language,
         images: &mut images,
     };
     let session = Session::open(

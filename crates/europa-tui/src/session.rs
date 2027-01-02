@@ -227,11 +227,13 @@ impl std::fmt::Display for FindError {
 /// The cell is handed over, so that a painter does not borrow the notebook,
 /// which running cells changes.
 pub(crate) trait CellPainter {
-    /// Draw `cell`, the one at `index` of the notebook, in `state`.
+    /// Draw `cell`, the one at `index` of the notebook, in `state`, with its
+    /// source highlighted as `language`.
     fn paint(
         &mut self,
         index: usize,
         cell: &Cell,
+        language: SourceLanguage,
         state: CellExecState,
         options: &RenderOptions,
     ) -> RenderedCell;
@@ -955,7 +957,8 @@ impl CellRenderer for Cells<'_> {
         // once more.
         self.changed.remove(cell.id());
         let state = self.exec.state(cell.id());
-        let cell = self.painter.paint(index, cell, state, options);
+        let language = self.notebook.source_language();
+        let cell = self.painter.paint(index, cell, language, state, options);
         Shown { cell, state }
     }
 }

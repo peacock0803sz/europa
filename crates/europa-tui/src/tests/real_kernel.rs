@@ -74,10 +74,7 @@ fn drive(
     std::fs::write(&path, europa_core::serialize(&notebook)).expect("write");
     let file = NotebookFile::new(path.clone());
     let (_, base) = file.read().expect("reads");
-    let mut painter = common::TestPainter {
-        language: notebook.source_language(),
-        calls: Vec::new(),
-    };
+    let mut painter = common::TestPainter::default();
     let options = RenderOptions::new(80.try_into().expect("non-zero"));
     let session = Session::open(notebook, &path, base, 80, 24, options, &mut painter);
     let backend = Arc::new(backend(file));

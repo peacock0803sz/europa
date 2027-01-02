@@ -163,7 +163,6 @@ impl<B: Backend> Driver<B> {
         let now = Instant::now();
         if self.dirty && self.pace.due(now) {
             let mut painter = ImagePainter {
-                language: self.session.notebook.source_language(),
                 images: &mut self.images,
             };
             self.session.settle(&mut painter);
@@ -236,7 +235,6 @@ impl<B: Backend> Driver<B> {
     /// loop at once, leaving what has not been applied.
     fn apply(&mut self, msg: Msg) -> Option<Turn> {
         let mut painter = ImagePainter {
-            language: self.session.notebook.source_language(),
             images: &mut self.images,
         };
         let effects = session::update(&mut self.session, msg, &mut painter);
@@ -291,8 +289,6 @@ impl<B: Backend> Driver<B> {
 
 /// Draws cells for the terminal, keeping the pixels of their images.
 pub(crate) struct ImagePainter<'a> {
-    /// How code source is highlighted.
-    pub(crate) language: SourceLanguage,
     /// Renderer that keeps the decoded pixels.
     pub(crate) images: &'a mut ImageRenderer,
 }
@@ -302,13 +298,14 @@ impl CellPainter for ImagePainter<'_> {
         &mut self,
         index: usize,
         cell: &Cell,
+        language: SourceLanguage,
         state: CellExecState,
         options: &RenderOptions,
     ) -> RenderedCell {
         crate::cell_display::cell_display(
             cell,
             index + 1,
-            self.language,
+            language,
             state,
             options,
             &mut |source, image| {
