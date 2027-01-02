@@ -8,10 +8,12 @@ use std::fs::{File, Metadata, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use europa_core::{Notebook, ParseError};
 use sha2::{Digest, Sha256};
+use tempfile::TempPath;
 
 /// The notebook file as Europa last read or wrote it. A file that differs was
 /// changed by another program.
@@ -120,12 +122,18 @@ impl std::fmt::Display for ReadCause {
 #[derive(Debug, Clone)]
 pub(crate) struct NotebookFile {
     path: PathBuf,
+    /// Shared by the clones, so that the end of Europa finds the save that
+    /// another thread is busy with.
+    unfinished: Arc<Mutex<Unfinished>>,
 }
 
 impl NotebookFile {
     /// The file at the absolute `path`, which is not touched yet.
     pub(crate) fn new(path: PathBuf) -> NotebookFile {
-        NotebookFile { path }
+        NotebookFile {
+            path,
+            unfinished: Arc::default(),
+        }
     }
 
     /// The absolute path it was given.
@@ -242,10 +250,29 @@ impl NotebookFile {
             // would replace a file that is read only.
             OpenOptions::new().write(true).open(&target)?;
         }
-        let dir = target.parent().unwrap_or(&target);
+        let mut file = self.make_temp(target.parent().unwrap_or(&target))?;
+        let filled = fill(&mut file, bytes)
+            .and_then(|()| finish(&file, old.as_ref(), base.mode))
+            .and_then(|written| Baseline::new(&written, bytes));
+        // Held until the end, so that nothing is removed once it is in place.
+        let mut unfinished = lock(&self.unfinished);
+        let temp = unfinished.temp.take();
+        let saved = filled?;
+        let temp = temp.ok_or_else(ending)?;
+        temp.persist(&target).map_err(|error| error.error)?;
+        Ok(saved)
+    }
+
+    /// Make the file in `dir` that is to replace the notebook, and put it where
+    /// [`NotebookFile::abandon`] finds it.
+    fn make_temp(&self, dir: &Path) -> io::Result<File> {
+        let mut unfinished = lock(&self.unfinished);
+        if unfinished.closed {
+            return Err(ending());
+        }
         // A name of its own, as the name of the notebook with something added
         // could be longer than a name may be.
-        let (mut file, temp) = tempfile::Builder::new()
+        let (file, temp) = tempfile::Builder::new()
             .prefix(".europa-")
             .suffix(".tmp")
             .make_in(dir, |path| {
@@ -258,24 +285,34 @@ impl NotebookFile {
                 io::Error::new(error.kind(), format!("{}: {error}", dir.display()))
             })?
             .into_parts();
-        fill(&mut file, bytes)?;
-        if let Some(old) = &old {
-            // Only root may give a file away. The group alone still keeps a
-            // shared notebook readable for the others.
-            let (owner, group) = (Some(old.uid()), Some(old.gid()));
-            if fchown(&file, owner, group).is_err() {
-                let _ = fchown(&file, None, group);
-            }
-        }
-        // After the owner, as changing that clears some of the bits.
-        let wanted = old.as_ref().map_or(base.mode, mode);
-        file.set_permissions(Permissions::from_mode(wanted))?;
-        // Renaming can reach the disk before the bytes do, and a power cut in
-        // between would leave an empty file.
-        file.sync_all()?;
-        let saved = Baseline::new(&file.metadata()?, bytes)?;
-        temp.persist(&target).map_err(|error| error.error)?;
-        Ok(saved)
+        unfinished.temp = Some(temp);
+        Ok(file)
+    }
+
+    /// Remove what a save in progress left beside the notebook, and let none
+    /// write anything from now on. Called when Europa ends.
+    ///
+    /// Takes a second at most, after which the file can stay: on a disk that
+    /// does not answer, making or removing it does not end.
+    pub(crate) fn abandon(&self) {
+        let unfinished = Arc::clone(&self.unfinished);
+        let (done, removed) = mpsc::channel();
+        let removing = std::thread::Builder::new().spawn(move || {
+            let mut unfinished = lock(&unfinished);
+            unfinished.closed = true;
+            unfinished.temp = None;
+            let _ = done.send(());
+        });
+        // Without a thread, its end of the channel is gone and this returns.
+        drop(removing);
+        let _ = removed.recv_timeout(ABANDON_TIME);
+    }
+
+    /// Do `work` while a save is stuck making or moving its file.
+    #[cfg(test)]
+    pub(crate) fn while_stuck(&self, work: impl FnOnce()) {
+        let _stuck = lock(&self.unfinished);
+        work();
     }
 
     fn failed(&self, reason: impl Into<String>) -> SaveError {
@@ -284,6 +321,47 @@ impl NotebookFile {
             reason: reason.into(),
         }
     }
+}
+
+/// How long the end of Europa waits for the file of a save to be removed.
+const ABANDON_TIME: Duration = Duration::from_secs(1);
+
+/// What a save has to undo when it does not come to its end.
+#[derive(Debug, Default)]
+struct Unfinished {
+    /// Europa ends, and no file may be made any more.
+    closed: bool,
+    /// The file that is to replace the notebook, which is removed with this.
+    temp: Option<TempPath>,
+}
+
+fn lock(unfinished: &Mutex<Unfinished>) -> MutexGuard<'_, Unfinished> {
+    unfinished.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why a save stops that the end of Europa overtook.
+fn ending() -> io::Error {
+    io::Error::other("Europa is ending.")
+}
+
+/// Give `file`, which holds the notebook by now, the owner and the mode of the
+/// `old` one, or `last_mode` when that is gone, and have it reach the disk.
+fn finish(file: &File, old: Option<&Metadata>, last_mode: u32) -> io::Result<Metadata> {
+    if let Some(old) = old {
+        // Only root may give a file away. The group alone still keeps a
+        // shared notebook readable for the others.
+        let (owner, group) = (Some(old.uid()), Some(old.gid()));
+        if fchown(file, owner, group).is_err() {
+            let _ = fchown(file, None, group);
+        }
+    }
+    // After the owner, as changing that clears some of the bits.
+    let wanted = old.map_or(last_mode, mode);
+    file.set_permissions(Permissions::from_mode(wanted))?;
+    // Renaming can reach the disk before the bytes do, and a power cut in
+    // between would leave an empty file.
+    file.sync_all()?;
+    file.metadata()
 }
 
 /// The most links that are followed to the notebook file, as Linux does.

@@ -7,7 +7,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use europa_core::{Cell, Notebook};
 use ratatui::crossterm::event::KeyCode;
@@ -413,4 +413,62 @@ fn a_write_that_fails_halfway_leaves_the_old_file() {
     let words = failure(saved, &path);
     assert!(words.contains("no storage space"), "{words}");
     assert_eq!(listing(&dir), before);
+}
+
+/// Names in `dir` besides the notebook.
+fn others(dir: &Path) -> Vec<String> {
+    let names = listing(dir).into_iter().map(|entry| entry.0);
+    names.filter(|name| name != "nb.ipynb").collect()
+}
+
+#[test]
+fn abandoning_a_save_removes_its_file() {
+    let (dir, path, file, base) = opened("abandon");
+    let before = listing(&dir);
+    let (started, starting) = mpsc::channel();
+    let (go_on, held) = mpsc::channel::<()>();
+    let saving = file.clone();
+    let old = base.clone();
+    let save = std::thread::spawn(move || {
+        saving.save_with(&ran(), &old, false, |file, bytes| {
+            file.write_all(&bytes[..10])?;
+            started.send(()).expect("the test waits");
+            held.recv().expect("the test goes on");
+            file.write_all(&bytes[10..])
+        })
+    });
+    starting.recv().expect("starts");
+    assert_eq!(others(&dir).len(), 1);
+    file.abandon();
+    assert_eq!(listing(&dir), before);
+    go_on.send(()).expect("held");
+    let _ = failure(save.join().expect("no panic"), &path);
+    assert_eq!(listing(&dir), before);
+
+    // Nothing is written from then on.
+    let _ = failure(file.save(&ran(), &base, false), &path);
+    assert_eq!(listing(&dir), before);
+}
+
+/// Every end of Europa abandons, whether something was saved or not.
+#[test]
+fn abandoning_no_save_leaves_the_file() {
+    let (dir, _, file, base) = opened("abandon-none");
+    let before = listing(&dir);
+    file.abandon();
+    assert_eq!(listing(&dir), before);
+
+    let file = NotebookFile::new(file.path().to_path_buf());
+    file.save(&ran(), &base, false).expect("saves");
+    let before = listing(&dir);
+    file.abandon();
+    assert_eq!(listing(&dir), before);
+}
+
+#[test]
+fn abandoning_does_not_wait_for_a_stuck_disk() {
+    let (_, _, file, _) = opened("abandon-stuck");
+    let started = Instant::now();
+    file.while_stuck(|| file.abandon());
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
