@@ -372,7 +372,11 @@ fn finish(file: &File, old: Option<&Metadata>, last_mode: u32) -> io::Result<Met
     }
     // After the owner, as changing that clears some of the bits.
     let wanted = old.map_or(last_mode, mode);
-    file.set_permissions(Permissions::from_mode(wanted))?;
+    // A network share or a memory card can give every file one owner and one
+    // mode, and then refuses to set even that mode to anyone but the owner.
+    if mode(&file.metadata()?) != wanted {
+        file.set_permissions(Permissions::from_mode(wanted))?;
+    }
     // Renaming can reach the disk before the bytes do, and a power cut in
     // between would leave an empty file.
     file.sync_all()?;
