@@ -50,6 +50,7 @@ selected cell and the range of cells on screen.
 | `G` | Select the last cell and move to the bottom |
 | `r` | Run the selected cell |
 | `R` | Run every cell with code, from the top |
+| `s`, `Ctrl-S` | Save the results |
 | `q` | Quit, or close a message |
 | `Esc` | Close a message |
 | `Ctrl-C`, `ii` | Stop the running cell, or a kernel that is starting |
@@ -85,9 +86,6 @@ The status line says `not responding` while the process of the kernel runs but
 does not answer, as when it was suspended. A cell that computes for long does
 not cause it. Wait for it, or press `00`.
 
-The results are not saved yet, so they are lost when Europa ends. The notebook
-file is never written.
-
 Cells run in the directory of the notebook, so relative paths and the modules
 beside it work. Relative entries of `PYTHONPATH` are read from there too.
 `!pip` runs whichever `pip` is on `PATH`, which may not belong to the
@@ -103,6 +101,30 @@ single query as the graphics protocol. When it answers, light or dark
 colors are chosen for stderr, errors and code blocks. Without an answer
 the background is dark. Terminals that answer in two digits read as dark,
 because the query scales 16-bit values down without knowing their digits.
+
+### Saving
+
+`s` or `Ctrl-S` writes the notebook to its file, and nothing else does. Until
+then the results are only in memory, the status line says `unsaved`, and they
+are lost when Europa ends: `q`, signals and a panic do not save.
+
+A save changes the outputs and the execution counts of the cells that ran, and
+nothing else. The exception is the first save of a file that Jupyter did not
+write, which formats all of it as Jupyter does. Saving during a run writes what
+has arrived by then, and what comes later is `unsaved` again.
+
+When another program changed the file since Europa last read or wrote it, a
+save asks first. `o` overwrites it, which loses the other change, and `Esc`
+leaves the file as it is. A file that was only touched, and holds the same, is
+no reason to ask. When the file is gone, `o` writes it again.
+
+A save that fails leaves the old file whole and says why. The new one is
+written beside it, to a file whose name starts with `.europa-`, and then
+renamed over it, so Europa has to be allowed to write in that directory.
+SIGKILL and a power cut can leave that file behind, and so can quitting while a
+disk does not answer or is very slow. Links and permissions stay as they are.
+Owners stay where the system allows it, while extended attributes, ACLs and hard
+links are not kept.
 
 ## Python discovery
 
@@ -218,6 +240,15 @@ kernel is idle, busy, restarting or not responding:
 
 ```sh
 EUROPA_KERNEL_PYTHON=/path/to/python cargo test -p europa-tui --lib -- --ignored real_kernel --test-threads=1
+```
+
+Two more need no Python. The first kills a hundred saves and checks that the
+notebook is whole after each, and the second measures how long saving 100,000
+lines of output takes, and how long keys wait meanwhile:
+
+```sh
+cargo test --release -p europa-tui --lib -- --ignored save_survives_a_kill --nocapture
+cargo test --release -p europa-tui --lib -- --ignored bench_save --nocapture
 ```
 
 Europa never installs packages into your Python environment; bring your
