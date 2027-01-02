@@ -587,3 +587,43 @@ async fn real_kernel_quitting_without_saving_leaves_the_file() {
     assert_eq!(driver.stop(false).await, None);
     assert_eq!(contents(&dir, &path), before);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a Python with ipykernel"]
+async fn real_kernel_variables_outlive_a_reload() {
+    let dir = case_dir("real-reload");
+    let notebook = common::notebook(&[
+        common::code_cell("x = 42", None, &[]),
+        common::code_cell("print(x)", None, &[]),
+    ]);
+    let (mut driver, input, path) = open(&dir, notebook);
+    until(&mut driver, |session| printed(session, 1) == ["42\n"]).await;
+    until(&mut driver, |session| session.exec.running().is_none()).await;
+    press(&input, 's');
+    until(&mut driver, |session| !session.screen().unsaved).await;
+    press(&input, 'r');
+    until(&mut driver, |session| {
+        stage(session, 1) == (CellExecState::Done, Some(3)) && session.screen().unsaved
+    })
+    .await;
+
+    // Another program changes the source meanwhile.
+    let text = std::fs::read_to_string(&path).expect("reads");
+    let edited = text.replace("print(x)", "print(x + 1)");
+    assert_ne!(edited, text);
+    std::fs::write(&path, &edited).expect("writes");
+    press(&input, 's');
+    until(&mut driver, |session| session.question.is_some()).await;
+    press(&input, 'l');
+    until(&mut driver, |session| session.question.is_none()).await;
+    assert_eq!(std::fs::read_to_string(&path).expect("reads"), edited);
+    assert!(!driver.session().screen().unsaved);
+
+    press(&input, 'r');
+    until(&mut driver, |session| {
+        let kernel = session.screen().kernel;
+        assert!(matches!(kernel, "idle" | "busy"), "{kernel}");
+        printed(session, 1) == ["43\n"]
+    })
+    .await;
+}
