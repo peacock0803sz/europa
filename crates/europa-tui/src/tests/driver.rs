@@ -891,3 +891,44 @@ async fn a_lost_input_a_signal_and_q_end_the_loop() {
         "applied after quitting"
     );
 }
+
+#[tokio::test]
+async fn a_save_that_hangs_can_be_left() {
+    let log = Log::default();
+    let (mut driver, input, _answer) = slow_disk(&log).await;
+    press(&input, 's');
+    turn(&mut driver).await;
+    reached(&log, "save").await;
+    for c in ['q', 'q'] {
+        press(&input, c);
+        assert_eq!(turn(&mut driver).await, Turn::Draw);
+    }
+    press(&input, 'd');
+    assert_eq!(turn(&mut driver).await, Turn::Quit { interrupt: true });
+    let stopped = tokio::time::timeout(Duration::from_secs(2), driver.stop(true)).await;
+    assert_eq!(stopped, Ok(None));
+}
+
+/// Ending from outside neither asks nor saves.
+#[tokio::test]
+async fn a_signal_does_not_wait_for_an_answer() {
+    for (end, expected) in [
+        (
+            Event::InputFailed(std::io::Error::other("gone")),
+            Turn::InputLost("gone".to_owned()),
+        ),
+        (Event::Signal(15), Turn::Signal(15)),
+    ] {
+        let log = Log::default();
+        let (mut driver, input, _answer) = slow_disk(&log).await;
+        press(&input, 'q');
+        turn(&mut driver).await;
+        assert!(driver.session().question.is_some());
+        input.send(end).expect("the driver reads");
+        assert_eq!(turn(&mut driver).await, expected);
+        let asked = entries(&log);
+        assert!(!asked
+            .iter()
+            .any(|entry| entry == "save" || entry == "check"));
+    }
+}
