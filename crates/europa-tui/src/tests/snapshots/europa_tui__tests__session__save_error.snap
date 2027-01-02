@@ -1,0 +1,8 @@
+---
+source: crates/europa-tui/src/tests/session.rs
+expression: save_failure().to_string()
+---
+Cannot save /proj/nb/test.ipynb:
+Permission denied (os error 13)
+
+Nothing was written, and any unsaved results are still only in memory. Fix the cause, then press s to save again.

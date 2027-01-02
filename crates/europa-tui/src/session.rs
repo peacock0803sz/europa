@@ -773,7 +773,7 @@ impl Session {
                 let gone = error == SaveError::Gone;
                 self.question = Some(Question::Conflict { gone });
             }
-            Err(SaveError::Failed { .. }) => {}
+            Err(error @ SaveError::Failed { .. }) => self.show(error.to_string()),
         }
         Vec::new()
     }

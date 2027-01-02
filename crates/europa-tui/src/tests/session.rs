@@ -2661,3 +2661,49 @@ fn a_question_parts_two_presses() {
         assert_eq!(session.viewer.selected, selected, "{c}");
     }
 }
+
+fn save_failure() -> SaveError {
+    SaveError::Failed {
+        path: "/proj/nb/test.ipynb".into(),
+        reason: "Permission denied (os error 13)".to_owned(),
+    }
+}
+
+#[test]
+fn a_failed_save_says_why_and_keeps_the_results() {
+    for overwrites in [false, true] {
+        let (mut session, mut painter) = unsaved();
+        if overwrites {
+            conflict(&mut session, &mut painter, SaveError::Changed);
+            let _ = overwrite(&mut session, &mut painter);
+        } else {
+            let _ = press_save(&mut session, &mut painter);
+        }
+        let failed = Msg::Saved(Err(save_failure()));
+        assert_eq!(update(&mut session, failed, &mut painter), []);
+        assert_eq!(text(&session), save_failure().to_string());
+        assert!(session.screen().unsaved);
+        assert_eq!(question(&session), None);
+
+        // The message takes the keys, and nothing is tried again by itself.
+        assert_eq!(press_save(&mut session, &mut painter), []);
+        close(&mut session, &mut painter);
+        let effects = press_save(&mut session, &mut painter);
+        assert_eq!(effects, [write(&session, common::base(), false)]);
+    }
+}
+
+#[test]
+fn looking_at_the_file_can_fail_too() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = press_save(&mut session, &mut painter);
+    let failed = Msg::Saved(Err(save_failure()));
+    assert_eq!(update(&mut session, failed, &mut painter), []);
+    assert_eq!(text(&session), save_failure().to_string());
+    assert_eq!(question(&session), None);
+}
+
+#[test]
+fn save_error_snapshot() {
+    insta::assert_snapshot!("save_error", save_failure().to_string());
+}
