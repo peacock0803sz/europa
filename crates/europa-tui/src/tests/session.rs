@@ -3354,6 +3354,33 @@ fn a_reload_waits_for_the_cells() {
     }
 }
 
+/// Reading the file takes the failed cell off the screen too, so that nothing
+/// else would tell that the others never ran.
+#[test]
+fn what_a_failure_stopped_is_told_after_a_reload_or_a_save() {
+    let failed = || common::reply("m1", ReplyStatus::Error);
+    let (mut session, mut painter) = two_waiting();
+    late_output(&mut session, &mut painter);
+    conflict(&mut session, &mut painter, SaveError::Changed);
+    assert_eq!(press_reload(&mut session, &mut painter), []);
+    assert_eq!(update(&mut session, failed(), &mut painter), []);
+    assert_eq!(press_reload(&mut session, &mut painter), [Effect::Reload]);
+    let again = read_again(code(&["a", "b", "c"]));
+    assert_eq!(update(&mut session, again, &mut painter), []);
+    let told = "Reloaded the file. 2 queued cell(s) not run.";
+    assert_eq!(notice(&session), Some(told));
+
+    let (mut session, mut painter) = two_waiting();
+    late_output(&mut session, &mut painter);
+    let _ = press_save(&mut session, &mut painter);
+    assert_eq!(update(&mut session, failed(), &mut painter), []);
+    let stopped = "Stopped after the failure: 2 queued cell(s) not run.";
+    assert_eq!(notice(&session), Some(stopped));
+    let _ = save_ends(&mut session, &mut painter, Ok(written()));
+    let told = "Saved. 2 queued cell(s) not run.";
+    assert_eq!(notice(&session), Some(told));
+}
+
 #[test]
 fn a_reload_waits_for_cells_that_wait_for_a_kernel() {
     for phase in [Phase::Finding, Phase::Starting, Phase::Restarting] {

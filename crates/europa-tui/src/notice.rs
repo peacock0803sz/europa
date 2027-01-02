@@ -27,8 +27,8 @@ pub(crate) struct Notice {
     pub(crate) text: String,
     /// What it is about.
     pub(crate) kind: NoticeKind,
-    /// Queued cells that an interrupt cancelled, which the notices that take
-    /// its place keep telling until the next key.
+    /// Queued cells that an interrupt or a failure cancelled, which the notices
+    /// that take its place keep telling until the next key.
     pub(crate) cancelled: usize,
 }
 
@@ -91,7 +91,7 @@ pub(crate) const GONE: &str = "The file is gone: o write it again, Esc cancel";
 pub(crate) const UNSAVED_RESULTS: &str =
     "Unsaved results: s save and quit, d discard and quit, Esc go back";
 
-/// The words for `count` cells that an interrupt took off the queue.
+/// The words for `count` cells that were taken off the queue.
 pub(crate) fn not_run(count: usize) -> String {
     format!("{count} queued cell(s) not run.")
 }

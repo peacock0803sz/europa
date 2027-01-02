@@ -722,10 +722,14 @@ impl Session {
                     notice::tidy(&mut self.notice, NoticeKind::Interrupt);
                 }
                 if !applied.cancelled.is_empty() {
-                    let count = applied.cancelled.len();
-                    self.notice = Some(Notice::plain(format!(
-                        "Stopped after the failure: {count} queued cell(s) not run."
-                    )));
+                    let cancelled = applied.cancelled.len();
+                    let not_run = notice::not_run(cancelled);
+                    self.notice = Some(Notice {
+                        // For the end of a save or of a reload, which can take
+                        // its place before anyone has seen it.
+                        cancelled,
+                        ..Notice::plain(format!("Stopped after the failure: {not_run}"))
+                    });
                 }
                 if applied.effect.is_some() {
                     self.send_running()
