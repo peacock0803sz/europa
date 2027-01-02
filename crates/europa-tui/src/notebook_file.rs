@@ -269,7 +269,8 @@ impl NotebookFile {
         let filled = fill(&mut file, bytes)
             .and_then(|()| finish(&file, old.as_ref(), base.mode))
             .and_then(|written| Baseline::new(&written, bytes));
-        // Held until the end, so that nothing is removed once it is in place.
+        // Held until the end, so that `abandon` waits for the rename. The file is
+        // out of its reach by now, and would stay if Europa ended in between.
         let mut unfinished = lock(&self.unfinished);
         let temp = unfinished.temp.take();
         let saved = filled?;
