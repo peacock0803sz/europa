@@ -50,6 +50,8 @@ pub(crate) struct Screen<'a> {
     pub(crate) kernel: &'a str,
     /// Where the Python of the kernel came from, once one has been found.
     pub(crate) source: Option<&'a PythonSource>,
+    /// Whether results are not in the file yet.
+    pub(crate) unsaved: bool,
     /// A one line notice, without the `! ` the frame puts before it.
     pub(crate) notice: Option<&'a str>,
     /// A message shown in place of the cells and the notice.
@@ -231,11 +233,12 @@ const STATUS_GAP: usize = 2;
 
 /// Draw the status line into `line`, which is one row tall.
 ///
-/// The right end holds the state of the kernel with the source of its Python,
-/// the selected cell and the range of visible cells, and the file name takes
-/// the columns before them, or the way out of a message and the lines of it on
-/// screen. When the right text does not fit, the source goes first and then
-/// the text is cut at its right end, so that the state of the kernel stays.
+/// The right end holds whether results are unsaved, the state of the kernel with
+/// the source of its Python, the selected cell and the range of visible cells,
+/// and the file name takes the columns before them, or the way out of a message
+/// and the lines of it on screen. When the right text does not fit, the source
+/// goes first and then the text is cut at its right end, so that the two at its
+/// start stay: what ending would lose, and the state of the kernel.
 fn draw_status(screen: &Screen<'_>, line: Rect, buf: &mut Buffer) {
     let viewer = screen.viewer;
     let count = viewer.cell_count;
@@ -249,9 +252,10 @@ fn draw_status(screen: &Screen<'_>, line: Rect, buf: &mut Buffer) {
     } else {
         String::new()
     };
+    let unsaved = if screen.unsaved { "unsaved  " } else { "" };
     let right = |source: Option<&PythonSource>| match source {
-        Some(source) => format!("{} ({source}){cell}  {range}", screen.kernel),
-        None => format!("{}{cell}  {range}", screen.kernel),
+        Some(source) => format!("{unsaved}{} ({source}){cell}  {range}", screen.kernel),
+        None => format!("{unsaved}{}{cell}  {range}", screen.kernel),
     };
     // Columns and not characters are counted, since a wide character takes
     // two of them.

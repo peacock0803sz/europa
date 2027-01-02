@@ -363,6 +363,17 @@ fn output_that_arrives_after_a_cell_ended_is_drawn() {
 }
 
 #[test]
+fn the_screen_says_when_results_are_not_saved() {
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = update(&mut session, common::sent("m1"), &mut painter);
+    assert!(!session.screen().unsaved);
+    let output = common::kernel_stream("m1", "1\n");
+    let _ = update(&mut session, output, &mut painter);
+    assert!(session.screen().unsaved);
+}
+
+#[test]
 fn live_output_snapshot() {
     let notebook = code(&["for i in range(5):\n    print(i)", "x"]);
     let (mut session, mut painter) = common::session(notebook, 80, 12);

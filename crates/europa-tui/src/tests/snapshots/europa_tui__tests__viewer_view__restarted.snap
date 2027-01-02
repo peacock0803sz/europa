@@ -17,7 +17,7 @@ Buffer {
         "                                                                                ",
         "                                                                                ",
         "! The kernel restarted, and its variables are gone.                             ",
-        "test.ipynb                                           idle (.venv)  cell 1  1-2/2",
+        "test.ipynb                                  unsaved  idle (.venv)  cell 1  1-2/2",
     ],
     styles: [
         x: 0, y: 0, fg: Reset, bg: Reset, modifier: BOLD | REVERSED,

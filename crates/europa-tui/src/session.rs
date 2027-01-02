@@ -304,6 +304,7 @@ impl Session {
             notebook: &self.notebook,
             kernel: self.kernel_label(),
             source: self.python.as_ref().map(|found| &found.source),
+            unsaved: self.exec.is_dirty(),
             notice: self.notice.as_ref().map(|notice| notice.text.as_str()),
             message: self.message.as_ref(),
         }

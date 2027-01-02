@@ -599,8 +599,8 @@ fn a_wide_file_name_leaves_the_range_whole() {
     );
 }
 
-#[test]
-fn status_phases_snapshot() {
+/// The status line for every state of the kernel.
+fn status_phases(unsaved: bool) -> Vec<String> {
     let notebook = common::large_notebook(10);
     let (viewer, _) = common::open(&notebook, 80, 12);
     let phases: [(&str, Option<PythonSource>); 8] = [
@@ -613,22 +613,56 @@ fn status_phases_snapshot() {
         ("restarting", Some(PythonSource::DotVenv)),
         ("not responding", Some(PythonSource::DotVenv)),
     ];
-    let lines: Vec<String> = phases
+    phases
         .iter()
         .map(|(kernel, source)| {
             status_line(&Screen {
                 kernel,
                 source: source.as_ref(),
+                unsaved,
                 ..common::screen(&viewer, &notebook)
             })
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn status_phases_snapshot() {
+    let lines = status_phases(false);
     assert!(
         lines[4].contains("busy (python3 on PATH)  cell 1  1/10"),
         "{}",
         lines[4]
     );
     insta::assert_snapshot!("status_phases", lines.join("\n"));
+}
+
+#[test]
+fn status_unsaved_snapshot() {
+    let lines = status_phases(true);
+    for (line, saved) in lines.iter().zip(status_phases(false)) {
+        let right = saved.trim_start_matches("test.ipynb").trim_start();
+        let told = format!("  unsaved  {right}");
+        assert!(line.ends_with(&told), "{line:?}");
+    }
+    insta::assert_snapshot!("status_unsaved", lines.join("\n"));
+}
+
+#[test]
+fn status_unsaved_narrow_snapshot() {
+    let notebook = common::large_notebook(100);
+    let (viewer, _) = common::open(&notebook, 30, 12);
+    let source = PythonSource::PathPython3;
+    let line = status_line(&Screen {
+        kernel: "not responding",
+        source: Some(&source),
+        unsaved: true,
+        ..common::screen(&viewer, &notebook)
+    });
+    assert!(line.starts_with("unsaved  not responding"), "{line:?}");
+    assert!(!line.contains("test"), "{line:?}");
+    assert!(!line.contains("python3"), "{line:?}");
+    insta::assert_snapshot!("status_unsaved_narrow", line);
 }
 
 #[test]
