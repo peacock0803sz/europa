@@ -90,6 +90,8 @@ fn help_prints_usage_to_stdout() {
             "says unsaved",
             "another program changed the file",
             "o overwrites it, which loses that change",
+            "l reloads it, which loses unsaved results but keeps the variables",
+            "not while cells run",
             "Signals end Europa without asking",
             "130",
             "Ctrl-C, ii    Stop the running cell, or a kernel that is starting",

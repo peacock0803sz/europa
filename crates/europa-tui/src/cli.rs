@@ -36,6 +36,8 @@ Saving:
 
   When another program changed the file, Europa asks before it writes:
   o overwrites it, which loses that change, and Esc leaves the file alone.
+  l reloads it, which loses unsaved results but keeps the variables, though
+  not while cells run.
 
 Python:
   The first run looks for a Python with ipykernel, in order: kernel.python,
