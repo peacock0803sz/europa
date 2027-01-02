@@ -54,7 +54,10 @@ pub(crate) struct Screen<'a> {
     pub(crate) unsaved: bool,
     /// A one line notice, without the `! ` the frame puts before it.
     pub(crate) notice: Option<&'a str>,
-    /// A message shown in place of the cells and the notice.
+    /// A question shown in place of the notice until it is answered, without
+    /// the `? ` the frame puts before it.
+    pub(crate) question: Option<&'a str>,
+    /// A message shown in place of the cells, the notice and the question.
     pub(crate) message: Option<&'a Message>,
 }
 
@@ -89,27 +92,41 @@ pub(crate) fn view(screen: &Screen<'_>, buf: &mut Buffer, renderer: &mut ImageRe
         return;
     }
     let height = rows - 1;
+    let last = Rect::new(0, height, columns, 1);
     if let Some(message) = screen.message {
         draw_message(message, Rect::new(0, 0, columns, height), buf);
     } else {
         let area = cells_area(screen, columns, rows);
         draw_cells(screen, area, buf, renderer);
-        if let Some(notice) = screen.notice.filter(|_| height > 0) {
-            draw_notice_line(notice, Rect::new(0, area.bottom(), columns, 1), buf);
+        match told(screen) {
+            Some(told) if height > 0 => {
+                draw_told(&told, Rect::new(0, area.bottom(), columns, 1), buf);
+            }
+            // Keys do nothing else while a question waits, so it has to show
+            // even on the only line there is.
+            Some(told) if screen.question.is_some() => return draw_told(&told, last, buf),
+            _ => {}
         }
     }
-    draw_status(screen, Rect::new(0, rows - 1, columns, 1), buf);
+    draw_status(screen, last, buf);
+}
+
+/// The line above the status line: the question, or else the notice, with the
+/// mark that tells them apart.
+fn told(screen: &Screen<'_>) -> Option<String> {
+    let question = screen.question.map(|question| format!("? {question}"));
+    question.or_else(|| screen.notice.map(|notice| format!("! {notice}")))
 }
 
 /// The part of a frame of `columns` by `rows` that the cells take.
 ///
-/// The status line takes the last line, and a notice the one above it. Only
-/// the cells that are drawn lose that one: the position and what is visible
-/// stay as they are.
+/// The status line takes the last line, and a notice or a question the one
+/// above it. Only the cells that are drawn lose that one: the position and what
+/// is visible stay as they are.
 fn cells_area(screen: &Screen<'_>, columns: u16, rows: u16) -> Rect {
     let height = rows.saturating_sub(1);
-    let notice = u16::from(height > 0 && screen.notice.is_some());
-    Rect::new(0, 0, columns, height - notice)
+    let told = u16::from(height > 0 && (screen.notice.is_some() || screen.question.is_some()));
+    Rect::new(0, 0, columns, height - told)
 }
 
 /// A visible cell and its place in a frame.
@@ -173,13 +190,13 @@ fn draw_message(message: &Message, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Draw `! ` and the first line of `notice` into `line`, in bold.
-fn draw_notice_line(notice: &str, line: Rect, buf: &mut Buffer) {
+/// Draw the first line of a notice or a question, `told`, into `line`, in bold.
+fn draw_told(told: &str, line: Rect, buf: &mut Buffer) {
     let width = NonZeroU16::new(line.width.max(1)).expect("non-zero");
     // Rendered like a message, so that control characters become pictures, and
     // a notice wider than the line or with newlines is cut to its first line.
     let lines = europa_render::render_source(
-        &format!("! {notice}"),
+        told,
         SourceLanguage::Plain,
         &europa_core::RenderOptions::new(width),
     );

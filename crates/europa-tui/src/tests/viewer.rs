@@ -644,6 +644,7 @@ fn the_keys_of_the_session_only_end_a_pending_g() {
         Key::RestartPrefix,
         Key::Save,
         Key::SaveChord,
+        Key::Overwrite,
     ] {
         let (mut viewer, mut recorder) = common::open(&notebook, 80, 40);
         let _ = recorder.take_calls();

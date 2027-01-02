@@ -469,6 +469,7 @@ pub(crate) fn screen<'a>(viewer: &'a crate::viewer::Viewer, notebook: &'a Notebo
         source: None,
         unsaved: false,
         notice: None,
+        question: None,
         message: None,
     }
 }
@@ -611,6 +612,10 @@ pub(crate) fn assert_invariants(session: &Session) {
     let runs = session.exec.running().is_some();
     let ready = phase == Phase::Ready && runs;
     for (name, holds) in [
+        (
+            "question",
+            session.question.is_none() || session.work.is_none(),
+        ),
         (
             "python",
             session.python.is_some() || matches!(phase, Phase::Off | Phase::Finding),

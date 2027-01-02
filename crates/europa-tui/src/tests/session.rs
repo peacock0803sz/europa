@@ -2477,3 +2477,187 @@ fn only_the_keys_that_save_touch_the_file() {
         }
     }
 }
+
+fn question(session: &Session) -> Option<&str> {
+    session.screen().question
+}
+
+/// Ask to save, and learn that the file is not what it was.
+fn conflict(session: &mut Session, painter: &mut TestPainter, error: SaveError) {
+    assert_eq!(press_save(session, painter).len(), 1);
+    assert_eq!(update(session, Msg::Saved(Err(error)), painter), []);
+    assert!(question(session).is_some());
+}
+
+/// Every key, which the compiler keeps complete.
+fn every_key() -> impl Iterator<Item = Key> {
+    std::iter::successors(Some(Key::Down), |key| {
+        Some(match key {
+            Key::Down => Key::Up,
+            Key::Up => Key::NextCell,
+            Key::NextCell => Key::PrevCell,
+            Key::PrevCell => Key::GPrefix,
+            Key::GPrefix => Key::Bottom,
+            Key::Bottom => Key::RunCell,
+            Key::RunCell => Key::RunAll,
+            Key::RunAll => Key::Close,
+            Key::Close => Key::Quit,
+            Key::Quit => Key::Interrupt,
+            Key::Interrupt => Key::InterruptPrefix,
+            Key::InterruptPrefix => Key::RestartPrefix,
+            Key::RestartPrefix => Key::Save,
+            Key::Save => Key::SaveChord,
+            Key::SaveChord => Key::Overwrite,
+            Key::Overwrite => Key::Other,
+            Key::Other => return None,
+        })
+    })
+}
+
+const CHANGED: &str = "Changed on disk: o overwrite, Esc cancel";
+const GONE: &str = "The file is gone: o write it again, Esc cancel";
+
+#[test]
+fn a_change_on_disk_asks_before_overwriting() {
+    for (error, words) in [(SaveError::Changed, CHANGED), (SaveError::Gone, GONE)] {
+        for dirty in [true, false] {
+            let (mut session, mut painter) = if dirty {
+                unsaved()
+            } else {
+                common::session(code(&["a"]), 80, 40)
+            };
+            conflict(&mut session, &mut painter, error.clone());
+            assert_eq!(question(&session), Some(words));
+            assert_eq!(notice(&session), None);
+            assert_eq!(session.screen().unsaved, dirty);
+        }
+    }
+}
+
+#[test]
+fn a_question_takes_only_the_keys_it_names() {
+    for error in [SaveError::Changed, SaveError::Gone] {
+        let (mut session, mut painter) = unsaved();
+        next(&mut session, &mut painter);
+        conflict(&mut session, &mut painter, error);
+        let asked = question(&session).map(str::to_owned);
+        let view = (session.viewer.selected, session.viewer.position);
+        let named = [Key::Overwrite, Key::Close, Key::Interrupt];
+        // Twice each, as some keys count only in pairs.
+        for key in every_key().filter(|key| !named.contains(key)) {
+            for _ in 0..2 {
+                let effects = update(&mut session, Msg::Key(key), &mut painter);
+                assert_eq!(effects, [], "{key:?}");
+            }
+            assert_eq!(question(&session), asked.as_deref(), "{key:?}");
+            let now = (session.viewer.selected, session.viewer.position);
+            assert_eq!(now, view, "{key:?}");
+        }
+    }
+}
+
+fn overwrite(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
+    common::press(session, painter, KeyCode::Char('o'))
+}
+
+#[test]
+fn overwriting_writes_what_is_there_by_then() {
+    for error in [SaveError::Changed, SaveError::Gone] {
+        let (mut session, mut painter) = unsaved();
+        conflict(&mut session, &mut painter, error);
+        late_output(&mut session, &mut painter);
+        let effects = overwrite(&mut session, &mut painter);
+        assert_eq!(effects, [write(&session, common::base(), true)]);
+        assert_eq!(question(&session), None);
+        let saved = Msg::Saved(Ok(written()));
+        assert_eq!(update(&mut session, saved, &mut painter), []);
+        assert!(!session.screen().unsaved);
+        assert_eq!(notice(&session), Some("Saved."));
+
+        late_output(&mut session, &mut painter);
+        let effects = press_save(&mut session, &mut painter);
+        assert_eq!(effects, [write(&session, written(), false)]);
+    }
+}
+
+#[test]
+fn cancelling_a_save_leaves_everything_as_it_was() {
+    let (mut session, mut painter) = unsaved();
+    conflict(&mut session, &mut painter, SaveError::Changed);
+    press(&mut session, &mut painter, KeyCode::Esc);
+    assert_eq!(question(&session), None);
+    assert!(session.screen().unsaved);
+    let effects = press_save(&mut session, &mut painter);
+    assert_eq!(effects, [write(&session, common::base(), false)]);
+}
+
+#[test]
+fn an_interrupt_reaches_behind_a_question() {
+    let (mut session, mut painter) = running(code(&["a"]), 40);
+    conflict(&mut session, &mut painter, SaveError::Changed);
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), interrupts());
+    assert_eq!(question(&session), Some(CHANGED));
+    press(&mut session, &mut painter, KeyCode::Esc);
+    assert_eq!(notice(&session), Some("Interrupt sent."));
+
+    // Nothing runs: no effect, and nothing to tell behind the question.
+    let (mut session, mut painter) = unsaved();
+    conflict(&mut session, &mut painter, SaveError::Changed);
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), []);
+    press(&mut session, &mut painter, KeyCode::Esc);
+    assert_eq!(notice(&session), None);
+
+    let (mut session, mut painter) = starting(Phase::Starting, 1);
+    conflict(&mut session, &mut painter, SaveError::Changed);
+    assert_eq!(common::ctrl_c(&mut session, &mut painter), [Effect::Cancel]);
+    assert_eq!(question(&session), Some(CHANGED));
+}
+
+#[test]
+fn a_message_comes_before_a_question() {
+    let (mut session, mut painter) = unsaved();
+    conflict(&mut session, &mut painter, SaveError::Changed);
+    assert_eq!(update(&mut session, unresponsive(), &mut painter), []);
+    assert_eq!(question(&session), Some(CHANGED));
+    assert_eq!(update(&mut session, common::died(), &mut painter), []);
+    assert!(session.message.is_some());
+    // The message takes the keys, even one that the question names.
+    assert_eq!(overwrite(&mut session, &mut painter), []);
+    close(&mut session, &mut painter);
+    assert_eq!(question(&session), Some(CHANGED));
+}
+
+#[test]
+fn output_and_resizes_go_on_behind_a_question() {
+    let (mut session, mut painter) = unsaved();
+    let _ = settled(&mut session, &mut painter);
+    conflict(&mut session, &mut painter, SaveError::Changed);
+    late_output(&mut session, &mut painter);
+    assert_eq!(settled(&mut session, &mut painter), [0]);
+    let resize = Msg::Resize {
+        columns: 60,
+        rows: 30,
+        cell_pixels: CellPixels::DEFAULT,
+    };
+    assert_eq!(update(&mut session, resize, &mut painter), []);
+    assert_eq!(session.viewer.columns, 60);
+    assert_eq!(question(&session), Some(CHANGED));
+}
+
+#[test]
+fn a_question_parts_two_presses() {
+    for c in ['g', 'i', '0'] {
+        let (mut session, mut painter) = common::session(common::large_notebook(10), 80, 40);
+        press(&mut session, &mut painter, KeyCode::Char('G'));
+        let _ = common::until_execute(&mut session, &mut painter);
+        let _ = update(&mut session, common::sent("m1"), &mut painter);
+        let selected = session.viewer.selected;
+        let _ = press_save(&mut session, &mut painter);
+        press(&mut session, &mut painter, KeyCode::Char(c));
+        let changed = Msg::Saved(Err(SaveError::Changed));
+        let _ = update(&mut session, changed, &mut painter);
+        press(&mut session, &mut painter, KeyCode::Esc);
+        press(&mut session, &mut painter, KeyCode::Char(c));
+        assert_eq!(session.viewer.selected, selected, "{c}");
+    }
+}

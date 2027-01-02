@@ -1,4 +1,6 @@
-//! The one line notices of the session: their words, and when each goes.
+//! The one line notices of the session: their words, and when each goes. The
+//! words of its questions are here too, which take the same line and stay until
+//! they are answered.
 
 /// What a notice is about, which says when it goes away by itself. Every notice
 /// goes at the next key.
@@ -68,6 +70,11 @@ pub(crate) const SAVED: &str = "Saved.";
 pub(crate) const NOTHING_TO_SAVE: &str = "No changes to save.";
 /// A save was asked for during another one.
 pub(crate) const STILL_SAVING: &str = "Still saving.";
+
+/// The question when another program changed the file that is to be written.
+pub(crate) const CHANGED: &str = "Changed on disk: o overwrite, Esc cancel";
+/// The question when that file is gone.
+pub(crate) const GONE: &str = "The file is gone: o write it again, Esc cancel";
 
 /// The words for `count` cells that an interrupt took off the queue.
 pub(crate) fn not_run(count: usize) -> String {

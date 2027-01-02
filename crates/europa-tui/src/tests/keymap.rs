@@ -168,3 +168,17 @@ fn s_and_ctrl_s_are_the_keys_that_save() {
         assert_eq!(key_from(event), Some(Key::Other), "{code:?} {modifiers:?}");
     }
 }
+
+#[test]
+fn the_keys_that_answer_a_question_are_lowercase_and_plain() {
+    let (c, key) = ('o', Key::Overwrite);
+    assert_eq!(press(KeyCode::Char(c)), Some(key));
+    for (code, modifiers) in [
+        (KeyCode::Char(c.to_ascii_uppercase()), KeyModifiers::SHIFT),
+        (KeyCode::Char(c), KeyModifiers::ALT),
+        (KeyCode::Char(c), KeyModifiers::CONTROL),
+    ] {
+        let event = crate::tests::common::key_with(code, modifiers);
+        assert_eq!(key_from(event), Some(Key::Other), "{code:?} {modifiers:?}");
+    }
+}

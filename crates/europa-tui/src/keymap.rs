@@ -30,6 +30,7 @@ pub(crate) fn key_from(event: KeyEvent) -> Option<Key> {
         KeyCode::Char('r') => Some(Key::RunCell),
         KeyCode::Char('R') => Some(Key::RunAll),
         KeyCode::Char('s') => Some(Key::Save),
+        KeyCode::Char('o') => Some(Key::Overwrite),
         KeyCode::Esc => Some(Key::Close),
         KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Down => Some(Key::Down),
         KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Up => Some(Key::Up),

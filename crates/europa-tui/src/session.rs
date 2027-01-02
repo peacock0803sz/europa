@@ -155,6 +155,16 @@ pub(crate) enum Work {
     },
 }
 
+/// What the user is asked, and nothing else goes on until the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Question {
+    /// Whether to overwrite what another program did to the file.
+    Conflict {
+        /// The file is gone, and not changed.
+        gone: bool,
+    },
+}
+
 /// Why no Python was chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FindError {
@@ -220,6 +230,7 @@ pub(crate) trait CellPainter {
 /// - While `silent` is set, `phase` is `Ready`.
 /// - While `phase` is `Restarting`, `python` is set and `held` is empty.
 /// - `held` is empty unless `sending` is set or `phase` is `Starting`.
+/// - While `question` is set, `work` is not.
 /// - `exec` is never built anew. A new one would let a new kernel replace the
 ///   displays that a dead one left.
 pub(crate) struct Session {
@@ -239,6 +250,8 @@ pub(crate) struct Session {
     pub(crate) base: Baseline,
     /// Work on that file whose result is awaited.
     pub(crate) work: Option<Work>,
+    /// The question that waits for an answer, shown unless a message is.
+    pub(crate) question: Option<Question>,
     /// Whether the result of a send is awaited.
     pub(crate) sending: bool,
     /// The first of two presses that interrupt, `i`, or restart, `0`.
@@ -294,6 +307,7 @@ impl Session {
             notebook_dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
             base,
             work: None,
+            question: None,
             notebook,
             exec,
             phase: Phase::Off,
@@ -342,8 +356,17 @@ impl Session {
             source: self.python.as_ref().map(|found| &found.source),
             unsaved: self.exec.is_dirty(),
             notice: self.notice.as_ref().map(|notice| notice.text.as_str()),
+            question: self.question_words(),
             message: self.message.as_ref(),
         }
+    }
+
+    /// The words of the question that waits for an answer.
+    fn question_words(&self) -> Option<&'static str> {
+        Some(match self.question? {
+            Question::Conflict { gone: false } => notice::CHANGED,
+            Question::Conflict { gone: true } => notice::GONE,
+        })
     }
 
     /// Whether ending has a running cell to interrupt, without which the
@@ -576,8 +599,9 @@ impl Session {
                 self.signal_running(cancelled)
             }
             Phase::Off | Phase::Ready | Phase::Dead => {
-                // A message keeps the keys, and nothing waits behind it.
-                if self.message.is_none() {
+                // A message and a question keep the keys, and nothing waits
+                // behind them.
+                if self.message.is_none() && self.question.is_none() {
                     self.notice = Some(Notice::plain(notice::NOTHING_RUNS));
                 }
                 Vec::new()
@@ -734,17 +758,41 @@ impl Session {
             return Vec::new();
         };
         notice::tidy(&mut self.notice, NoticeKind::Save);
-        if let Ok(base) = result {
-            self.base = base;
-            let words = if writes {
-                let _ = self.exec.apply(ExecEvent::Saved);
-                notice::SAVED
-            } else {
-                notice::NOTHING_TO_SAVE
-            };
-            notice::tell(&mut self.notice, NoticeKind::Plain, words, 0);
+        match result {
+            Ok(base) => {
+                self.base = base;
+                let words = if writes {
+                    let _ = self.exec.apply(ExecEvent::Saved);
+                    notice::SAVED
+                } else {
+                    notice::NOTHING_TO_SAVE
+                };
+                notice::tell(&mut self.notice, NoticeKind::Plain, words, 0);
+            }
+            Err(error @ (SaveError::Changed | SaveError::Gone)) => {
+                let gone = error == SaveError::Gone;
+                self.question = Some(Question::Conflict { gone });
+            }
+            Err(SaveError::Failed { .. }) => {}
         }
         Vec::new()
+    }
+
+    /// Take `key` as an answer. A question can come up while the user is typing,
+    /// so a key that it does not name does nothing.
+    fn answer(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Interrupt => self.interrupt(),
+            Key::Overwrite => {
+                self.question = None;
+                self.write(true)
+            }
+            Key::Close => {
+                self.question = None;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Show `text` in place of the cells, instead of any text shown before.
@@ -938,6 +986,11 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
             _ => {}
         }
         return Vec::new();
+    }
+    // So does a question, and the notice that came meanwhile shows after it.
+    if session.question.is_some() {
+        session.viewer.pending_g = false;
+        return session.answer(key);
     }
     session.notice = None;
     // The viewer moves on the movement keys, and only ends a pending `g` on

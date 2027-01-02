@@ -12,9 +12,12 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 
 use crate::message::Message;
+use crate::notebook_file::SaveError;
+use crate::notice;
 use crate::session::{Msg, Timer};
 use crate::tests::common::{self, halfblocks, rows_of, update};
 use crate::tests::scripted;
+use crate::viewer::Key;
 use crate::viewer_view::Screen;
 
 fn opts_40_12() -> (u16, u16) {
@@ -1123,4 +1126,91 @@ fn placements_are_the_cells_that_images_are_drawn_in() {
             &mut recorder,
         );
     }
+}
+
+/// The questions in the order a user can meet them.
+const QUESTIONS: [&str; 2] = [notice::CHANGED, notice::GONE];
+
+#[test]
+fn questions_snapshot() {
+    let notebook = common::large_notebook(1);
+    let (viewer, _) = common::open(&notebook, 80, 12);
+    let lines: Vec<String> = QUESTIONS
+        .iter()
+        .map(|question| {
+            let screen = Screen {
+                question: Some(question),
+                ..common::screen(&viewer, &notebook)
+            };
+            let mut rows = rows_of(&screen);
+            // Nothing of it is cut off.
+            assert_eq!(rows[10].trim_end(), format!("? {question}"));
+            rows.remove(10)
+        })
+        .collect();
+    insta::assert_snapshot!("questions", lines.join("\n"));
+}
+
+#[test]
+fn question_snapshots() {
+    for (name, error) in [
+        ("question_changed", SaveError::Changed),
+        ("question_gone", SaveError::Gone),
+    ] {
+        let notebook = common::notebook(&[common::code_cell("x = 1", None, &[])]);
+        let (mut session, mut painter) = common::session(notebook, 80, 12);
+        let _ = common::until_execute(&mut session, &mut painter);
+        for msg in [
+            common::sent("m1"),
+            common::kernel_stream("m1", "1\n"),
+            common::reply("m1", ReplyStatus::Ok),
+            Msg::Key(Key::Save),
+            Msg::Saved(Err(error)),
+        ] {
+            let _ = update(&mut session, msg, &mut painter);
+        }
+        session.settle(&mut painter);
+        insta::assert_snapshot!(name, common::session_frame(&session));
+    }
+}
+
+#[test]
+fn a_question_hides_a_notice_and_a_message_hides_both() {
+    let notebook = common::large_notebook(1);
+    let (viewer, _) = common::open(&notebook, 80, 12);
+    let message = long_message(80, 12);
+    let asked = Screen {
+        notice: Some("a notice"),
+        question: Some("a question"),
+        ..common::screen(&viewer, &notebook)
+    };
+    let rows = rows_of(&asked);
+    assert_eq!(rows[10].trim_end(), "? a question");
+    assert!(!rows.iter().any(|row| row.contains("a notice")), "{rows:?}");
+    let rows = rows_of(&Screen {
+        message: Some(&message),
+        ..asked
+    });
+    assert!(
+        !rows.iter().any(|row| row.contains("a question")),
+        "{rows:?}"
+    );
+}
+
+/// Keys do nothing else while a question waits, which has to be seen.
+#[test]
+fn a_question_takes_the_only_row_of_a_terminal() {
+    let notebook = common::large_notebook(1);
+    let (viewer, _) = common::open(&notebook, 80, 1);
+    let message = long_message(80, 1);
+    let asked = Screen {
+        question: Some("a question"),
+        ..common::screen(&viewer, &notebook)
+    };
+    assert_eq!(rows_of(&asked)[0].trim_end(), "? a question");
+    let told = Screen {
+        message: Some(&message),
+        ..asked
+    };
+    assert!(rows_of(&told)[0].starts_with("q close"));
 }

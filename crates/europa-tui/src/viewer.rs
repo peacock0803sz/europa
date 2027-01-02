@@ -49,6 +49,8 @@ pub(crate) enum Key {
     Save,
     /// Save the results, `Ctrl-S`. A question that offers `s` does not take it.
     SaveChord,
+    /// Write over what another program changed, `o`, when asked.
+    Overwrite,
     /// Any other key.
     Other,
 }
@@ -329,6 +331,7 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                 | Key::RestartPrefix
                 | Key::Save
                 | Key::SaveChord
+                | Key::Overwrite
                 | Key::Close => {
                     viewer.pending_g = false;
                     Effect::None

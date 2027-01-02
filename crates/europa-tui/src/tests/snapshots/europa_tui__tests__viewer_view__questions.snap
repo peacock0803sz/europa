@@ -1,0 +1,6 @@
+---
+source: crates/europa-tui/src/tests/viewer_view.rs
+expression: "lines.join(\"\\n\")"
+---
+? Changed on disk: o overwrite, Esc cancel                                      
+? The file is gone: o write it again, Esc cancel
