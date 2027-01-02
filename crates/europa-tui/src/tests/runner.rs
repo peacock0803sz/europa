@@ -1,6 +1,7 @@
 //! Performing effects, without Python.
 
 use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -755,4 +756,64 @@ async fn reading_the_file_again_reports_back_once() {
     };
     assert_eq!(result, Ok(read));
     assert!(events.try_recv().is_err(), "reports once");
+}
+
+/// A blocking task of the runtime would hold it, and Europa with it, until the
+/// disk answers.
+#[test]
+fn a_save_that_hangs_does_not_hold_the_runtime() {
+    let (_open, held) = std::sync::mpsc::channel();
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        runtime.block_on(async {
+            let log = Log::default();
+            let mut backend = ScriptedBackend::new(&log).saves(Ok(written()));
+            backend.save_gate = Some(Mutex::new(held));
+            let (mut runner, _events, _kernel_events) = runner(backend);
+            runner.run(save());
+            reached(&log, "save").await;
+        });
+        drop(runtime);
+        let _ = done.send(());
+    });
+    let ended = ended.recv_timeout(Duration::from_secs(5));
+    assert!(ended.is_ok(), "the runtime waits for the save");
+}
+
+/// Set for the child of the test below.
+const PROBE: &str = "EUROPA_TUI_RUNNER_PROBE";
+
+/// The child: save where no more threads can be made. It does nothing without
+/// its variable.
+#[tokio::test]
+async fn saving_child() {
+    if std::env::var_os(PROBE).is_none() {
+        return;
+    }
+    // The limit stops nothing for root, and on macOS only processes.
+    if std::thread::Builder::new().spawn(|| {}).is_ok() {
+        return;
+    }
+    let backend = ScriptedBackend::new(&Log::default()).saves(Ok(written()));
+    let (mut runner, mut events, _kernel_events) = runner(backend);
+    runner.run(save());
+    assert_eq!(filed(&mut events).await, (1, Ok(written())));
+}
+
+/// The cells share the limit of processes with Europa, and can use it up.
+#[test]
+fn a_save_does_without_another_thread() {
+    // The option for it is not the same in every `sh`.
+    let limited = r#"ulimit -u 1 2>/dev/null || ulimit -p 1; exec "$0" "$@""#;
+    let child = Command::new("sh")
+        .args(["-c", limited])
+        .arg(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", "tests::runner::saving_child"])
+        .arg("--test-threads=1")
+        .env(PROBE, "")
+        .output()
+        .expect("runs the probe");
+    let told = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{told}");
 }

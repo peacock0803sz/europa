@@ -144,6 +144,28 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Do `work` on a thread of its own, or on this one when no more can be made.
+///
+/// Cells that start many processes can use up the limit that they share with
+/// Europa. `std::thread::spawn` panics then, which would lose the very results
+/// that are to be saved.
+fn apart<W: FnOnce() + Send + 'static>(work: W) {
+    // Handed over once the thread is there, as one that cannot be made drops
+    // what it was given.
+    let (hand_over, handed) = std::sync::mpsc::channel::<W>();
+    let thread = std::thread::Builder::new().spawn(move || {
+        if let Ok(work) = handed.recv() {
+            work();
+        }
+    });
+    match thread {
+        Ok(_) => {
+            let _ = hand_over.send(work);
+        }
+        Err(_) => work(),
+    }
+}
+
 /// Closes once the task holding the other end has ended, whether it ran to its
 /// end or was aborted.
 ///
@@ -483,7 +505,7 @@ impl<B: Backend> Runner<B> {
         let events = self.events.clone();
         // Not a blocking task of the runtime, which waits for those when it is
         // dropped: a disk that does not answer would keep Europa from ending.
-        std::thread::spawn(move || {
+        apart(move || {
             let msg = work(&backend);
             let _ = events.send(Event::File { number, msg });
         });
