@@ -362,7 +362,7 @@ fn ending() -> io::Error {
 
 /// Give `file`, which holds the notebook by now, the owner and the mode of the
 /// `old` one, or `last_mode` when that is gone, and have it reach the disk.
-fn finish(file: &File, old: Option<&Metadata>, last_mode: u32) -> io::Result<Metadata> {
+pub(crate) fn finish(file: &File, old: Option<&Metadata>, last_mode: u32) -> io::Result<Metadata> {
     if let Some(old) = old {
         // Only root may give a file away. The group alone still keeps a
         // shared notebook readable for the others.

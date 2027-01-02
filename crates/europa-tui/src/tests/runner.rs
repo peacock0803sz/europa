@@ -815,7 +815,8 @@ fn a_save_does_without_another_thread() {
         .output()
         .expect("runs the probe");
     let told = String::from_utf8_lossy(&child.stdout);
-    assert!(child.status.success(), "{told}");
+    // Without a test of that name it would succeed too.
+    assert!(told.contains("1 passed"), "{told}");
 }
 
 /// The application puts this between the session and the file, where the other

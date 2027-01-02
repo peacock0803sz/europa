@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use europa_core::{Cell, Notebook};
 use ratatui::crossterm::event::KeyCode;
 
-use crate::notebook_file::{Baseline, NotebookFile, ReadCause, SaveError};
+use crate::notebook_file::{finish, Baseline, NotebookFile, ReadCause, SaveError};
 use crate::tests::common;
 use crate::tests::scripted::case_dir;
 
@@ -364,6 +364,16 @@ fn a_save_keeps_the_mode() {
     set_mode(&path, 0o600);
     file.save(&ran(), &base, false).expect("saves");
     assert_eq!(mode(&path), 0o600, "made private after it was read");
+}
+
+/// Some mounts show even the files that this user makes as those of root.
+#[test]
+fn a_mode_that_may_not_be_set_is_fine_when_it_is_right() {
+    // Stands for a file on such a mount, and stays as it is.
+    let file = File::open("/etc/hosts").expect("opens");
+    let old = file.metadata().expect("metadata");
+    let finished = finish(&file, Some(&old), 0).expect("has nothing to set");
+    assert_eq!(finished.permissions(), old.permissions());
 }
 
 /// Why a save of `file` failed, which has to name the file.
