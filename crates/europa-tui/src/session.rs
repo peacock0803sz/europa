@@ -144,6 +144,17 @@ pub(crate) enum Effect {
     },
 }
 
+/// Work on the notebook file that is under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// A save was asked for.
+    Save {
+        /// Whether the notebook is written. Without unsaved results, only a
+        /// change by another program is looked for.
+        writes: bool,
+    },
+}
+
 /// Why no Python was chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FindError {
@@ -224,6 +235,10 @@ pub(crate) struct Session {
     pub(crate) python: Option<Discovery>,
     /// Directory of the notebook, where its kernel runs.
     pub(crate) notebook_dir: PathBuf,
+    /// The notebook file as Europa last read or wrote it.
+    pub(crate) base: Baseline,
+    /// Work on that file whose result is awaited.
+    pub(crate) work: Option<Work>,
     /// Whether the result of a send is awaited.
     pub(crate) sending: bool,
     /// The first of two presses that interrupt, `i`, or restart, `0`.
@@ -247,11 +262,12 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    /// Open `notebook`, read from the absolute `path`, drawing only the cells
-    /// that show. Nothing is started.
+    /// Open `notebook`, read from the absolute `path` when its file was `base`,
+    /// drawing only the cells that show. Nothing is started.
     pub(crate) fn open(
         notebook: Notebook,
         path: &Path,
+        base: Baseline,
         columns: u16,
         rows: u16,
         options: RenderOptions,
@@ -276,6 +292,8 @@ impl Session {
         Session {
             viewer,
             notebook_dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            base,
+            work: None,
             notebook,
             exec,
             phase: Phase::Off,
@@ -683,6 +701,52 @@ impl Session {
         }
     }
 
+    /// Save the results, or say that a save is under way. Without results to
+    /// save, only a change by another program is looked for.
+    fn start_save(&mut self) -> Vec<Effect> {
+        if self.work.is_some() {
+            let saving = notice::STILL_SAVING;
+            notice::tell(&mut self.notice, NoticeKind::Save, saving, 0);
+            return Vec::new();
+        }
+        if self.exec.is_dirty() {
+            return self.write(false);
+        }
+        self.work = Some(Work::Save { writes: false });
+        let base = self.base.clone();
+        vec![Effect::Check { base }]
+    }
+
+    /// Write the notebook as it is now.
+    fn write(&mut self, overwrite: bool) -> Vec<Effect> {
+        let _ = self.exec.apply(ExecEvent::SaveStarted);
+        self.work = Some(Work::Save { writes: true });
+        vec![Effect::Save {
+            notebook: self.notebook.clone(),
+            base: self.base.clone(),
+            overwrite,
+        }]
+    }
+
+    /// See to the result of a save.
+    fn saved(&mut self, result: Result<Baseline, SaveError>) -> Vec<Effect> {
+        let Some(Work::Save { writes }) = self.work.take() else {
+            return Vec::new();
+        };
+        notice::tidy(&mut self.notice, NoticeKind::Save);
+        if let Ok(base) = result {
+            self.base = base;
+            let words = if writes {
+                let _ = self.exec.apply(ExecEvent::Saved);
+                notice::SAVED
+            } else {
+                notice::NOTHING_TO_SAVE
+            };
+            notice::tell(&mut self.notice, NoticeKind::Plain, words, 0);
+        }
+        Vec::new()
+    }
+
     /// Show `text` in place of the cells, instead of any text shown before.
     fn show(&mut self, text: String) {
         self.message = Some(Message::new(text, self.viewer.columns, self.viewer.rows));
@@ -857,7 +921,7 @@ pub(crate) fn update(
             Vec::new()
         }
         Msg::Found(_) | Msg::Started(_) | Msg::Sent(_) | Msg::RestartFailed(_) => Vec::new(),
-        Msg::Saved(_) => Vec::new(),
+        Msg::Saved(result) => session.saved(result),
     }
 }
 
@@ -877,7 +941,7 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
     }
     session.notice = None;
     // The viewer moves on the movement keys, and only ends a pending `g` on
-    // the keys that run, interrupt or restart.
+    // the keys that run, interrupt, restart or save.
     let quit = session.move_view(Input::Key(key), painter) == viewer::Effect::Quit;
     match key {
         Key::RunCell => session.run(false),
@@ -889,6 +953,7 @@ fn key_pressed(session: &mut Session, key: Key, painter: &mut dyn CellPainter) -
         }
         Key::InterruptPrefix => session.interrupt(),
         Key::RestartPrefix => session.restart(),
+        Key::Save | Key::SaveChord => session.start_save(),
         _ if quit => vec![Effect::Quit {
             interrupt: session.interrupts(),
         }],

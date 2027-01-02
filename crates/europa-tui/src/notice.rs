@@ -14,6 +14,8 @@ pub(crate) enum NoticeKind {
     Start,
     /// The kernel does not answer.
     Silent,
+    /// The notebook is being saved.
+    Save,
 }
 
 /// One line to tell the user.
@@ -60,6 +62,12 @@ pub(crate) const STILL_STARTING: &str = "The kernel is still starting. Ctrl-C st
 pub(crate) const STOPPED: &str = "Stopped starting the kernel.";
 /// A restart ended.
 pub(crate) const RESTARTED: &str = "The kernel restarted, and its variables are gone.";
+/// A save ended.
+pub(crate) const SAVED: &str = "Saved.";
+/// A save was asked for with every result in the file.
+pub(crate) const NOTHING_TO_SAVE: &str = "No changes to save.";
+/// A save was asked for during another one.
+pub(crate) const STILL_SAVING: &str = "Still saving.";
 
 /// The words for `count` cells that an interrupt took off the queue.
 pub(crate) fn not_run(count: usize) -> String {

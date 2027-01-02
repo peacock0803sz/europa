@@ -1,6 +1,6 @@
 //! Running cells, from messages to effects and state.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use europa_core::{
     kernel_died_message, CandidateReport, Cell, CellExecState, CellPixels, Discovery,
@@ -12,6 +12,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::ConfigError;
 use crate::message::Message;
+use crate::notebook_file::{Baseline, SaveError};
 use crate::notice::Notice;
 use crate::session::{Effect, FindError, Msg, Phase, Session, Timer};
 use crate::tests::common::{self, update, TestPainter};
@@ -2293,4 +2294,186 @@ fn the_same_messages_give_the_same_state_and_effects() {
         common::session_frame(&first),
         common::session_frame(&second)
     );
+}
+
+/// Two cells, the first of which ran as `m1` and left output that is not saved.
+fn unsaved() -> (Session, TestPainter) {
+    let (mut session, mut painter) = common::session(code(&["a", "b"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    for msg in [
+        common::sent("m1"),
+        common::kernel_stream("m1", "1\n"),
+        common::reply("m1", ReplyStatus::Ok),
+    ] {
+        assert_eq!(update(&mut session, msg, &mut painter), []);
+    }
+    assert!(session.exec.is_dirty());
+    (session, painter)
+}
+
+fn press_save(session: &mut Session, painter: &mut TestPainter) -> Vec<Effect> {
+    common::press(session, painter, KeyCode::Char('s'))
+}
+
+/// The notebook file as a save leaves it.
+fn written() -> Baseline {
+    Baseline::of(b"written", SystemTime::UNIX_EPOCH)
+}
+
+/// The effect that writes the notebook as it is now.
+fn write(session: &Session, base: Baseline, overwrite: bool) -> Effect {
+    Effect::Save {
+        notebook: session.notebook.clone(),
+        base,
+        overwrite,
+    }
+}
+
+/// More output of the first cell, which ran as `m1`.
+fn late_output(session: &mut Session, painter: &mut TestPainter) {
+    let output = common::kernel_stream("m1", "more\n");
+    assert_eq!(update(session, output, painter), []);
+}
+
+#[test]
+fn saving_hands_over_a_copy_and_what_the_file_was() {
+    for modifiers in [KeyModifiers::NONE, KeyModifiers::CONTROL] {
+        let (mut session, mut painter) = unsaved();
+        next(&mut session, &mut painter);
+        let view = (session.viewer.selected, session.viewer.position);
+        let exec = [state(&session, 0), state(&session, 1)];
+
+        let event = KeyEvent::new(KeyCode::Char('s'), modifiers);
+        let key = crate::keymap::key_from(event).expect("mapped");
+        let effects = update(&mut session, Msg::Key(key), &mut painter);
+        assert_eq!(effects, [write(&session, common::base(), false)]);
+        assert!(session.screen().unsaved, "nothing is written yet");
+        let saved = Msg::Saved(Ok(written()));
+        assert_eq!(update(&mut session, saved, &mut painter), []);
+        assert!(!session.screen().unsaved);
+        assert_eq!(notice(&session), Some("Saved."));
+        assert_eq!((session.viewer.selected, session.viewer.position), view);
+        assert_eq!([state(&session, 0), state(&session, 1)], exec);
+
+        // The next save compares with what this one left.
+        late_output(&mut session, &mut painter);
+        let effects = press_save(&mut session, &mut painter);
+        assert_eq!(effects, [write(&session, written(), false)]);
+    }
+}
+
+#[test]
+fn saving_without_results_only_looks_at_the_file() {
+    let check = Effect::Check {
+        base: common::base(),
+    };
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let effects = press_save(&mut session, &mut painter);
+    assert_eq!(effects, [check.clone()]);
+    let same = Msg::Saved(Ok(written()));
+    assert_eq!(update(&mut session, same, &mut painter), []);
+    assert_eq!(notice(&session), Some("No changes to save."));
+    assert_eq!(
+        press_save(&mut session, &mut painter),
+        [Effect::Check { base: written() }]
+    );
+
+    // What arrives while the file is looked at is not written.
+    let (mut session, mut painter) = common::session(code(&["a"]), 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = update(&mut session, common::sent("m1"), &mut painter);
+    assert_eq!(press_save(&mut session, &mut painter), [check]);
+    late_output(&mut session, &mut painter);
+    let same = Msg::Saved(Ok(common::base()));
+    assert_eq!(update(&mut session, same, &mut painter), []);
+    assert!(session.screen().unsaved);
+}
+
+#[test]
+fn a_save_during_a_run_leaves_later_output_unsaved() {
+    let notebook = common::notebook(&[
+        common::code_cell("a", None, &[]),
+        common::code_cell("b", Some(3), &[common::stream("stdout", "old\n")]),
+    ]);
+    let (mut session, mut painter) = common::session(notebook, 80, 40);
+    let _ = common::until_execute(&mut session, &mut painter);
+    let _ = update(&mut session, common::sent("m1"), &mut painter);
+    late_output(&mut session, &mut painter);
+    next(&mut session, &mut painter);
+    assert_eq!(run(&mut session, &mut painter), []);
+
+    let effects = press_save(&mut session, &mut painter);
+    let [Effect::Save { notebook, .. }] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    // The count of the running cell has not arrived, and the waiting one still
+    // has the result of its last run.
+    assert_eq!(*notebook, session.notebook);
+    assert_eq!(result(&session, 0), (1, None));
+    assert_eq!(result(&session, 1), (1, Some(3)));
+    assert_eq!(state(&session, 0), CellExecState::Running);
+    assert_eq!(state(&session, 1), CellExecState::Queued);
+
+    late_output(&mut session, &mut painter);
+    assert_ne!(*notebook, session.notebook);
+    let saved = Msg::Saved(Ok(written()));
+    assert_eq!(update(&mut session, saved, &mut painter), []);
+    assert_eq!(notice(&session), Some("Saved."));
+    assert!(session.screen().unsaved);
+    let _ = press_save(&mut session, &mut painter);
+    let saved = Msg::Saved(Ok(written()));
+    assert_eq!(update(&mut session, saved, &mut painter), []);
+    assert!(!session.screen().unsaved);
+}
+
+#[test]
+fn a_second_save_waits_for_the_first() {
+    for (result, told) in [
+        (Ok(written()), Some("Saved.")),
+        (Err(SaveError::Changed), None),
+    ] {
+        let (mut session, mut painter) = unsaved();
+        let _ = press_save(&mut session, &mut painter);
+        assert_eq!(press_save(&mut session, &mut painter), []);
+        assert_eq!(notice(&session), Some("Still saving."));
+        let _ = update(&mut session, Msg::Saved(result), &mut painter);
+        assert_eq!(notice(&session), told);
+    }
+}
+
+#[test]
+fn the_end_of_a_save_goes_on_telling_the_cancelled_cells() {
+    let (mut session, mut painter) = two_waiting();
+    late_output(&mut session, &mut painter);
+    let _ = press_save(&mut session, &mut painter);
+    let _ = common::ctrl_c(&mut session, &mut painter);
+    let saved = Msg::Saved(Ok(written()));
+    assert_eq!(update(&mut session, saved, &mut painter), []);
+    let told = "Saved. 2 queued cell(s) not run.";
+    assert_eq!(notice(&session), Some(told));
+}
+
+#[test]
+fn the_result_of_no_save_changes_nothing() {
+    let (mut session, mut painter) = unsaved();
+    let stray = Msg::Saved(Ok(written()));
+    assert_eq!(update(&mut session, stray, &mut painter), []);
+    assert!(session.screen().unsaved);
+    let effects = press_save(&mut session, &mut painter);
+    assert_eq!(effects, [write(&session, common::base(), false)]);
+}
+
+#[test]
+fn only_the_keys_that_save_touch_the_file() {
+    let notebook = common::notebook(&[
+        common::code_cell("a", None, &[]),
+        common::code_cell("b", None, &[]),
+    ]);
+    let (mut session, mut painter) = common::session(notebook, 80, 12);
+    for msg in scenario() {
+        for effect in update(&mut session, msg, &mut painter) {
+            let file = matches!(effect, Effect::Check { .. } | Effect::Save { .. });
+            assert!(!file, "{effect:?}");
+        }
+    }
 }

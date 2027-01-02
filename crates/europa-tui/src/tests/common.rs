@@ -587,6 +587,7 @@ pub(crate) fn session(notebook: Notebook, columns: u16, rows: u16) -> (Session, 
     let session = Session::open(
         notebook,
         Path::new("/proj/nb/test.ipynb"),
+        base(),
         columns,
         rows,
         RenderOptions::new(width),

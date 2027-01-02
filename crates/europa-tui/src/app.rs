@@ -36,8 +36,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
     };
     let file = NotebookFile::new(path.clone());
-    let notebook = match file.read() {
-        Ok((notebook, _)) => notebook,
+    let (notebook, base) = match file.read() {
+        Ok(read) => read,
         Err(ReadError { path, cause }) => {
             eprintln!("europa: {}: {cause}", path.display());
             return ExitCode::from(match cause {
@@ -107,6 +107,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let session = Session::open(
         notebook,
         &path,
+        base,
         size.width,
         size.height,
         options,

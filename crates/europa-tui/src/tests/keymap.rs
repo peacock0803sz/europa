@@ -143,3 +143,28 @@ fn repeat_moves_but_release_does_not() {
     );
     assert_eq!(key_from(release), None);
 }
+
+#[test]
+fn s_and_ctrl_s_are_the_keys_that_save() {
+    assert_eq!(press(KeyCode::Char('s')), Some(Key::Save));
+    for modifiers in [
+        KeyModifiers::CONTROL,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ] {
+        for c in ['s', 'S'] {
+            let event = crate::tests::common::key_with(KeyCode::Char(c), modifiers);
+            assert_eq!(key_from(event), Some(Key::SaveChord), "{c} {modifiers:?}");
+        }
+    }
+    for (code, modifiers) in [
+        (KeyCode::Char('S'), KeyModifiers::SHIFT),
+        (KeyCode::Char('s'), KeyModifiers::ALT),
+        (
+            KeyCode::Char('s'),
+            KeyModifiers::ALT | KeyModifiers::CONTROL,
+        ),
+    ] {
+        let event = crate::tests::common::key_with(code, modifiers);
+        assert_eq!(key_from(event), Some(Key::Other), "{code:?} {modifiers:?}");
+    }
+}

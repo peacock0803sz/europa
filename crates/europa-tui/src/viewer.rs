@@ -45,6 +45,10 @@ pub(crate) enum Key {
     InterruptPrefix,
     /// Wait for the next key to decide on restarting, `0`.
     RestartPrefix,
+    /// Save the results, `s`.
+    Save,
+    /// Save the results, `Ctrl-S`. A question that offers `s` does not take it.
+    SaveChord,
     /// Any other key.
     Other,
 }
@@ -315,14 +319,16 @@ pub(crate) fn update(viewer: &mut Viewer, input: Input, renderer: &mut dyn CellR
                     Effect::None
                 }
                 // The session takes the keys that run and interrupt cells,
-                // restart the kernel and close messages; to the viewer they are
-                // like any other key.
+                // restart the kernel, save and close messages; to the viewer
+                // they are like any other key.
                 Key::Other
                 | Key::RunCell
                 | Key::RunAll
                 | Key::Interrupt
                 | Key::InterruptPrefix
                 | Key::RestartPrefix
+                | Key::Save
+                | Key::SaveChord
                 | Key::Close => {
                     viewer.pending_g = false;
                     Effect::None

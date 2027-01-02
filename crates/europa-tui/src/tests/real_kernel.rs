@@ -72,13 +72,15 @@ fn drive(
 ) -> (Driver<LocalBackend>, UnboundedSender<Event>, PathBuf) {
     let path = dir.join("live.ipynb");
     std::fs::write(&path, europa_core::serialize(&notebook)).expect("write");
+    let file = NotebookFile::new(path.clone());
+    let (_, base) = file.read().expect("reads");
     let mut painter = common::TestPainter {
         language: notebook.source_language(),
         calls: Vec::new(),
     };
     let options = RenderOptions::new(80.try_into().expect("non-zero"));
-    let session = Session::open(notebook, &path, 80, 24, options, &mut painter);
-    let backend = Arc::new(backend(NotebookFile::new(path.clone())));
+    let session = Session::open(notebook, &path, base, 80, 24, options, &mut painter);
+    let backend = Arc::new(backend(file));
     let (driver, input) = Driver::new(session, backend, common::halfblocks());
     (driver, input, path)
 }
