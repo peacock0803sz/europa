@@ -36,9 +36,9 @@ SIGINT and 143 for SIGTERM.
 
 One cell is selected. Its border line is in reversed colors and starts with
 `>>`, and stays on the first line of the screen while the cell scrolls under
-it. The status line shows the file name, the state of the kernel and where its
-Python came from, the number of the selected cell and the range of cells on
-screen.
+it. The status line shows the file name, `unsaved` while results are not in the
+file, the state of the kernel and where its Python came from, the number of the
+selected cell and the range of cells on screen.
 
 | Keys | Action |
 |------|--------|
